@@ -1,0 +1,95 @@
+name: Actions storage cleanup
+
+on:
+  push:
+    branches:
+      - 'main'
+    paths:
+      - '.github/workflows/actions-storage-cleanup.yml'
+  schedule:
+    - cron: '18 8 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview only (no deletion)
+        type: boolean
+        default: true
+      min_age_days:
+        description: Minimum age in days (0 for aggressive cleanup)
+        type: number
+        default: 7
+
+permissions:
+  actions: write
+
+concurrency:
+  group: artifact-storage-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Keep latest successful artifacts and remove older ones
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const {owner, repo} = context.repo;
+            const inputs = context.payload.inputs || {};
+            const manual = context.eventName === 'workflow_dispatch';
+            const dryRun = context.eventName === 'push' || (manual && String(inputs.dry_run) !== 'false');
+            const days = manual ? Number(inputs.min_age_days ?? '7') : 7;
+            if (!Number.isInteger(days) || days < 0 || days > 365) throw new Error('min_age_days must be an integer from 0 to 365');
+            const cutoff = Date.now() - days * 86400000;
+            const artifacts = await github.paginate(github.rest.actions.listArtifactsForRepo, {owner, repo, per_page: 100});
+            const runs = new Map();
+            const groups = new Map();
+            for (const a of artifacts) {
+              if (!a.workflow_run?.id || a.expired) continue;
+              const id = a.workflow_run.id;
+              if (!runs.has(id)) {
+                const {data} = await github.rest.actions.getWorkflowRun({owner, repo, run_id: id});
+                runs.set(id, data);
+              }
+              const run = runs.get(id);
+              if (run.status !== 'completed') continue;
+              if (!groups.has(a.name)) groups.set(a.name, []);
+              groups.get(a.name).push({a, run});
+            }
+            const candidates = [];
+            for (const items of groups.values()) {
+              items.sort((x, y) => Date.parse(y.a.created_at) - Date.parse(x.a.created_at) || y.a.id - x.a.id);
+              const successful = items.filter(x => x.run.conclusion === 'success');
+              // Retain at least two completed artifacts, preferring successful runs.
+              const protectedIds = new Set([...successful, ...items.filter(x => x.run.conclusion !== 'success')].slice(0, 2).map(x => x.a.id));
+              for (const {a} of items) {
+                if (!protectedIds.has(a.id) && Date.parse(a.created_at) <= cutoff) candidates.push(a);
+              }
+            }
+            let bytes = 0;
+            let deleted = 0;
+            let failures = 0;
+            for (const a of candidates) {
+              core.info((dryRun ? 'Would delete ' : 'Deleting ') + JSON.stringify(a.name) + ' id=' + a.id + ' bytes=' + a.size_in_bytes);
+              bytes += a.size_in_bytes;
+              if (!dryRun) {
+                try {
+                  await github.rest.actions.deleteArtifact({owner, repo, artifact_id: a.id});
+                  deleted++;
+                } catch (error) {
+                  failures++;
+                  core.warning('Artifact ' + a.id + ': ' + error.message);
+                }
+              }
+            }
+            await core.summary.addHeading('Artifact cleanup').addTable([
+              ['Mode', dryRun ? 'Preview' : 'Delete'],
+              ['Minimum age (days)', String(days)],
+              ['Artifacts found', String(artifacts.length)],
+              ['Deletion candidates', String(candidates.length)],
+              ['Candidate size (MiB)', (bytes / 1048576).toFixed(2)],
+              ['Deleted', String(deleted)],
+              ['Failures', String(failures)]
+            ]).write();
+            if (failures) core.setFailed('One or more artifacts could not be deleted');
