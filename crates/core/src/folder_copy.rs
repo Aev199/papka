@@ -1,7 +1,8 @@
 //! Safe, staged folder-copy implementation.
 //!
 //! Incomplete trees are never exposed under the requested destination name.
-//! We intentionally reject symbolic links, Windows junctions and reparse points.
+//! We reject symbolic links, Windows junctions and unknown reparse types.
+//! Recognised file-data storage filters (e.g. server deduplication) are allowed.
 //! This does not promise a snapshot if another process deliberately rewrites
 //! files while preserving all observed metadata.
 use crate::operations::{CopyControl, safe_rename};
@@ -18,20 +19,14 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-/// Windows junctions and other reparse points must never be traversed.
+/// Reject redirections, not ordinary data served by recognised storage filters.
 pub(crate) fn reject_link(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
         return Err(invalid("Symbolic links are not supported in folder operations"));
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(invalid("Windows junctions and reparse points are not supported"));
-        }
-    }
+    crate::reparse::check(path, &metadata)?;
     if !metadata.is_file() && !metadata.is_dir() {
         return Err(invalid("Unsupported file type in folder operation"));
     }

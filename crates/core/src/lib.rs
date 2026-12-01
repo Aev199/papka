@@ -26,6 +26,8 @@ pub mod guard;
 pub mod workspace;
 
 pub mod folder_copy;
+#[cfg(any(windows, test))]
+mod reparse;
 
 pub mod persistent_index;
 pub mod scan_policy;

@@ -1,5 +1,6 @@
-Deletion during concurrent transfers regression candidate, based on beta 107.
-Independent Delete/Recycle batches share the audited executor session with active copy/move.
-Running, paused, queued and conflict-dialog transfer paths remain protected, including ancestor trees.
-Tests verify deletion alongside a paused copy, source/destination protection and unchanged controls.
-All earlier beta 107 changes retained. Test build only; no update-channel publication.
+Network storage reparse regression candidate, based on beta 108.
+Recognise file-data reparse tags for server deduplication, SIS and WOF compression instead of rejecting every reparse attribute as a junction.
+Preserve rejection of path redirection, unknown tags and unsupported object types.
+Query tags without reading content; use enumeration when a server cannot provide handle tag information.
+Windows tests exercise an actual WOF-compressed file and a junction; real SMB/deduplicated server needs manual acceptance.
+All beta 108 changes retained. Test build only; no update-channel publication.

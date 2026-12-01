@@ -2,6 +2,8 @@
 //! for the CLI and logs). Unknown text is shown unchanged.
 
 const PHRASES: &[(&str, &str)] = &[
+    ("Unsupported Windows reparse type", "Неподдерживаемый тип reparse point Windows"),
+    ("Cannot inspect Windows reparse type", "Не удалось определить тип reparse point Windows"),
     ("Filesystem notification queue overflowed; history may be incomplete", "слишком много изменений сразу, часть истории могла не записаться"),
     ("Filesystem notifications lost events; history may be incomplete", "часть уведомлений потеряна, история может быть неполной"),
     ("Filesystem event batch overflowed; history may be incomplete", "слишком много изменений сразу, часть истории могла не записаться"),
@@ -68,6 +70,8 @@ mod tests {
             "Ошибка: notes.txt: Объект с таким именем уже существует, замена запрещена"
         );
         assert_eq!(super::localize("something else"), "something else");
+        assert_eq!(super::localize(r"Unsupported Windows reparse type (tag=0x80000014): \\?\UNC\srv\share\file.pdf"),
+            r"Неподдерживаемый тип reparse point Windows (tag=0x80000014): \\srv\share\file.pdf");
         assert_eq!(super::localize(r"Ошибка: \\?\C:\a.txt"), r"Ошибка: C:\a.txt");
         assert_eq!(super::localize(r"\\?\UNC\srv\share\x"), r"\\srv\share\x");
     }
