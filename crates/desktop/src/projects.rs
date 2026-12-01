@@ -48,7 +48,7 @@ impl Explorer {
     }
     fn commit_session(&mut self,next: Workspace,outgoing: Vec<(String,Workspace)>,cx: &mut Context<Self>) -> io::Result<()> {
         self.save_session(&next,&outgoing)?;
-        self.browser=next;self.reset_project_view(cx);self.refresh_workspace_names();
+        self.browser=next;self.reset_project_view(cx);self.refresh_workspace_names();self.publish_active_project(cx);
         Ok(())
     }
     pub(crate) fn start_project_autosave(&mut self,cx: &mut Context<Self>) {
@@ -58,6 +58,7 @@ impl Explorer {
                 this.remember_recent(cx);
                 if this.session_restore_error.is_some() {return;}
                 let state=format!("{:?}",this.browser);
+                this.publish_active_project(cx);
                 if this.registry.due {this.publish_projects(cx);}
                 if state!=this.saved_layout { match this.persist_workspace() {
                     Ok(())=>this.saved_layout=state,
@@ -104,7 +105,7 @@ impl Explorer {
                 let mut next=self.browser.clone();
                 next.start_project(next.active,&name).and_then(|outgoing| {
                     self.save_session(&next,&outgoing.into_iter().collect::<Vec<_>>())?;
-                    self.browser=next;self.refresh_workspace_names();Ok(())
+                    self.browser=next;self.refresh_workspace_names();self.publish_active_project(cx);Ok(())
                 })
             };
         match result {Ok(())=>{self.saving_workspace=false;self.project_error=None;self.status.clear();},
