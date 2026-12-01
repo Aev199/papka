@@ -2,7 +2,7 @@ name: Papka animation test build
 
 on:
   push:
-    branches: [feat/native-gpui-foundation, feat/ui-motion-2]
+    branches: [feat/native-gpui-foundation, feat/ui-motion-2, ui/project-workspace]
     paths: ['.github/workflows/animation-test-build.yml', '.github/ui-motion-test-request.txt']
   workflow_dispatch:
 
@@ -22,8 +22,10 @@ jobs:
       - name: Stamp test build
         run: |
           $commit = (git rev-parse --short HEAD)
-          if ("${{ github.ref_name }}" -eq "feat/ui-motion-2") {
-            "PAPKA_VERSION=0.1.108" >> $env:GITHUB_ENV
+          if ("${{ github.ref_name }}" -eq "ui/project-workspace") {
+            "PAPKA_VERSION=0.1.109" >> $env:GITHUB_ENV
+          } elseif ("${{ github.ref_name }}" -eq "feat/ui-motion-2") {
+            "PAPKA_VERSION=0.1.109" >> $env:GITHUB_ENV
           } else {
             "PAPKA_VERSION=0.1.104" >> $env:GITHUB_ENV
           }

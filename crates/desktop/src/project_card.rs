@@ -850,7 +850,17 @@ impl Explorer {
     /// One thing another program sent: picture, caption, when and from where.
     fn inbox_row(&self, index: usize, entry: &Entry, busy: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         // "notch.exe · Полка снимков" reads as "Notch · Полка снимков".
-        let app = match entry.sidecar.source.app.as_str() { "notch.exe" => "Notch", other => other };
+        let app_name = entry.sidecar.source.app.to_ascii_lowercase();
+        let app = match app_name.as_str() {
+            "notch.exe" | "notch" => "Notch",
+            "most.exe" | "most" | "soilstiffness.exe" => "Most",
+            "forma.exe" | "forma" | "topo-editor.exe" => "Forma",
+            "osnova.exe" | "osnova" | "geobase.exe" => "Osnova",
+            "sverka.exe" | "sverka" | "sectionapp.exe" => "Sverka",
+            "knot" | "kotnode" => "Knot",
+            "papka.exe" | "papka" => "Papka",
+            _ => entry.sidecar.source.app.as_str(),
+        };
         let source = [app, entry.sidecar.source.window.as_str()]
             .into_iter().filter(|part| !part.trim().is_empty()).collect::<Vec<_>>().join(" · ");
         let shown = entry.image.clone().unwrap_or_else(|| entry.sidecar_path.clone());
@@ -985,7 +995,25 @@ impl Explorer {
                     .when(!busy, |button| button.on_click(cx.listener(move |this, _, _, cx| this.change_card(|card| card.set_hidden(key, true), cx))))));
         let published = self.registry.projects.get(&open.name).cloned();
         if !open.card.is_hidden("inbox") {
-            let mut body = block("card-inbox".into()).child(built_in("inbox", "Входящие", None, cx));
+            let inbox_tools = published.as_ref().map(|p| {
+                let folder = p.project.inbox.clone();
+                div().flex().items_center().gap_1()
+                    .child(icon_button("card-inbox-open", "fm/folder-fill.svg", "Открыть папку входящих", false, true)
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_card_link(folder.clone(), cx))))
+                    .child(icon_button("card-inbox-refresh", "fm/refresh.svg", "Обновить входящие", false, true)
+                        .on_click(cx.listener(|this, _, _, cx| this.read_project_inbox(cx))))
+                    .into_any_element()
+            });
+            let mut body = block("card-inbox".into()).child(built_in("inbox", "Входящие", inbox_tools, cx));
+            if let Some(p) = &published {
+                let destination = if p.project.root.is_some() { "Папка объекта" } else { "Локальные входящие — видны только на этом ПК" };
+                body = body.child(dim(format!("{destination} · {}", p.project.inbox.display())));
+            }
+            if let Some(Ok(entries)) = &open.inbox {
+                if !entries.is_empty() {
+                    body = body.child(dim(format!("Записей: {} · показано: {}", entries.len(), entries.len().min(crate::inbox_previews::SHOWN))));
+                }
+            }
             match (&published, &open.inbox) {
                 (None, _) | (_, None) => body = body.child(dim("Читаются…".into())),
                 (Some(_), Some(Err(error))) => body = body.child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER)).child(format!("Папка входящих недоступна: {error}"))),

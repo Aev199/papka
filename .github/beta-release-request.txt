@@ -1,9 +1,7 @@
-version=0.1.108
+version=0.1.109
 channel=beta
-Verified source: d8b90b4fcb3e66114b6ecc6ff53ebe81467d2f93
-Verified Windows CI: https://github.com/Aev199/papka/actions/runs/45975445036
-Verified portable build: https://github.com/Aev199/papka/actions/runs/45975444965
-User requested a new beta on 2026-11-27.
-note=Исправлено удаление независимых файлов и папок во время копирования и переноса
-note=Источники, назначения и родительские папки активных, приостановленных и ожидающих передач защищены от удаления
-note=Удаление сохраняет журнал операций и не меняет паузу или отмену работающих передач
+User requested integration and beta release on 2026-12-01. Publication is gated by Windows CI.
+note=Исправлена обработка файлов с reparse-тегами серверной дедупликации, SIS и WOF при копировании и переносе
+note=Сохранена защита от junction, символических ссылок и неизвестных типов reparse point
+note=Объединены изменения карточки проекта и входящих материалов из ветки интеграции
+note=Активный проект передаётся другим приложениям через локальный контекст без обращения к сетевой папке

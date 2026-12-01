@@ -1,6 +1,2 @@
-Network storage reparse regression candidate, based on beta 108.
-Recognise file-data reparse tags for server deduplication, SIS and WOF compression instead of rejecting every reparse attribute as a junction.
-Preserve rejection of path redirection, unknown tags and unsupported object types.
-Query tags without reading content; use enumeration when a server cannot provide handle tag information.
-Windows tests exercise an actual WOF-compressed file and a junction; real SMB/deduplicated server needs manual acceptance.
-All beta 108 changes retained. Test build only; no update-channel publication.
+Integrated beta 109 candidate: storage reparse fixes, project inbox and active project context.
+WOF fixture may be unavailable on hosted Windows; use PAPKA_REQUIRE_WOF_FIXTURE=1 on a supported machine for strict validation.

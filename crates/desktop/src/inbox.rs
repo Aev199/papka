@@ -47,9 +47,28 @@ pub(crate) struct Registry {
     /// Something changed: write the file again on the next autosave tick.
     pub(crate) due: bool,
     pub(crate) busy: bool,
+    // Outer None means not published yet; inner None means no active project.
+    pub(crate) active_written: Option<Option<String>>,
 }
 
 impl Explorer {
+    /// Publish only a stable ID; never resolve paths or touch the project folder here.
+    pub(crate) fn publish_active_project(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.workspaces.as_ref() else { return };
+        let id = match self.browser.active_group().project.as_ref() {
+            Some(project) => match store.project_identity(&project.name) {
+                Ok((id, _)) => Some(id),
+                Err(_) => return,
+            },
+            None => None,
+        };
+        if self.registry.active_written.as_ref() == Some(&id) { return; }
+        match inbox::write_active(&inbox::active_path(), id.clone()) {
+            Ok(()) => self.registry.active_written = Some(id),
+            Err(error) => { self.status = format!("Контекст проекта не записан: {error}"); cx.notify(); }
+        }
+    }
+
     /// Writes `projects.json` with every project's number, name, object
     /// folder and inbox. The disk (a passport on a network share) is read
     /// off the window's thread.

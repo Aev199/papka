@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const REGISTRY_FILE: &str = "projects.json";
+pub const ACTIVE_FILE: &str = "active-project.json";
 /// The inbox inside a project's folder.
 pub const INBOX_DIR: &str = "_Входящие";
 pub const FORMAT: u32 = 1;
@@ -39,6 +40,24 @@ pub struct Registry {
 
 pub fn registry_path() -> PathBuf {
     crate::path_utils::app_data_dir().join(REGISTRY_FILE)
+}
+
+/// Local context is independent of the registry refresh (which can touch a network share).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveProject {
+    pub format: u32,
+    pub project_id: Option<String>,
+}
+
+pub fn active_path() -> PathBuf {
+    crate::path_utils::app_data_dir().join(ACTIVE_FILE)
+}
+
+pub fn write_active(path: &Path, project_id: Option<String>) -> io::Result<()> {
+    let value = ActiveProject { format: FORMAT, project_id };
+    let folder = path.parent().ok_or_else(|| io::Error::other("у файла контекста нет папки"))?;
+    fs::create_dir_all(folder)?;
+    crate::path_utils::write_whole(path, &serde_json::to_vec_pretty(&value).map_err(io::Error::other)?)
 }
 
 /// Where a project's inbox lives: in its folder when it has one, so the
@@ -224,6 +243,22 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file left");
         fs::write(&sidecar, "[1]").unwrap();
         assert!(set_caption(&sidecar, "x").is_err());
+    }
+
+    #[test]
+    fn active_context_can_switch_and_clear_without_changing_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ACTIVE_FILE);
+        let registry = dir.path().join(REGISTRY_FILE);
+        write_registry(&registry, vec![]).unwrap();
+        let before = fs::read(&registry).unwrap();
+        for id in [Some("p-1".to_string()), Some("p-2".to_string()), None] {
+            write_active(&path, id.clone()).unwrap();
+            let saved: ActiveProject = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved, ActiveProject { format: FORMAT, project_id: id });
+        }
+        assert_eq!(fs::read(&registry).unwrap(), before);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
