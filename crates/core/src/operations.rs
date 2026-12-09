@@ -594,12 +594,23 @@ impl Plan {
                 let dest = destination.as_ref().ok_or_else(|| invalid("Missing new file path"))?;
                 if let Some(data) = &self.new_file_data {
                     let parent = dest.parent().ok_or_else(|| invalid("Missing parent"))?;
-                    let mut staging = Builder::new().prefix(".filemanager-").suffix(".fm-partial").tempfile_in(parent)?;
-                    staging.write_all(data)?;
-                    staging.as_file_mut().sync_all()?;
+                    // Match the existing Windows CopyFileEx publication path:
+                    // close the writer before capturing metadata, then move
+                    // the stable file identity without replacing another file.
+                    let staging = Builder::new().prefix(".filemanager-new-").suffix(".fm-partial").tempdir_in(parent)?;
+                    let payload = staging.path().join("payload");
+                    {
+                        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&payload)?;
+                        file.write_all(data)?;
+                        file.sync_all()?;
+                    }
                     control.check()?;
-                    created_snapshot = crate::undo_snapshot::Snapshot::capture(staging.path()).ok();
-                    staging.persist_noclobber(dest).map_err(|error| error.error)?;
+                    created_snapshot = crate::undo_snapshot::Snapshot::capture(&payload).ok();
+                    control.check()?;
+                    #[cfg(windows)]
+                    safe_rename(&payload, dest)?;
+                    #[cfg(not(windows))]
+                    fs::hard_link(&payload, dest)?;
                     created_snapshot = created_snapshot.and_then(|snapshot| snapshot.republished(dest).ok());
                 } else {
                     // create_new never replaces a file that appeared meanwhile.
