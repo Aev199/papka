@@ -423,8 +423,9 @@ impl Explorer {
         if self.pane_path(side) != folder { self.remember_navigation_view(); }
         self.history_column_offset.remove(&side);
         let tab = self.browser.active_mut();
-        if tab.active().path != folder {
-            if let Err(error) = tab.navigate(folder) {
+        let changed = tab.active().path != folder;
+        if changed {
+            if let Err(error) = tab.navigate_location(folder) {
                 self.status = format!("Не удалось открыть папку: {error}");
                 cx.notify();
                 return;
@@ -440,6 +441,10 @@ impl Explorer {
         self.confirm_recycle = None;
         self.context_menu = None;
         self.reveal_selected();
+        if changed && filemanager_core::path_utils::is_network_path(folder) {
+            // Retry a previously offline destination on explicit entry.
+            self.load_directory(folder.to_path_buf(), true, cx);
+        }
         cx.notify();
     }
 
@@ -643,7 +648,7 @@ impl Explorer {
         let is_dir = is_dir || filemanager_core::archive::is_archive_name(&path);
         if is_dir {
             self.navigate_side(side, &path, None, cx);
-            self.select_first_when_loaded = true;
+            self.select_first_when_loaded = self.pane_path(side) == path;
         } else {
             if let Err(error) = open::that(&path) {
                 self.status = format!("Не удалось открыть файл: {error}");
@@ -698,7 +703,7 @@ impl Explorer {
             }
             self.browser.active_mut().title = browser::display_name(&now);
             self.close_search();
-            if self.browser.active_pane().pending_view().is_some() {
+            if self.browser.active_pane().pending_view().is_some() || filemanager_core::path_utils::is_network_path(&now) {
                 self.load_directory(now, true, cx);
             }
             cx.notify();
@@ -715,12 +720,14 @@ impl Explorer {
         self.leave_project_card(self.browser.active, cx);
         self.marquee=None;
         if index < self.browser.active_group().tabs.len() && index != self.browser.active_group().active_tab {
+            self.network.invalidate_open();
+            self.name_tips.clear();
             self.remember_navigation_view();
             let active = self.active_side();
             self.history_column_offset.remove(&active);
             self.browser.active_group_mut().active_tab = index;
             self.browser.active_pane_mut().request_saved_view();
-            if self.browser.active_pane().pending_view().is_some() {
+            if self.browser.active_pane().pending_view().is_some() || filemanager_core::path_utils::is_network_path(&self.pane_path(active)) {
                 self.load_directory(self.pane_path(active), true, cx);
             }
             self.clear_filter = !self.filter.is_empty();
@@ -1284,7 +1291,10 @@ impl Explorer {
     }
     pub(crate) fn reopen_tab(&mut self, cx: &mut Context<Self>) {
         self.remember_navigation_view();
+        self.network.invalidate_open();
         if self.browser.reopen_closed() {
+            let folder=self.pane_path(self.active_side());
+            if filemanager_core::path_utils::is_network_path(&folder) { self.load_directory(folder,true,cx); }
             self.selected=None;self.marked.clear();self.anchor=None;self.marquee=None;
             self.select_first_when_loaded=false;self.clear_filter=!self.filter.is_empty();self.close_search();
         } else {self.status="Закрытых вкладок нет".into();} cx.notify();

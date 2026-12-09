@@ -911,8 +911,10 @@ impl Explorer {
         let path = self.browser.active().active().path.clone();
         match self.browser.new_tab(self.browser.active, path) {
             Ok(_) => self.motion.tab_opened(self.browser.active, self.browser.active_group().active_tab),
-            Err(e) => self.status = e.to_string(),
+            Err(e) => { self.status = e.to_string(); cx.notify(); return; }
         }
+        let folder=self.pane_path(self.active_side());
+        if filemanager_core::path_utils::is_network_path(&folder) { self.load_directory(folder,true,cx); }
         self.selected = None; self.marked.clear(); self.anchor = None;
         self.select_first_when_loaded = false;
         self.clear_filter = !self.filter.is_empty();
@@ -987,8 +989,10 @@ impl Explorer {
         self.history_column_offset.clear();
         match self.browser.new_tab(self.browser.active, path) {
             Ok(_) => self.motion.tab_opened(self.browser.active, self.browser.active_group().active_tab),
-            Err(error) => self.status = format!("Не удалось открыть вкладку: {error}"),
+            Err(error) => { self.status = format!("Не удалось открыть вкладку: {error}"); cx.notify(); return; }
         }
+        let folder=self.pane_path(self.active_side());
+        if filemanager_core::path_utils::is_network_path(&folder) { self.load_directory(folder,true,cx); }
         self.selected = None; self.marked.clear(); self.anchor = None;
         self.select_first_when_loaded = false;
         self.close_search();
@@ -2271,8 +2275,15 @@ impl Explorer {
     }
 
     fn load_directory(&mut self, folder: PathBuf, force: bool, cx: &mut Context<Self>) {
+        let network = filemanager_core::path_utils::is_network_path(&folder);
+        if network && self.network.listing_reads >= 3 && !self.dirs.is_loading(&folder) {
+            if force { self.network.deferred_refresh.insert(folder); }
+            return;
+        }
+        let force = force || self.network.deferred_refresh.remove(&folder);
         if force { self.forget_thumbs(&folder); }
         let Some(request) = self.dirs.begin(&folder, force) else { return };
+        if network { self.network.listing_reads += 1; }
         let task_path = folder.clone();
         let task = cx.background_spawn(async move {
             // A zip or 7z archive, or a folder in one, reads as a folder.
@@ -2284,6 +2295,7 @@ impl Explorer {
         cx.spawn(async move |weak, cx| {
             let result = task.await.map_err(|error| error.to_string());
             let _ = weak.update(cx, |this, cx| {
+                if network { this.network.listing_reads = this.network.listing_reads.saturating_sub(1); }
                 let visible: HashSet<PathBuf> = this.visible_directories().into_iter().collect();
                 match this.dirs.finish(&folder, request, result, &visible) {
                     directories::Finished::Stale => {}
@@ -2298,6 +2310,13 @@ impl Explorer {
                         }
                         cx.notify();
                     }
+                }
+                if network {
+                    // Prefer the visible active directory before ancestor
+                    // previews. Keep forced invalidations for hidden cached
+                    // paths, but do not start stale preview reads.
+                    this.load_visible_directories(cx);
+                    cx.notify();
                 }
             });
         }).detach();
@@ -2314,8 +2333,19 @@ impl Explorer {
     }
 
     fn load_visible_directories(&mut self, cx: &mut Context<Self>) {
-        for folder in self.visible_directories() {
-            self.load_directory(folder, false, cx);
+        let active = self.pane_path(self.active_side());
+        let mut folders = self.visible_directories();
+        folders.sort_by_key(|folder| folder != &active);
+        for folder in folders { self.load_directory(folder, false, cx); }
+        // Forced invalidation on a hidden folder must not grow an unbounded
+        // backlog. Discard its old cached snapshot, then re-read on demand.
+        let visible: HashSet<_> = self.visible_directories().into_iter().collect();
+        let hidden: Vec<_> = self.network.deferred_refresh.iter().filter(|p| !visible.contains(*p)).cloned().collect();
+        for folder in hidden {
+            self.network.deferred_refresh.remove(&folder);
+            self.dirs.cache.remove(&folder);
+            self.dirs.errors.remove(&folder);
+            self.dirs.refresh_ended(&folder);
         }
     }
 

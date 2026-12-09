@@ -65,6 +65,15 @@ impl Pane {
         Ok(())
     }
 
+    /// Known network locations are restored without a metadata probe.
+    /// Listing I/O remains asynchronous; an offline location is visible and
+    /// retryable instead of disappearing from history.
+    pub fn navigate_location(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
+        let next = DirectoryTarget::location(path)?;
+        self.navigate_resolved(next);
+        Ok(())
+    }
+
     pub(crate) fn navigate_resolved(&mut self, next: DirectoryTarget) {
         let next = next.0;
         if next != self.path {
@@ -116,7 +125,7 @@ impl Pane {
         // and deleted paths. Skip invalid entries without losing the
         // currently accessible location or mixing pane histories.
         while let Some(visit) = self.back.pop() {
-            let Ok(folder) = canonical_directory(&visit.path) else { continue };
+            let Ok(DirectoryTarget(folder)) = DirectoryTarget::location(&visit.path) else { continue };
             if folder == self.path { continue; }
             let old = self.depart(folder);
             push_visit(&mut self.forward, old);
@@ -129,7 +138,7 @@ impl Pane {
 
     pub fn forward(&mut self) -> bool {
         while let Some(visit) = self.forward.pop() {
-            let Ok(folder) = canonical_directory(&visit.path) else { continue };
+            let Ok(DirectoryTarget(folder)) = DirectoryTarget::location(&visit.path) else { continue };
             if folder == self.path { continue; }
             let old = self.depart(folder);
             push_visit(&mut self.back, old);
@@ -158,6 +167,24 @@ impl DirectoryTarget {
     pub fn resolve(path: impl AsRef<Path>) -> io::Result<Self> {
         canonical_directory(path).map(Self)
     }
+
+    /// For previously displayed/remembered paths, never contact a network
+    /// provider from the calling thread. This is not a filesystem capability
+    /// or a claim that the destination currently exists.
+    pub(crate) fn location(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        if crate::path_utils::is_network_path(path) {
+            let absolute = normalize_extended_path(&std::path::absolute(path)?);
+            let text = absolute.to_string_lossy();
+            if text.starts_with(r"\\") && crate::network::unc_path(&text).is_none() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid UNC share"));
+            }
+            return Ok(Self(absolute));
+        }
+        Self::resolve(path)
+    }
+
+    pub(crate) fn into_path(self) -> PathBuf { self.0 }
 }
 
 fn canonical_directory(path: impl AsRef<Path>) -> io::Result<PathBuf> {

@@ -29,6 +29,10 @@ impl Tab {
         let pane = Pane::new(path)?;
         Ok(Self { title: display_name(&pane.path), pane, pinned: false, pin_path: None, view: None, column_widths: Vec::new(), id: next_tab_id() })
     }
+    pub fn new_location(path: impl AsRef<Path>) -> io::Result<Self> {
+        let target = crate::browser::DirectoryTarget::location(path)?;
+        Ok(Self::restored(target.into_path(), false, None))
+    }
     /// Restore metadata without probing an offline network drive.
     pub fn restored(path: PathBuf, pinned: bool, pin_path: Option<PathBuf>) -> Self {
         Self { title: display_name(&path), pane: Pane::restored(path.clone()), pinned,
@@ -71,6 +75,11 @@ impl Tab {
     pub fn active_mut(&mut self) -> &mut Pane { &mut self.pane }
     pub fn navigate(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
         self.pane.navigate(path)?; self.title = display_name(&self.pane.path); Ok(())
+    }
+    pub fn navigate_location(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
+        self.pane.navigate_location(path)?;
+        self.title = display_name(&self.pane.path);
+        Ok(())
     }
     pub fn navigate_resolved(&mut self, target: crate::browser::DirectoryTarget) {
         self.pane.navigate_resolved(target);
@@ -208,9 +217,10 @@ impl Workspace {
     }
     pub fn tab_count(&self) -> usize { self.groups.iter().map(|g|g.tabs.len()).sum() }
     pub fn new_tab(&mut self, id: GroupId, path: impl AsRef<Path>) -> io::Result<()> {
+        let tab = Tab::new_location(path)?;
         if self.tab_count() >= MAX_TABS { return Err(invalid("Не больше ста вкладок")); }
         let g = self.group_mut(id).ok_or_else(|| invalid("Панель закрыта"))?;
-        let tab = Tab::new(path)?.with_view(g.tabs[g.active_tab].view);
+        let tab = tab.with_view(g.tabs[g.active_tab].view);
         g.active_tab += 1; g.tabs.insert(g.active_tab, tab); self.focus(id); self.check(); Ok(())
     }
     pub fn toggle_pin(&mut self, id: GroupId, index: usize) {
@@ -276,7 +286,7 @@ impl Workspace {
             tab
         } else {
             if self.tab_count() >= MAX_TABS { return Err(invalid("Не больше ста вкладок")); }
-            Tab::new(&g.tabs[g.active_tab].pane.path)?.with_view(g.tabs[g.active_tab].view)
+            Tab::new_location(&g.tabs[g.active_tab].pane.path)?.with_view(g.tabs[g.active_tab].view)
         };
         let new = GroupId(self.next_id); self.next_id = self.next_id.checked_add(1).ok_or_else(||invalid("Неверный идентификатор панели"))?;
         let (first,second) = if matches!(edge,Edge::Left|Edge::Top) { (Node::Leaf(new),Node::Leaf(id)) } else { (Node::Leaf(id),Node::Leaf(new)) };
@@ -428,5 +438,33 @@ mod tab_view_tests {
         assert_eq!(ws.active_group().view(), ViewMode::List);
         assert!(ws.reopen_closed());
         assert_eq!(ws.active_group().view(), ViewMode::Thumbnails);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod offline_network_tests {
+    use super::*;
+    #[test]
+    fn network_location_history_and_duplicate_do_not_require_a_live_server() {
+        // Reserved .invalid DNS name: no lookup should be needed at all.
+        let path = PathBuf::from(r"\\papka-offline.invalid\share\folder");
+        let tmp=tempfile::tempdir().unwrap();
+        let mut ws=Workspace::new(tmp.path()).unwrap();
+        ws.active_mut().navigate_location(&path).unwrap();
+        assert_eq!(ws.active_pane().path,path);
+        let group=ws.active;
+        ws.new_tab(group,&path).unwrap();
+        ws.active_group_mut().set_view(ViewMode::Thumbnails);
+        ws.active_mut().set_column_width(path.clone(),Some(400.));
+        ws.close_tab(group,1);
+        assert!(ws.reopen_closed());
+        assert_eq!(ws.active_pane().path,path);
+        assert_eq!(ws.active_group().view(),ViewMode::Thumbnails);
+        assert_eq!(ws.active_tab().column_width(&path),Some(400.));
+        ws.active_mut().navigate_location(tmp.path()).unwrap();
+        assert!(ws.active_pane_mut().back());
+        assert_eq!(ws.active_pane().path,path);
+        assert!(ws.active_pane_mut().forward());
+        assert!(ws.active_mut().navigate_location(r"\\.\C$").is_err());
     }
 }

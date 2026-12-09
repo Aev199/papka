@@ -12,6 +12,8 @@ pub(crate) struct NetworkState {
     pub scanned: bool,
     pub limited: bool,
     pub errors: Vec<u32>,
+    pub(crate) listing_reads: usize,
+    pub(crate) deferred_refresh: std::collections::HashSet<PathBuf>,
     opening: bool,
     open_generation: u64,
 }

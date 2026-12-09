@@ -60,7 +60,12 @@ pub fn network_path(path: &Path) -> Option<PathBuf> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut buffer = vec![0u64; 1024];
         let mut size = (buffer.len() * 8) as u32;
-        let status = unsafe { WNetGetUniversalNameW(wide.as_ptr(), UNIVERSAL_NAME_INFO_LEVEL, buffer.as_mut_ptr().cast(), &mut size) };
+        let mut status = unsafe { WNetGetUniversalNameW(wide.as_ptr(), UNIVERSAL_NAME_INFO_LEVEL, buffer.as_mut_ptr().cast(), &mut size) };
+        if status == 234 && size as usize > buffer.len()*8 && size <= 1024*1024 {
+            buffer.resize((size as usize).div_ceil(8),0);
+            size=(buffer.len()*8) as u32;
+            status=unsafe { WNetGetUniversalNameW(wide.as_ptr(), UNIVERSAL_NAME_INFO_LEVEL, buffer.as_mut_ptr().cast(), &mut size) };
+        }
         if status != 0 { return None; }
         let info = unsafe { &*(buffer.as_ptr() as *const UNIVERSAL_NAME_INFOW) };
         if info.lpUniversalName.is_null() { return None; }
