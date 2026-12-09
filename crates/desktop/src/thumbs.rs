@@ -3,6 +3,7 @@
 //! the DWG's own preview) in the background, one batch at a time, and are
 //! kept in the thumbnail cache on disk.
 use std::collections::{HashMap, HashSet, VecDeque};
+use filemanager_core::panes::ViewMode;
 use std::path::{Path, PathBuf};
 
 use gpui::{AppContext, Context};
@@ -28,8 +29,6 @@ const GROUPS_KEY: &str = "thumbnail_panes";
 
 #[derive(Default)]
 pub(crate) struct Thumbs {
-    /// Panes that show tiles.
-    pub(crate) groups: HashSet<GroupId>,
     /// None: asked for, or no picture.
     map: HashMap<PathBuf, Option<PathBuf>>,
     queue: VecDeque<PathBuf>,
@@ -48,23 +47,42 @@ pub(crate) fn is_picture(path: &Path) -> bool {
 }
 
 impl Explorer {
+    /// One-time compatibility with the old per-pane thumbnail setting.
     pub(crate) fn load_thumb_panes(&mut self) {
         let saved = self.workspaces.as_ref().and_then(|s| s.value(GROUPS_KEY).ok().flatten()).unwrap_or_default();
-        let open = self.browser.leaves();
-        self.thumbs.groups = saved.split(',').filter_map(|id| id.trim().parse::<u64>().ok())
-            .map(GroupId).filter(|id| open.contains(id)).collect();
+        let legacy: HashSet<_> = saved.split(',').filter_map(|id| id.trim().parse::<u64>().ok()).map(GroupId).collect();
+        for group in &mut self.browser.groups {
+            let fallback = if !group.miller && legacy.contains(&group.id) { ViewMode::Thumbnails }
+                else { ViewMode::from_miller(group.miller) };
+            group.materialize_views(fallback);
+            if let Some(project) = &mut group.project {
+                let fallback = ViewMode::from_miller(project.previous_miller);
+                for tab in &mut project.previous {
+                    if tab.view.is_none() { tab.view = Some(fallback); }
+                }
+            }
+        }
     }
 
-    /// Whether `side` shows tiles.
+    /// The displayed mode may briefly differ from the requested, persisted
+    /// mode during a fade. A transition belongs to exactly one tab.
+    pub(crate) fn displayed_view(&self, side: GroupId) -> ViewMode {
+        let Some(group) = self.browser.group(side) else { return ViewMode::Columns };
+        let tab = &group.tabs[group.active_tab];
+        self.motion.modes.get(&side).filter(|motion| motion.tab_id == tab.id())
+            .map(|motion| motion.rendered).unwrap_or_else(|| group.view())
+    }
+
     pub(crate) fn thumbs_view(&self, side: GroupId) -> bool {
-        self.thumbs.groups.contains(&side) && !self.miller(side)
+        self.displayed_view(side) == ViewMode::Thumbnails
     }
 
-    /// Ctrl+1 list, Ctrl+2 columns, Ctrl+3 tiles, for the active pane.
+    /// Ctrl+1/2/3 belongs to the active tab, not the containing panel.
     pub(crate) fn set_view(&mut self, miller: bool, tiles: bool, cx: &mut Context<Self>) {
         use crate::mode_motion::{Mode,ModeMotion,PaneMotion};
         let side = self.active_side();let folder=self.pane_path(side);
-        let current=if self.miller(side){Mode::Columns}else if self.thumbs_view(side){Mode::Thumbnails}else{Mode::List};
+        let tab_id = self.browser.active_tab().id();
+        let current = self.displayed_view(side);
         let target=if miller{Mode::Columns}else if tiles{Mode::Thumbnails}else{Mode::List};
         let selected=self.selected.clone().filter(|p|p.parent()==Some(folder.as_path()));
         let anchor=selected.or_else(||{
@@ -75,23 +93,24 @@ impl Explorer {
             });
             self.folder_view(side,&folder).and_then(|(listing,order)|order.get(top).map(|&i|listing.entries[i].path.clone()))
         });
-        let motion=self.motion.modes.entry(side).or_insert_with(||PaneMotion{transition:ModeMotion::new(current),folder:folder.clone(),anchor:anchor.clone()});
+        // Persist the requested mode now, even if the user switches tabs
+        // before the fade reaches its midpoint.
+        self.browser.active_group_mut().set_view(target);
+        let motion=self.motion.modes.entry(side).or_insert_with(||PaneMotion{tab_id,rendered:current,transition:ModeMotion::new(current),folder:folder.clone(),anchor:anchor.clone()});
+        if motion.tab_id != tab_id { *motion = PaneMotion {tab_id, rendered:current, transition:ModeMotion::new(current), folder:folder.clone(), anchor:anchor.clone()}; }
         motion.folder=folder;motion.anchor=anchor;
         motion.transition.begin(current,target,std::time::Instant::now(),crate::theme::animations());
         cx.notify();
     }
 
     pub(crate) fn commit_view(&mut self,side:GroupId,mode:crate::mode_motion::Mode) {
-        use crate::mode_motion::Mode;
+        let Some(group)=self.browser.group(side) else {return;};
+        let tab_id = group.tabs[group.active_tab].id();
+        let Some(motion) = self.motion.modes.get_mut(&side).filter(|motion| motion.tab_id == tab_id) else {return;};
+        motion.rendered = mode;
         self.motion.grids.remove(&side);self.motion.rows.retain(|(id,_),_|*id!=side);self.motion.lists.retain(|(id,_),_|*id!=side);
         self.column_reveal_keys.remove(&side);
         self.motion.cancel_plate();
-        let Some(group)=self.browser.group_mut(side)else{return;};group.miller=mode==Mode::Columns;
-        if mode==Mode::Thumbnails {self.thumbs.groups.insert(side);}else{self.thumbs.groups.remove(&side);}
-        if let Some(store) = &self.workspaces {
-            let ids: Vec<String> = self.thumbs.groups.iter().map(|id| id.0.to_string()).collect();
-            let _ = store.set_value(GROUPS_KEY, &ids.join(","));
-        }
     }
 
     /// The picture of a tile, once made; asks for it otherwise. Only kinds

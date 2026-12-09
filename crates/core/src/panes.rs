@@ -5,18 +5,36 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GroupId(pub u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode { List, Columns, Thumbnails }
+impl ViewMode {
+    pub fn from_miller(miller: bool) -> Self { if miller { Self::Columns } else { Self::List } }
+    pub fn code(self) -> i64 { match self { Self::List => 0, Self::Columns => 1, Self::Thumbnails => 2 } }
+    pub fn from_code(code: i64) -> Option<Self> { match code { 0 => Some(Self::List), 1 => Some(Self::Columns), 2 => Some(Self::Thumbnails), _ => None } }
+}
+fn next_tab_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 #[derive(Clone, Debug)]
-pub struct Tab { pub pin_path: Option<PathBuf>, pub pinned: bool, pub title: String, pub pane: Pane }
+pub struct Tab {
+    pub pin_path: Option<PathBuf>, pub pinned: bool, pub title: String, pub pane: Pane,
+    /// None only for legacy pane-wide mode; materialized before cross-pane moves.
+    pub view: Option<ViewMode>,
+    id: u64,
+}
 impl Tab {
     pub fn new(path: impl AsRef<Path>) -> io::Result<Self> {
         let pane = Pane::new(path)?;
-        Ok(Self { title: display_name(&pane.path), pane, pinned: false, pin_path: None })
+        Ok(Self { title: display_name(&pane.path), pane, pinned: false, pin_path: None, view: None, id: next_tab_id() })
     }
     /// Restore metadata without probing an offline network drive.
     pub fn restored(path: PathBuf, pinned: bool, pin_path: Option<PathBuf>) -> Self {
         Self { title: display_name(&path), pane: Pane::restored(path.clone()), pinned,
-            pin_path: if pinned { Some(pin_path.unwrap_or(path)) } else { None } }
+            pin_path: if pinned { Some(pin_path.unwrap_or(path)) } else { None }, view: None, id: next_tab_id() }
     }
+    pub fn id(&self) -> u64 { self.id }
+    pub fn with_view(mut self, view: Option<ViewMode>) -> Self { self.view = view; self }
     pub fn active(&self) -> &Pane { &self.pane }
     pub fn active_mut(&mut self) -> &mut Pane { &mut self.pane }
     pub fn navigate(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
@@ -24,7 +42,7 @@ impl Tab {
     }
 }
 #[derive(Clone, Debug)]
-/// `miller`: columns view, otherwise a list; each pane chooses its own.
+/// `miller`: legacy pane-wide view fallback for tabs without an explicit mode.
 /// `project`: the named project the pane shows, if any.
 pub struct Group { pub id: GroupId, pub tabs: Vec<Tab>, pub active_tab: usize, pub miller: bool, pub project: Option<PaneProject> }
 /// A project lives inside one pane: its tabs are the pane's tabs, and the
@@ -32,6 +50,11 @@ pub struct Group { pub id: GroupId, pub tabs: Vec<Tab>, pub active_tab: usize, p
 #[derive(Clone, Debug)]
 pub struct PaneProject { pub name: String, pub previous: Vec<Tab>, pub previous_active: usize, pub previous_miller: bool }
 impl Group {
+    pub fn view(&self) -> ViewMode { self.tabs[self.active_tab].view.unwrap_or(ViewMode::from_miller(self.miller)) }
+    pub fn set_view(&mut self, mode: ViewMode) { self.tabs[self.active_tab].view = Some(mode); }
+    pub fn materialize_views(&mut self, fallback: ViewMode) {
+        for tab in &mut self.tabs { if tab.view.is_none() { tab.view = Some(fallback); } }
+    }
     /// The project's content as a one-pane workspace, saved under its name.
     pub fn project_snapshot(&self) -> Option<(String, Workspace)> {
         let project = self.project.as_ref()?;
@@ -119,7 +142,7 @@ impl Node {
 #[derive(Clone, Debug)]
 pub struct Workspace {
     pub groups: Vec<Group>, pub root: Node, pub active: GroupId,
-    next_id: u64, closed: Vec<(GroupId, PathBuf)>, recent: Vec<GroupId>,
+    next_id: u64, closed: Vec<(GroupId, PathBuf, ViewMode)>, recent: Vec<GroupId>,
 }
 fn invalid(message: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, message) }
 impl Workspace {
@@ -150,15 +173,16 @@ impl Workspace {
     pub fn tab_count(&self) -> usize { self.groups.iter().map(|g|g.tabs.len()).sum() }
     pub fn new_tab(&mut self, id: GroupId, path: impl AsRef<Path>) -> io::Result<()> {
         if self.tab_count() >= MAX_TABS { return Err(invalid("Не больше ста вкладок")); }
-        let tab = Tab::new(path)?;
         let g = self.group_mut(id).ok_or_else(|| invalid("Панель закрыта"))?;
+        let tab = Tab::new(path)?.with_view(g.tabs[g.active_tab].view);
         g.active_tab += 1; g.tabs.insert(g.active_tab, tab); self.focus(id); self.check(); Ok(())
     }
     pub fn toggle_pin(&mut self, id: GroupId, index: usize) {
         if let Some(tab) = self.group_mut(id).and_then(|g|g.tabs.get_mut(index)) { tab.pinned = !tab.pinned; tab.pin_path = tab.pinned.then(||tab.pane.path.clone()); }
     }
     fn remember(&mut self, id: GroupId, tab: &Tab) {
-        self.closed.push((id, tab.pane.path.clone()));
+        let view = tab.view.unwrap_or_else(|| self.group(id).map_or(ViewMode::Columns, |g| ViewMode::from_miller(g.miller)));
+        self.closed.push((id, tab.pane.path.clone(), view));
         if self.closed.len() > CLOSED_TABS_REMEMBERED { self.closed.remove(0); }
     }
     fn remove_tab(&mut self, id: GroupId, index: usize) -> Tab {
@@ -183,9 +207,9 @@ impl Workspace {
     }
     pub fn reopen_closed(&mut self) -> bool {
         if self.tab_count() >= MAX_TABS { return false; }
-        while let Some((id,path)) = self.closed.pop() {
+        while let Some((id,path,view)) = self.closed.pop() {
             let target = if self.group(id).is_some() { id } else { self.active };
-            if self.new_tab(target, path).is_ok() { return true; }
+            if self.new_tab(target, path).is_ok() { self.active_group_mut().set_view(view); return true; }
         } false
     }
     pub fn move_tab_within(&mut self, id: GroupId, from: usize, to: usize) {
@@ -197,7 +221,9 @@ impl Workspace {
     pub fn move_tab(&mut self, from: GroupId, index: usize, to: GroupId, position: usize) -> io::Result<()> {
         if self.group(from).is_none_or(|g| index >= g.tabs.len()) || self.group(to).is_none() { return Err(invalid("Вкладка или панель закрыта")); }
         if from == to { self.move_tab_within(from,index,position); return Ok(()); }
-        let tab = self.remove_tab(from,index);
+        let fallback = ViewMode::from_miller(self.group(from).unwrap().miller);
+        let mut tab = self.remove_tab(from,index);
+        if tab.view.is_none() { tab.view = Some(fallback); }
         let g = self.group_mut(to).unwrap(); let pos = position.min(g.tabs.len()); g.tabs.insert(pos,tab); g.active_tab = pos;
         if self.group(from).unwrap().tabs.is_empty() { self.close_group(from); }
         self.focus(to); self.check(); Ok(())
@@ -208,10 +234,13 @@ impl Workspace {
         let miller = g.miller;
         if source == Some((id,0)) && g.tabs.len() == 1 { return Err(invalid("Нельзя разделить единственную вкладку переносом")); }
         let copy = if let Some((src,index)) = source {
-            self.group(src).and_then(|g|g.tabs.get(index)).ok_or_else(|| invalid("Вкладка закрыта"))?.clone()
+            let source = self.group(src).ok_or_else(|| invalid("Панель закрыта"))?;
+            let mut tab = source.tabs.get(index).ok_or_else(|| invalid("Вкладка закрыта"))?.clone();
+            if tab.view.is_none() { tab.view = Some(ViewMode::from_miller(source.miller)); }
+            tab
         } else {
             if self.tab_count() >= MAX_TABS { return Err(invalid("Не больше ста вкладок")); }
-            Tab::new(&g.tabs[g.active_tab].pane.path)?
+            Tab::new(&g.tabs[g.active_tab].pane.path)?.with_view(g.tabs[g.active_tab].view)
         };
         let new = GroupId(self.next_id); self.next_id = self.next_id.checked_add(1).ok_or_else(||invalid("Неверный идентификатор панели"))?;
         let (first,second) = if matches!(edge,Edge::Left|Edge::Top) { (Node::Leaf(new),Node::Leaf(id)) } else { (Node::Leaf(id),Node::Leaf(new)) };
@@ -227,7 +256,10 @@ impl Workspace {
         let leaves = self.leaves(); let pos = leaves.iter().position(|leaf|*leaf == id).unwrap();
         let next = if pos > 0 { leaves[pos-1] } else { leaves[pos+1] };
         // Closing a pane keeps its pinned tabs: they move to the neighbour.
-        let pinned: Vec<Tab> = self.group(id).unwrap().tabs.iter().filter(|t|t.pinned).cloned().collect();
+        let source = self.group(id).unwrap();
+        let fallback = ViewMode::from_miller(source.miller);
+        let pinned: Vec<Tab> = source.tabs.iter().filter(|t|t.pinned).cloned()
+            .map(|mut tab| { if tab.view.is_none() { tab.view = Some(fallback); } tab }).collect();
         self.group_mut(next).unwrap().tabs.extend(pinned);
         self.groups.retain(|g|g.id != id); self.recent.retain(|old| *old != id);
         let ids: Vec<_> = self.groups.iter().map(|g|g.id).collect(); self.root = self.root.retain(&ids).unwrap();
@@ -248,7 +280,9 @@ impl Workspace {
         for leaf in content.leaves() {
             let source = content.group(leaf).unwrap();
             if leaf == content.active { active_tab = tabs.len() + source.active_tab; }
-            tabs.extend(source.tabs.iter().cloned());
+            tabs.extend(source.tabs.iter().cloned().map(|mut tab| {
+                if tab.view.is_none() { tab.view = Some(ViewMode::from_miller(source.miller)); } tab
+            }));
         }
         if self.tab_count() - g.tabs.len() + tabs.len() > MAX_TABS { return Err(invalid("Не больше ста вкладок")); }
         let miller = content.active_group().miller;
@@ -333,4 +367,30 @@ pub fn tab_titles(paths: &[PathBuf]) -> Vec<String> {
             if let Some(parent) = paths[i].parent() { return format!("{name} · {}",display_name(parent)); }
         } name.clone()
     }).collect()
+}
+
+#[cfg(test)]
+mod tab_view_tests {
+    use super::*;
+    #[test]
+    fn each_tab_keeps_its_view_through_move_split_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(dir.path()).unwrap();
+        let left = ws.active;
+        ws.active_group_mut().set_view(ViewMode::List);
+        ws.new_tab(left, dir.path()).unwrap();
+        assert_eq!(ws.active_group().view(), ViewMode::List);
+        ws.active_group_mut().set_view(ViewMode::Thumbnails);
+        let id = ws.active_tab().id();
+        let right = ws.split(left, Edge::Right, Some((left, 1))).unwrap();
+        assert_eq!(ws.group(left).unwrap().view(), ViewMode::List);
+        assert_eq!(ws.group(right).unwrap().view(), ViewMode::Thumbnails);
+        assert_eq!(ws.active_tab().id(), id);
+        ws.move_tab(right, 0, left, 1).unwrap();
+        assert_eq!(ws.active_group().view(), ViewMode::Thumbnails);
+        ws.close_tab(left, 1);
+        assert_eq!(ws.active_group().view(), ViewMode::List);
+        assert!(ws.reopen_closed());
+        assert_eq!(ws.active_group().view(), ViewMode::Thumbnails);
+    }
 }

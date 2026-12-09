@@ -3,7 +3,7 @@ use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
 use gpui::{prelude::*, px, ClickEvent, Context, Div, ScrollHandle, Stateful, Window};
 use crate::{ContextMenu, Explorer, cascade_menu::{Kind, Rect}};
 use crate::theme::*;
-use gpui_component::InteractiveElementExt;
+use gpui_component::ElementExt;
 
 type Action = Rc<dyn Fn(&mut Explorer, bool, &mut Window, &mut Context<Explorer>)>;
 

@@ -6,8 +6,7 @@ const FADE_IN: Duration = crate::motion::MODE_FADE_IN;
 // Keep a faint layout at the handover: no fully empty/white frame.
 const LOW:f32=0.12;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mode { List, Columns, Thumbnails }
+pub(crate) use filemanager_core::panes::ViewMode as Mode;
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
@@ -134,6 +133,8 @@ mod tests {
 }
 
 pub(crate) struct PaneMotion {
+    pub tab_id: u64,
+    pub rendered: Mode,
     pub transition:ModeMotion,
     pub anchor:Option<std::path::PathBuf>,
     pub folder:std::path::PathBuf,

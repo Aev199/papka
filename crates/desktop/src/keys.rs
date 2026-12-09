@@ -129,7 +129,7 @@ impl Explorer {
 
     /// Whether a pane shows columns rather than a list.
     pub(crate) fn miller(&self, side: GroupId) -> bool {
-        self.browser.group(side).is_none_or(|group| group.miller)
+        self.displayed_view(side) == filemanager_core::panes::ViewMode::Columns
     }
 
     pub(crate) fn pane_path(&self, side: GroupId) -> PathBuf {
@@ -1223,7 +1223,7 @@ impl Explorer {
         self.pane_column_widths.retain(|id,_|ids.contains(id));
         self.column_scroll_handles.retain(|id,_|ids.contains(id));
         self.history_column_offset.retain(|id,_|ids.contains(id));
-        self.thumbs.groups.retain(|id| ids.contains(id));
+
         self.motion.grids.retain(|id,_| ids.contains(id));
         self.motion.rows.retain(|(id,_),_| ids.contains(id));
         self.motion.lists.retain(|(id,_),_| ids.contains(id));

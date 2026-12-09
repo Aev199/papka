@@ -46,3 +46,7 @@ CI 48252193485: compile succeeded, 288 core tests passed and one failed (templat
 Every ordinary visible menu action now registers its existing click callback as a keyboard command, without duplicating filesystem logic. Up/Down wrap over enabled rows, Enter invokes the focused action, Right opens a cascade, Left/Escape back out. Main menu and child panels track their scrolling. Stable row keys and opening serial guard against stale action callbacks. Breadcrumb and tab-list actions participate too. Disabled rows no longer execute on click. This needs Windows CI and GUI verification.
 
 Review safeguards: menu paste/terminal actions refuse to target an unrelated folder after navigation fails. Creation prompt cannot open during an active transfer. Registry binary template cache limited to 32 MiB total. Keyboard registration also records the actual cascade trigger geometry.
+
+## Per-tab views (additional requested feature)
+
+List/Columns/Thumbnails are now tab-owned, with nullable SQLite view_mode columns for both live and project-return tabs; old group settings are inherited, including the previous session's thumbnail_panes flag. Requested modes are stored immediately, and a fade is scoped to a stable runtime tab ID so rapid switching cannot overwrite another tab. New tabs inherit the current tab's mode; moved/split/pinned/reopened tabs retain their own. Tests cover movement/reopening and SQLite/project-return roundtrip. CI 48255274352 failed due to missing ElementExt import; corrected in this batch. Windows validation still required.

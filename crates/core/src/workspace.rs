@@ -1,5 +1,5 @@
 //! Lightweight, explicit workspace bookmarks. File contents are never stored.
-use crate::panes::{Workspace, Group, GroupId, Node, Tab, MAX_GROUPS, MAX_RESTORED_TABS};
+use crate::panes::{Workspace, Group, GroupId, Node, Tab, ViewMode, MAX_GROUPS, MAX_RESTORED_TABS};
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection};
 use std::fs;
@@ -146,6 +146,16 @@ impl WorkspaceStore {
                 path TEXT NOT NULL, pinned INTEGER NOT NULL, pin_path TEXT,
                 PRIMARY KEY(workspace_name,group_id,position),
                 FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);").map_err(db_error)?;
+        // Nullable columns distinguish legacy pane-wide modes from a saved
+        // explicit List/Columns/Thumbnails choice.
+        for table in ["workspace_tabs", "pane_previous_tabs"] {
+            let has_mode = {
+                let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})")).map_err(db_error)?;
+                let cols = stmt.query_map([], |r| r.get::<_, String>(1)).map_err(db_error)?;
+                cols.collect::<Result<Vec<_>, _>>().map_err(db_error)?.iter().any(|col| col == "view_mode")
+            };
+            if !has_mode { conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN view_mode INTEGER;")).map_err(db_error)?; }
+        }
         conn.execute_batch("CREATE TABLE IF NOT EXISTS interface_preferences (
             id INTEGER PRIMARY KEY CHECK(id=1),light INTEGER NOT NULL,
             show_hidden INTEGER NOT NULL,show_sidebar INTEGER NOT NULL,show_inspector INTEGER NOT NULL
@@ -191,23 +201,23 @@ impl WorkspaceStore {
         Workspace::from_parts(browser.groups.clone(), browser.root.clone(), browser.active)?;
         tx.execute("INSERT INTO workspaces(name,active_tab,miller_mode) VALUES(?1,?2,?3)
             ON CONFLICT(name) DO UPDATE SET active_tab=excluded.active_tab,miller_mode=excluded.miller_mode",
-            params![name,browser.active_group().active_tab as i64,browser.active_group().miller]).map_err(db_error)?;
+            params![name,browser.active_group().active_tab as i64,browser.active_group().view()==ViewMode::Columns]).map_err(db_error)?;
         for table in ["workspace_tabs","workspace_groups","workspace_layout","pane_projects","pane_previous_tabs"] {
             tx.execute(&format!("DELETE FROM {table} WHERE workspace_name=?1"),params![name]).map_err(db_error)?;
         }
         for group in &browser.groups {
             let id = i64::try_from(group.id.0).map_err(|_|io::Error::new(io::ErrorKind::InvalidInput,"Неверный идентификатор панели"))?;
-            tx.execute("INSERT INTO workspace_groups(workspace_name,group_id,active_tab,miller_mode) VALUES(?1,?2,?3,?4)",params![name,id,group.active_tab as i64,group.miller]).map_err(db_error)?;
+            tx.execute("INSERT INTO workspace_groups(workspace_name,group_id,active_tab,miller_mode) VALUES(?1,?2,?3,?4)",params![name,id,group.active_tab as i64,group.view()==ViewMode::Columns]).map_err(db_error)?;
             for (position,tab) in group.tabs.iter().enumerate() {
-                tx.execute("INSERT INTO workspace_tabs(workspace_name,group_id,position,left_path,right_path,focus_right,pinned,pin_path)
-                    VALUES(?1,?2,?3,?4,NULL,0,?5,?6)",params![name,id,position as i64,tab.pane.path.to_string_lossy(),tab.pinned,tab.pin_path.as_ref().map(|p|p.to_string_lossy())]).map_err(db_error)?;
+                tx.execute("INSERT INTO workspace_tabs(workspace_name,group_id,position,left_path,right_path,focus_right,pinned,pin_path,view_mode)
+                    VALUES(?1,?2,?3,?4,NULL,0,?5,?6,?7)",params![name,id,position as i64,tab.pane.path.to_string_lossy(),tab.pinned,tab.pin_path.as_ref().map(|p|p.to_string_lossy()),tab.view.map(ViewMode::code)]).map_err(db_error)?;
             }
             if let Some(project) = &group.project {
                 tx.execute("INSERT INTO pane_projects VALUES(?1,?2,?3,?4,?5)",
                     params![name,id,project.name,project.previous_active as i64,project.previous_miller]).map_err(db_error)?;
                 for (position,tab) in project.previous.iter().enumerate() {
-                    tx.execute("INSERT INTO pane_previous_tabs VALUES(?1,?2,?3,?4,?5,?6)",params![name,id,position as i64,
-                        tab.pane.path.to_string_lossy(),tab.pinned,tab.pin_path.as_ref().map(|p|p.to_string_lossy())]).map_err(db_error)?;
+                    tx.execute("INSERT INTO pane_previous_tabs(workspace_name,group_id,position,path,pinned,pin_path,view_mode) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![name,id,position as i64,
+                        tab.pane.path.to_string_lossy(),tab.pinned,tab.pin_path.as_ref().map(|p|p.to_string_lossy()),tab.view.map(ViewMode::code)]).map_err(db_error)?;
                 }
             }
         }
@@ -371,7 +381,7 @@ impl WorkspaceStore {
         if let Some(w) = workspace.as_mut() {
             for group in &mut w.groups { for tab in &mut group.tabs {
                 if let Some(anchor) = tab.pin_path.clone().filter(|_|tab.pinned) {
-                    *tab = Tab::restored(anchor.clone(), true, Some(anchor));
+                    *tab = Tab::restored(anchor.clone(), true, Some(anchor)).with_view(tab.view);
                 }
             } }
         }
@@ -382,12 +392,12 @@ impl WorkspaceStore {
         let mut stmt = conn.prepare("SELECT group_id,project,previous_active,previous_miller FROM pane_projects WHERE workspace_name=?1").map_err(db_error)?;
         let projects = stmt.query_map(params![name],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,bool>(3)?)))
             .map_err(db_error)?.collect::<Result<Vec<_>,_>>().map_err(db_error)?;
-        let mut tabs = conn.prepare("SELECT path,pinned,pin_path FROM pane_previous_tabs WHERE workspace_name=?1 AND group_id=?2 ORDER BY position LIMIT 101").map_err(db_error)?;
+        let mut tabs = conn.prepare("SELECT path,pinned,pin_path,view_mode FROM pane_previous_tabs WHERE workspace_name=?1 AND group_id=?2 ORDER BY position LIMIT 101").map_err(db_error)?;
         for (id,project,active,miller) in projects {
             let Some(group) = w.groups.iter_mut().find(|g| g.id.0 as i64 == id) else { continue };
-            let previous: Vec<Tab> = tabs.query_map(params![name,id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,Option<String>>(2)?)))
+            let previous: Vec<Tab> = tabs.query_map(params![name,id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<i64>>(3)?)))
                 .map_err(db_error)?.collect::<Result<Vec<_>,_>>().map_err(db_error)?
-                .into_iter().map(|(path,pinned,anchor)| Tab::restored(PathBuf::from(path),pinned,anchor.map(PathBuf::from))).collect();
+                .into_iter().map(|(path,pinned,anchor,mode)| Tab::restored(PathBuf::from(path),pinned,anchor.map(PathBuf::from)).with_view(mode.and_then(ViewMode::from_code))).collect();
             // A pane must always have tabs to return to.
             let previous = if previous.is_empty() { group.tabs.clone() } else { previous };
             let previous_active = (active.max(0) as usize).min(previous.len()-1);
@@ -404,9 +414,9 @@ impl WorkspaceStore {
         let Some((old_active,miller)) = settings else { return Ok(None); };
         let layout = conn.query_row("SELECT tree,active_group FROM workspace_layout WHERE workspace_name=?1",params![name],
             |r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).optional().map_err(db_error)?;
-        let mut stmt = conn.prepare("SELECT group_id,position,left_path,right_path,pinned,pin_path FROM workspace_tabs
+        let mut stmt = conn.prepare("SELECT group_id,position,left_path,right_path,pinned,pin_path,view_mode FROM workspace_tabs
             WHERE workspace_name=?1 ORDER BY group_id,position LIMIT 201").map_err(db_error)?;
-        let rows = stmt.query_map(params![name], |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,bool>(4)?,r.get::<_,Option<String>>(5)?)))
+        let rows = stmt.query_map(params![name], |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,bool>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,Option<i64>>(6)?)))
             .map_err(db_error)?.collect::<Result<Vec<_>,_>>().map_err(db_error)?;
         if rows.len() > MAX_RESTORED_TABS { return Ok(None); }
         if let Some((tree,active)) = &layout {
@@ -419,9 +429,9 @@ impl WorkspaceStore {
             for (id,active_tab,view) in &saved {
                 if *id < 0 { continue; } saved_ids.push(GroupId(*id as u64));
                 let mut tabs = Vec::new(); let mut selected = 0;
-                for (_,position,path,_,pin,anchor) in rows.iter().filter(|row|row.0 == *id) {
+                for (_,position,path,_,pin,anchor,mode) in rows.iter().filter(|row|row.0 == *id) {
                     if !keep_missing && !Path::new(path).is_dir() { continue; }
-                    let tab = Tab::restored(PathBuf::from(path), *pin, anchor.as_ref().map(PathBuf::from));
+                    let tab = Tab::restored(PathBuf::from(path), *pin, anchor.as_ref().map(PathBuf::from)).with_view(mode.and_then(ViewMode::from_code));
                     if *position <= *active_tab { selected = tabs.len(); } tabs.push(tab);
                 }
                 if !tabs.is_empty() { groups.push(Group { id: GroupId(*id as u64), tabs, active_tab: selected, miller: view.unwrap_or(miller), project: None }); }
@@ -447,9 +457,9 @@ impl WorkspaceStore {
         }
         // Legacy saves and damaged layouts open every accessible tab in one group.
         let mut tabs = Vec::new(); let mut selected = 0; let mut right_paths = Vec::new(); let mut right_active = None;
-        for (_,position,left,right,pin,anchor) in &rows {
+        for (_,position,left,right,pin,anchor,mode) in &rows {
             if keep_missing || Path::new(left).is_dir() {
-                let tab = Tab::restored(PathBuf::from(left), *pin, anchor.as_ref().map(PathBuf::from)); if *position <= old_active { selected = tabs.len(); } tabs.push(tab);
+                let tab = Tab::restored(PathBuf::from(left), *pin, anchor.as_ref().map(PathBuf::from)).with_view(mode.and_then(ViewMode::from_code)); if *position <= old_active { selected = tabs.len(); } tabs.push(tab);
             }
             if layout.is_none() {
                 if let Some(path) = right {
@@ -564,6 +574,28 @@ mod tests {
         store.set_value("list_widths", "140,110,90").unwrap();
         store.set_value("list_widths", "200,110,90").unwrap();
         assert_eq!(store.value("list_widths").unwrap().as_deref(), Some("200,110,90"));
+    }
+
+    #[test]
+    fn per_tab_modes_roundtrip_including_project_return_tabs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::open(tmp.path().join("views.sqlite3")).unwrap();
+        let mut browser = Workspace::new(tmp.path()).unwrap();
+        let group = browser.active;
+        browser.active_group_mut().set_view(ViewMode::List);
+        browser.new_tab(group, tmp.path()).unwrap();
+        browser.active_group_mut().set_view(ViewMode::Columns);
+        browser.new_tab(group, tmp.path()).unwrap();
+        browser.active_group_mut().set_view(ViewMode::Thumbnails);
+        browser.start_project(group, "Test").unwrap();
+        browser.active_group_mut().set_view(ViewMode::List);
+        store.save("session", &browser).unwrap();
+        let mut loaded = store.load("session").unwrap().unwrap();
+        let views: Vec<_> = loaded.active_group().tabs.iter().map(|t| t.view).collect();
+        assert_eq!(views, [Some(ViewMode::List), Some(ViewMode::Columns), Some(ViewMode::List)]);
+        loaded.close_project(group).unwrap();
+        assert_eq!(loaded.active_group().view(), ViewMode::Thumbnails);
+        assert_eq!(loaded.active_group().tabs[0].view, Some(ViewMode::List));
     }
 
     #[test]

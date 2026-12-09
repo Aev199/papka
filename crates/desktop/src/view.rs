@@ -493,6 +493,13 @@ impl Explorer {
         let scope_key=self.browser.group(group).map_or((0,0),|g|(g.active_tab,g.tabs.len()));
         self.manual_drag.landings.scope(group.0,&self.pane_path(group),scope_key);
         if let Some(spatial)=self.motion.spatial.get(&group){spatial.scope(scope_key);}
+        let tab_id = self.browser.group(group).map(|g|g.tabs[g.active_tab].id());
+        if self.motion.modes.get(&group).is_some_and(|motion| Some(motion.tab_id) != tab_id) {
+            self.motion.modes.remove(&group);
+            self.motion.spatial.remove(&group);
+            self.column_reveal_keys.remove(&group);
+            self.motion.cancel_plate();
+        }
         let (opacity,commit)=self.motion.modes.get_mut(&group).map_or((1.,None),|m|{
             let (opacity,_,commit)=m.transition.sample(now,crate::theme::animations());
             if m.transition.active(){self.motion.late_frame.set(true);} (opacity,commit)
