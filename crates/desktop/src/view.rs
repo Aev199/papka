@@ -2268,9 +2268,24 @@ impl Explorer {
             let badge = |text: String| div().flex_none().px_1p5().rounded_sm().text_size(px(ui::CAPTION_TEXT))
                 .bg(rgb(crate::palette::mix(themed(ACCENT_SOFT), themed(SELECTED_BORDER), ink))).text_color(rgb(ink_color(TEXT_MUTED)))
                 .child(text);
-            let name = name_cell().flex().items_center().gap_1p5()
-                .child(div().min_w_0().truncate()
-                    .on_prepaint(track_shared_label(self.motion.spatial.get(&side).filter(|_|folder==self.pane_path(side)).cloned(),path.clone())).child(entry.name.clone()));
+            let mut label = div().min_w_0().truncate()
+                .on_prepaint(track_shared_label(self.motion.spatial.get(&side).filter(|_|folder==self.pane_path(side)).cloned(),path.clone()))
+                .child(entry.name.clone());
+            if !list_mode {
+                if let (Some(group), Some(vertical), Some(horizontal)) = (self.browser.group(side),
+                    self.scroll_handles.get(&(side, folder.to_path_buf())), self.column_scroll_handles.get(&side)) {
+                    let tab = group.tabs[group.active_tab].id();
+                    let vertical = vertical.0.borrow().base_handle.clone();
+                    let horizontal = horizontal.clone();
+                    let tips = self.name_tips.clone();
+                    let path = path.clone();
+                    let name = entry.name.clone();
+                    label = label.on_prepaint(move |bounds, window, app| {
+                        tips.record(side, tab, &path, &name, bounds, &vertical, &horizontal, window, app);
+                    });
+                }
+            }
+            let name = name_cell().flex().items_center().gap_1p5().child(label);
             let name = match &stack {
                 Some(Stacked::Head { key, label, others, expanded }) => {
                     let (folder_key, key) = (folder.to_path_buf(), key.clone());
@@ -4110,6 +4125,15 @@ impl Render for Explorer {
         if panel_moving {window.request_animation_frame();}
         let pane_width=(window_width-sidebar_width-inspector_width).max(240.);
         self.pane_width=pane_width/self.browser.groups.len() as f32;
+        let tips_enabled = !self.search.active && !self.renaming && !self.file_drag && self.marquee.is_none()
+            && self.column_resize.is_none() && self.motion.layout.drag.is_none()
+            && self.address_editing.is_none() && self.context_menu.is_none()
+            && !self.motion.surfaces.menu.retained() && !self.interface_modal()
+            && self.dialog_content().is_none() && self.quick_look.is_none()
+            && self.transfers.pending.is_none() && self.bulk_rename.is_none()
+            && self.bulk_rename_errors.is_empty() && !self.about_open
+            && !self.updates.dialog && self.version_editing.is_none();
+        self.name_tips.begin(tips_enabled, self.active_side(), self.browser.active_tab().id(), self.selected.as_deref());
         let body=if self.search.active {self.search_results(cx).into_any_element()} else {
             self.layout_view(&self.browser.root.clone(),viewport,instant,cx)
         };
@@ -4139,6 +4163,7 @@ impl Render for Explorer {
             .text_color(rgb(TEXT)).text_size(px(ui::BODY_TEXT))
             .key_context("Filemanager")
             .capture_key_down(cx.listener(|this,event:&gpui::KeyDownEvent,window,cx|{
+                this.name_tips.clear();
                 if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt
                     && this.cascade_key(event.keystroke.key.as_str(), window, cx) {
                     cx.stop_propagation();
@@ -4203,6 +4228,10 @@ impl Render for Explorer {
                 }
             }))
             .on_mouse_move(cx.listener(|this,event: &gpui::MouseMoveEvent,window,cx| {
+                if !event.dragging() && this.browser.leaves().iter().any(|&id|this.miller(id)) {
+                    this.name_tips.mouse();
+                    window.refresh();
+                }
                 // Root runs after rows and columns: they have claimed the target.
                 this.spring_settle();
                 this.edge_scroll_settle();
@@ -4379,6 +4408,18 @@ impl Render for Explorer {
                     .child(self.title_bar(window,cx))
                         .child(div().flex_1().min_h_0().overflow_hidden().child(panels))
                     .child(self.status_bar((window_width-sidebar_width).max(0.),cx))));
+        // Only actual measured, visible filename cells participate. The
+        // overlay has no input handlers or occlusion, and is below menus.
+        if let Some(tip) = self.name_tips.tip(window) {
+            root = root.child(deferred(anchored().position(gpui::point(px(tip.x),px(tip.y)))
+                .snap_to_window_with_margin(px(8.)).child(
+                    div().w(px(tip.width)).px_2().py_1().rounded(px(ui::CONTROL_RADIUS))
+                        .bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG))
+                        .text_color(rgb(TEXT)).text_size(px(ui::BODY_TEXT)).opacity(tip.alpha)
+                        .child(tip.name))).with_priority(1));
+        }
+        let tips = self.name_tips.clone();
+        root = root.child(gpui::canvas(move |_, window, _| tips.finish(window), |_, _, _, _| {}).absolute().size_0());
         let now=std::time::Instant::now();let animate=crate::theme::animations();
         if self.context_menu.is_none() && (self.palette.is_some() || self.settings.is_some() || self.dialog_content().is_some() || self.tour.is_some() || self.comparison.is_some() || self.about_open || self.bulk_rename.is_some() || !self.bulk_rename_errors.is_empty() || self.transfers.pending.is_some() || self.updates.dialog || self.version_editing.is_some()) {
             self.motion.surfaces.menu=Default::default();

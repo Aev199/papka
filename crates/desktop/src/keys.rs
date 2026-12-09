@@ -413,6 +413,7 @@ impl Explorer {
         select: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        self.name_tips.clear();
         self.leave_project_card(side, cx);
         self.marquee=None;
         self.focus_group(side,cx);
@@ -622,7 +623,10 @@ impl Explorer {
                 None => self.motion.plate_moved(side, &folder, position, position),
             }
         }
-        self.navigate_side(side, &folder, Some(path), cx);
+        self.navigate_side(side, &folder, Some(path.clone()), cx);
+        if self.miller(side) && self.selected.as_ref() == Some(&path) {
+            self.name_tips.keyboard(side, self.browser.active_tab().id(), path);
+        }
     }
 
     /// Enter / double-click: folders open in place, files in their
@@ -1164,7 +1168,12 @@ impl Explorer {
         // In the quick look ← → turn the pages of a PDF.
         if self.quick_look_paged() { self.quick_look_page(-1, cx); return; }
         if self.thumbs_view(self.active_side()) { self.move_selection(-1, None, cx); return; }
-        if self.miller(self.active_side()) { self.go_up(cx); }
+        if self.miller(self.active_side()) {
+            self.go_up(cx);
+            if let Some(path) = self.selected.clone() {
+                self.name_tips.keyboard(self.active_side(), self.browser.active_tab().id(), path);
+            }
+        }
     }
 
     pub(crate) fn key_column_right(&mut self, _: &ColumnRight, _: &mut Window, cx: &mut Context<Self>) {

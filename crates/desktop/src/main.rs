@@ -32,6 +32,7 @@ mod list_motion;
 mod dock_motion;
 mod tab_reorder;
 mod popup_motion;
+mod name_tips;
 mod mode_motion;
 mod column_reveal;
 mod spatial_motion;
@@ -468,8 +469,9 @@ struct Explorer {
     list_scroll_handles: HashMap<GroupId, gpui::ScrollHandle>,
     column_reveal_keys: HashMap<GroupId, String>,
     history_column_offset: HashMap<GroupId, (PathBuf, f32)>,
-    /// Shared width of Miller columns, changed by dragging any column edge.
+    /// Fixed default width for new Miller columns.
     column_width: f32,
+    name_tips: name_tips::NameTips,
     column_resize: Option<ColumnResize>,
 
     /// Widths of the list columns Изменён, Тип, Размер; the name takes the rest.
@@ -755,6 +757,7 @@ impl Explorer {
                 .and_then(|text| text.parse::<f32>().ok()).filter(|width| width.is_finite())
                 .map_or(crate::layout::COLUMN_DEFAULT, |width| width.clamp(crate::layout::COLUMN_MIN, crate::layout::COLUMN_MAX)),
             column_resize: None,
+            name_tips: Default::default(),
             list_widths: workspaces.as_ref().and_then(|store| store.value(LIST_WIDTHS).ok().flatten())
                 .and_then(|text| layout::parse_list_widths(&text)).unwrap_or(layout::LIST_DEFAULT),
             pane_list_widths: HashMap::new(),
