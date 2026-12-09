@@ -903,6 +903,7 @@ impl Explorer {
     }
 
     fn add_tab(&mut self, cx: &mut Context<Self>) {
+        self.network.invalidate_open();
         // The new tab is shown: a project card over the pane gives way.
         self.leave_project_card(self.browser.active, cx);
         self.remember_navigation_view();
@@ -980,6 +981,7 @@ impl Explorer {
     }
 
     fn open_in_new_tab(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        self.network.invalidate_open();
         self.leave_project_card(self.browser.active, cx);
         self.remember_navigation_view();
         self.history_column_offset.clear();

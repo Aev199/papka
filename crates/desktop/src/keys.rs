@@ -978,6 +978,10 @@ impl Explorer {
     /// Escape never submits a filesystem change or silently cancels a copy.
     /// It only dismisses transient UI state and a pending Recycle approval.
     pub(crate) fn key_dismiss(&mut self, _: &DismissOverlay, window: &mut Window, cx: &mut Context<Self>) {
+        if self.network.cancel_open() {
+            self.status = "Сетевой переход отменён".into();
+            cx.notify();
+        }
         if self.version_editing.is_some() { self.close_version_rules(window, cx); return; }
         if self.close_error.take().is_some() {cx.notify();return;}
         if self.dismiss_project_card(cx) {return;}
@@ -1219,6 +1223,8 @@ impl Explorer {
 
     pub(crate) fn focus_group(&mut self, id: GroupId, cx: &mut Context<Self>) {
         if self.browser.active != id && self.browser.group(id).is_some() {
+            self.network.invalidate_open();
+            self.name_tips.clear();
             self.motion.cancel_plate();
             self.remember_navigation_view();
             let active = self.active_side();

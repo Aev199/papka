@@ -58,6 +58,7 @@ impl Candidate {
 struct State {
     input: Input,
     enabled: bool,
+    active: Option<(GroupId,u64)>,
     observed: Option<Candidate>,
     candidate: Option<Candidate>,
     since: Option<Instant>,
@@ -93,6 +94,10 @@ impl NameTips {
         let mut state = self.0.borrow_mut();
         state.enabled = enabled;
         state.observed = None;
+        let changed = state.active.replace((active,tab)).is_some_and(|old|old!=(active,tab));
+        if changed {
+            state.candidate=None;state.since=None;
+        }
         if !enabled || matches!(&state.input, Input::Keyboard(key) if key.group != active || key.tab != tab || selected != Some(key.path.as_path())) {
             state.input = Input::Idle; state.candidate = None; state.since = None;
         }

@@ -1,7 +1,7 @@
 //! Network operations only on explicit user request. One worker per action
 //! type, with result ownership tied to the original tab and folder.
 use std::{path::PathBuf, sync::{Arc,atomic::{AtomicBool,Ordering}}};
-use gpui::{Context,Window};
+use gpui::{Context,Focusable,Window};
 use filemanager_core::{browser::DirectoryTarget,network::Share};
 use crate::Explorer;
 
@@ -18,6 +18,11 @@ pub(crate) struct NetworkState {
 impl NetworkState {
     pub fn invalidate_open(&mut self) {
         self.open_generation = self.open_generation.wrapping_add(1);
+    }
+    pub fn cancel_open(&mut self) -> bool {
+        if !self.opening { return false; }
+        self.invalidate_open();
+        true
     }
 }
 impl Explorer {
@@ -53,14 +58,26 @@ impl Explorer {
     }
 
     pub(crate) fn connect_network_address(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+        self.network.invalidate_open();
         self.address_editing=Some(self.active_side());
         self.address_input.update(cx, |input,cx|input.set_value(r"\\server\share",window,cx));
-        window.focus(&self.address_input.focus_handle(cx),cx);
+        let focus=self.address_input.focus_handle(cx);
+        window.focus(&focus,cx);
         self.status="Введите UNC-путь (\\\\сервер\\ресурс)".into();
         cx.notify();
     }
 
     pub(crate) fn open_network_location(&mut self,path:PathBuf,cx:&mut Context<Self>) {
+        // UNC paths from the user address bar are validated lexically before
+        // reaching Win32. Mapped drive paths keep their original aliases.
+        let normalized=filemanager_core::path_utils::normalize_extended_path(&path);
+        let path=if normalized.to_string_lossy().starts_with(r"\\") {
+            let Some(path)=filemanager_core::network::unc_path(&normalized.to_string_lossy()) else {
+                self.status="Введите полный путь к общему ресурсу: \\\\сервер\\ресурс".into();
+                cx.notify();return;
+            };
+            path
+        } else { normalized };
         if self.network.opening {
             self.status="Сетевой запрос ещё выполняется. Можно продолжать работу в других папках.".into();
             cx.notify();return;
@@ -78,7 +95,10 @@ impl Explorer {
             let _=weak.update(cx, |this,cx| {
                 this.network.opening=false;
                 if this.network.open_generation!=generation || this.active_side()!=group
-                    || this.browser.active_tab().id()!=tab || this.pane_path(group)!=from {
+                    || this.browser.active_tab().id()!=tab || this.pane_path(group)!=from
+                    || this.interface_modal() || this.renaming || this.creating_folder
+                    || this.context_menu.is_some() || this.confirm_recycle.is_some()
+                    || this.search.active || this.quick_look.is_some() {
                     cx.notify();return;
                 }
                 match result {

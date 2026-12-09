@@ -53,10 +53,16 @@ mod provider {
         fn drop(&mut self) { unsafe { WNetCloseEnum(self.0); } }
     }
     // Copy provider strings only while the parent enumeration buffer lives.
-    fn read_string(raw: *const u16) -> Option<String> {
+    fn read_string(raw: *const u16, buffer: &[u64]) -> Option<String> {
         if raw.is_null() { return None; }
-        let len = (0..32768).find(|&i| unsafe { *raw.add(i) == 0 })?;
-        Some(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(raw, len) }))
+        let base = buffer.as_ptr() as usize;
+        let offset = (raw as usize).checked_sub(base)?;
+        let bytes = buffer.len()*8;
+        if offset >= bytes || offset % 2 != 0 { return None; }
+        let available = ((bytes-offset)/2).min(32768);
+        let slice = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>().add(offset).cast::<u16>(), available) };
+        let len = slice.iter().position(|&c|c==0)?;
+        Some(String::from_utf16_lossy(&slice[..len]))
     }
     struct Scan<'a> {
         shares: BTreeMap<String, Share>,
@@ -106,12 +112,14 @@ mod provider {
                 for item in items {
                     if self.stop() { return; }
                     if scope != RESOURCE_GLOBALNET || item.dwUsage & RESOURCEUSAGE_CONNECTABLE != 0 {
-                        if let Some(remote) = read_string(item.lpRemoteName) { insert_share(&mut self.shares,&remote); }
+                        if let Some(remote) = read_string(item.lpRemoteName, &buffer) { insert_share(&mut self.shares,&remote); }
                     }
                     // Descend only into provider containers; never open a
                     // filesystem directory or enumerate files on a share.
                     if scope == RESOURCE_GLOBALNET && item.dwUsage & RESOURCEUSAGE_CONTAINER != 0 {
-                        self.walk(scope, item as *const _, depth+1);
+                        if self.containers < MAX_CONTAINERS && depth < 4 {
+                            self.walk(scope, item as *const _, depth+1);
+                        } else { self.limited = true; }
                     }
                 }
             }

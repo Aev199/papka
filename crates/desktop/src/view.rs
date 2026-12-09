@@ -4257,7 +4257,8 @@ impl Render for Explorer {
                 }
             }))
             .on_mouse_move(cx.listener(|this,event: &gpui::MouseMoveEvent,window,cx| {
-                if !event.dragging() && this.browser.leaves().iter().any(|&id|this.miller(id)) {
+                if !event.dragging() && !this.interface_modal() && this.context_menu.is_none()
+                    && this.browser.leaves().iter().any(|&id|this.miller(id)) {
                     this.name_tips.mouse();
                     window.refresh();
                 }
