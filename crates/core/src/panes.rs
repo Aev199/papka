@@ -21,19 +21,51 @@ pub struct Tab {
     pub pin_path: Option<PathBuf>, pub pinned: bool, pub title: String, pub pane: Pane,
     /// None only for legacy pane-wide mode; materialized before cross-pane moves.
     pub view: Option<ViewMode>,
+    column_widths: Vec<(PathBuf, u16)>,
     id: u64,
 }
 impl Tab {
     pub fn new(path: impl AsRef<Path>) -> io::Result<Self> {
         let pane = Pane::new(path)?;
-        Ok(Self { title: display_name(&pane.path), pane, pinned: false, pin_path: None, view: None, id: next_tab_id() })
+        Ok(Self { title: display_name(&pane.path), pane, pinned: false, pin_path: None, view: None, column_widths: Vec::new(), id: next_tab_id() })
     }
     /// Restore metadata without probing an offline network drive.
     pub fn restored(path: PathBuf, pinned: bool, pin_path: Option<PathBuf>) -> Self {
         Self { title: display_name(&path), pane: Pane::restored(path.clone()), pinned,
-            pin_path: if pinned { Some(pin_path.unwrap_or(path)) } else { None }, view: None, id: next_tab_id() }
+            pin_path: if pinned { Some(pin_path.unwrap_or(path)) } else { None }, view: None, column_widths: Vec::new(), id: next_tab_id() }
     }
     pub fn id(&self) -> u64 { self.id }
+    pub fn column_width(&self, folder: &Path) -> Option<f32> {
+        self.column_widths.iter().find(|(path,_)| path == folder).map(|(_,width)| *width as f32)
+    }
+    pub fn set_column_width(&mut self, folder: PathBuf, width: Option<f32>) {
+        self.column_widths.retain(|(path,_)| path != &folder);
+        if let Some(width) = width.filter(|width| width.is_finite()) {
+            if self.column_widths.len() >= 128 { self.column_widths.remove(0); }
+            self.column_widths.push((folder, width.round().clamp(150., 1200.) as u16));
+        }
+    }
+    pub(crate) fn encode_column_widths(&self) -> String {
+        // Match existing workspace path serialization.
+        let values: Vec<_> = self.column_widths.iter().map(|(path,width)| (path.to_string_lossy(), *width)).collect();
+        serde_json::to_string(&values).unwrap_or_default()
+    }
+    pub(crate) fn with_column_widths(mut self, encoded: Option<&str>) -> Self {
+        if let Some(encoded) = encoded.filter(|s| s.len() <= 1024 * 1024) {
+            if let Ok(values) = serde_json::from_str::<Vec<(String,u16)>>(encoded) {
+                for (path,width) in values.into_iter().take(128) {
+                    if !path.is_empty() && (150..=1200).contains(&width) {
+                        self.set_column_width(PathBuf::from(path), Some(width as f32));
+                    }
+                }
+            }
+        }
+        self
+    }
+    pub(crate) fn restore_at_pin(&mut self, anchor: PathBuf) {
+        self.pane = Pane::restored(anchor.clone());
+        self.title = display_name(&anchor);
+    }
     pub fn with_view(mut self, view: Option<ViewMode>) -> Self { self.view = view; self }
     pub fn active(&self) -> &Pane { &self.pane }
     pub fn active_mut(&mut self) -> &mut Pane { &mut self.pane }
@@ -142,7 +174,7 @@ impl Node {
 #[derive(Clone, Debug)]
 pub struct Workspace {
     pub groups: Vec<Group>, pub root: Node, pub active: GroupId,
-    next_id: u64, closed: Vec<(GroupId, PathBuf, ViewMode)>, recent: Vec<GroupId>,
+    next_id: u64, closed: Vec<(GroupId, PathBuf, ViewMode, Vec<(PathBuf,u16)>)>, recent: Vec<GroupId>,
 }
 fn invalid(message: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, message) }
 impl Workspace {
@@ -182,7 +214,7 @@ impl Workspace {
     }
     fn remember(&mut self, id: GroupId, tab: &Tab) {
         let view = tab.view.unwrap_or_else(|| self.group(id).map_or(ViewMode::Columns, |g| ViewMode::from_miller(g.miller)));
-        self.closed.push((id, tab.pane.path.clone(), view));
+        self.closed.push((id, tab.pane.path.clone(), view, tab.column_widths.clone()));
         if self.closed.len() > CLOSED_TABS_REMEMBERED { self.closed.remove(0); }
     }
     fn remove_tab(&mut self, id: GroupId, index: usize) -> Tab {
@@ -207,9 +239,9 @@ impl Workspace {
     }
     pub fn reopen_closed(&mut self) -> bool {
         if self.tab_count() >= MAX_TABS { return false; }
-        while let Some((id,path,view)) = self.closed.pop() {
+        while let Some((id,path,view,widths)) = self.closed.pop() {
             let target = if self.group(id).is_some() { id } else { self.active };
-            if self.new_tab(target, path).is_ok() { self.active_group_mut().set_view(view); return true; }
+            if self.new_tab(target, path).is_ok() { self.active_group_mut().set_view(view); self.active_mut().column_widths = widths; return true; }
         } false
     }
     pub fn move_tab_within(&mut self, id: GroupId, from: usize, to: usize) {

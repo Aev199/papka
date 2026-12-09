@@ -646,16 +646,47 @@ impl Explorer {
 
     pub(crate) fn finish_column_resize(&mut self) {
         let Some(resize) = self.column_resize.take() else { return };
-        // Panes still on the old shared width keep it: only this one changed.
-        for id in self.browser.leaves() {
-            if id != resize.group && !self.pane_column_widths.contains_key(&id) {
-                self.pane_column_widths.insert(id, self.column_width);
+        if (resize.width - resize.start_width).abs() > 0.5 {
+            self.set_column_width(resize.group, resize.tab, resize.folder, Some(resize.width));
+        }
+        self.column_reveal_keys.remove(&resize.group);
+    }
+
+    fn set_column_width(&mut self, group: GroupId, tab: u64, folder: PathBuf, width: Option<f32>) {
+        if let Some(group_state) = self.browser.group_mut(group) {
+            if let Some(target) = group_state.tabs.get_mut(group_state.active_tab).filter(|t| t.id() == tab) {
+                target.set_column_width(folder, width);
+                self.motion.column_reveals.remove(&group);
+                self.column_reveal_keys.remove(&group);
             }
         }
-        self.column_width = self.column_width_for(resize.group);
-        if let Some(store)=&self.workspaces {
-            let _=store.set_value(crate::COLUMN_WIDTH, &format!("{:.0}", self.column_width));
+    }
+
+    fn fit_miller_column(&mut self, group: GroupId, tab: u64, folder: &Path, window: &mut Window) {
+        let Some((listing, order)) = self.folder_view(group, folder) else { return; };
+        let font = window.text_style().font();
+        let system = window.text_system().clone();
+        let measure = |text: &str, size: f32| -> f32 {
+            let run = gpui::TextRun { len: text.len(), font: font.clone(), color: gpui::black(), background_color: None,
+                underline: None, strikethrough: None, letter_spacing: None };
+            system.shape_line(text.to_string().into(), px(size), &[run], None).width / px(1.)
+        };
+        let title = browser::display_name(folder);
+        let mut widest = measure(&title, ui::SECONDARY_TEXT) + 24.;
+        for &index in order.iter().take(5000) {
+            let entry = &listing.entries[index];
+            let mut reserved = 48.; // padding, icon, gap, border, resize grip
+            if entry.is_directory { reserved += 24.; }
+            if self.label_of(&entry.path).is_some() { reserved += 14.; }
+            match self.stack_role(group, folder, &entry.path) {
+                Some(Stacked::Head { label, others, .. }) => reserved += measure(&format!("{label} +{others}"), ui::CAPTION_TEXT) + 42.,
+                Some(Stacked::Member { label, .. }) => reserved += measure(&label, ui::CAPTION_TEXT) + 34.,
+                None => {}
+            }
+            widest = widest.max(measure(&entry.name, ui::BODY_TEXT) + reserved);
+            if widest >= crate::layout::COLUMN_MAX { break; }
         }
+        self.set_column_width(group, tab, folder.to_path_buf(), Some(widest.ceil().clamp(crate::layout::COLUMN_MIN, crate::layout::COLUMN_MAX)));
     }
 
     pub(crate) fn open_tour(&mut self, cx: &mut Context<Self>) {
@@ -1454,8 +1485,8 @@ impl Explorer {
                     if active { self.motion.late_frame.set(true); }
                 }
             }
-            let reveal_key = format!("{group_id}-{:?}-{:?}-{}", path, folders.last(), pane_width as u32);
-            let widths = crate::layout::column_widths(pane_width, folders.len(), self.column_width_for(side));
+            let widths = self.column_widths_for(side, &folders);
+            let reveal_key = format!("{group_id}-{:?}-{:?}-{}-{:?}", path, folders.last(), pane_width as u32, widths);
             let logical_width = widths.iter().sum::<f32>().max(pane_width);
             if let Some((saved_path, offset)) = self.history_column_offset.remove(&side) {
                 if saved_path == path {
@@ -1511,15 +1542,32 @@ impl Explorer {
                 let reveal_tab = self.browser.group(side).map(|group|group.tabs[group.active_tab].id());
                 let reveal_last = folders.last().cloned();
                 let (alpha,slide)=poses[index];
+                let resize_folder = folder.clone();
+                let resize_tab = reveal_tab.unwrap_or(0);
+                let resize_width = widths[index];
                 let column = div().relative().w(px(widths[index])).h_full().flex_none()
                     .child(div().relative().left(px(slide)).size_full().opacity(alpha.max(0.18)).child(column))
                     .child(div().id(("column-resize", index)).absolute().right_0().top_0().bottom_0().w(px(6.))
                         .cursor_col_resize().hover(|style| style.bg(rgb(BORDER_STRONG)))
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            if this.interface_modal() { return; }
-                            this.column_resize = Some(crate::ColumnResize { group: side, start_x: event.position.x, start_width: this.column_width_for(side) });
+                            if this.interface_modal() || this.browser.group(side).is_none_or(|g| g.tabs[g.active_tab].id() != resize_tab) { return; }
+                            this.focus_group(side,cx);
                             this.marquee = None;
+                            this.motion.column_reveals.remove(&side);
+                            if event.click_count >= 2 {
+                                this.column_resize = None;
+                                if event.modifiers.alt {
+                                    this.set_column_width(side, resize_tab, resize_folder.clone(), None);
+                                } else {
+                                    this.fit_miller_column(side, resize_tab, &resize_folder, window);
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            this.column_resize = Some(crate::ColumnResize { group: side, tab: resize_tab, folder: resize_folder.clone(),
+                                start_x: event.position.x, start_width: resize_width, width: resize_width });
+                            cx.notify();
                         })))
                     .when(index == current_index, |column| column.on_prepaint(move |bounds, _, cx| {
                         let reveal_scroll = reveal_scroll.clone();
@@ -1531,9 +1579,10 @@ impl Explorer {
                         cx.defer(move |cx| {
                             let _ = weak.update(cx, |this, cx| {
                                 // A deferred layout callback must not scroll a different tab/path.
-                                if !this.miller(side) || this.pane_path(side) != reveal_path
+                                if this.column_resize.is_some() || !this.miller(side) || this.pane_path(side) != reveal_path
                                     || this.browser.group(side).map(|group|group.tabs[group.active_tab].id()) != reveal_tab
                                     || this.pane_columns(side).last() != reveal_last.as_ref() { return; }
+                                if this.column_widths_for(side, &this.pane_columns(side)) != reveal_widths { return; }
                                 if this.column_reveal_keys.get(&side) == Some(&reveal_key) {
                                     return;
                                 }
@@ -4200,9 +4249,12 @@ impl Render for Explorer {
                         this.column_resize = None;
                         return;
                     }
-                    let resize = this.column_resize.as_ref().unwrap();
-                    let width = crate::layout::resize_columns(resize.start_width, (event.position.x - resize.start_x) / px(1.));
-                    this.pane_column_widths.insert(resize.group, width);
+                    let resize = this.column_resize.as_mut().unwrap();
+                    if this.browser.group(resize.group).is_none_or(|g|g.tabs[g.active_tab].id() != resize.tab) {
+                        this.column_resize = None;
+                        return;
+                    }
+                    resize.width = crate::layout::resize_columns(resize.start_width, (event.position.x - resize.start_x) / px(1.));
                     cx.notify();
                 } else { this.move_marquee(event,cx); }
             }))

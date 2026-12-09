@@ -1,9 +1,8 @@
 //! Pure geometry used by the native renderer.
-/// Miller columns share one width (Atlas/Finder style): navigation adds or
-/// removes a column but never re-flows the others.
+/// Miller columns use a fixed default width and explicit per-folder overrides.
 pub const COLUMN_DEFAULT: f32 = 220.;
 pub const COLUMN_MIN: f32 = 150.;
-pub const COLUMN_MAX: f32 = 600.;
+pub const COLUMN_MAX: f32 = 1200.;
 /// Row heights of «Плотность строк»: compact, normal, roomy.
 pub const DENSITIES: [f32; 3] = [22., 24., 28.];
 static ROW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(24f32.to_bits());
@@ -35,12 +34,13 @@ pub fn column_capacity(width: f32) -> usize {
 pub fn column_motion_extent(logical:f32,viewport:f32,offset:f32,moving:bool)->f32 {
     if moving {logical.max(viewport-offset.min(0.))}else{logical}
 }
-/// Every column gets `base` until they no longer fit; then all shrink
-/// evenly, down to `COLUMN_MIN`, after which the strip scrolls.
-pub fn column_widths(width: f32, count: usize, base: f32) -> Vec<f32> {
-    let base = base.clamp(COLUMN_MIN, COLUMN_MAX);
-    let each = if count as f32 * base <= width { base } else { (width / count as f32).floor().clamp(COLUMN_MIN, base) };
-    vec![each; count]
+/// Widths never depend on viewport size, depth or selection. Horizontal
+/// scrolling is the only response to an overflowing trail.
+pub fn column_widths(_width: f32, count: usize, base: f32) -> Vec<f32> {
+    vec![base.clamp(COLUMN_MIN, COLUMN_MAX); count]
+}
+pub fn column_width_plan(base: f32, overrides: impl IntoIterator<Item=Option<f32>>) -> Vec<f32> {
+    overrides.into_iter().map(|width| width.filter(|w| w.is_finite()).unwrap_or(base).clamp(COLUMN_MIN, COLUMN_MAX)).collect()
 }
 /// Keep the complete trail; viewport width must not delete navigation context.
 pub fn column_paths(
@@ -79,7 +79,7 @@ pub fn reveal_column_offset(
         offset,
     )
 }
-/// Dragging any column edge changes the shared width.
+/// Resize one column, never its neighbours.
 pub fn resize_columns(start: f32, delta: f32) -> f32 {
     if delta.is_finite() { (start + delta).clamp(COLUMN_MIN, COLUMN_MAX) } else { start }
 }
@@ -142,15 +142,21 @@ mod tests {
         assert!(column_widths(430., 0, 220.).is_empty());
     }
     #[test]
-    fn full_window_shrinks_columns_evenly() {
-        assert_eq!(column_widths(1000., 5, 220.), vec![200.; 5]);
-        assert_eq!(column_widths(1000., 5, 220.).iter().sum::<f32>(), 1000.);
+    fn full_window_overflows_without_resizing_columns() {
+        assert_eq!(column_widths(1000., 5, 220.), vec![220.; 5]);
+        assert_eq!(column_widths(1000., 5, 220.).iter().sum::<f32>(), 1100.);
     }
     #[test]
     fn deep_chain_overflows_instead_of_crushing_columns() {
         let widths = column_widths(600., 7, 220.);
-        assert_eq!(widths, vec![COLUMN_MIN; 7]);
+        assert_eq!(widths, vec![220.; 7]);
         assert!(widths.iter().sum::<f32>() > 600.);
+    }
+    #[test]
+    fn per_column_widths_do_not_depend_on_depth_or_window_width() {
+        assert_eq!(column_width_plan(220., [None,Some(480.),None]), [220.,480.,220.]);
+        assert_eq!(column_width_plan(220., [None,Some(480.),None,None,None]), [220.,480.,220.,220.,220.]);
+        assert_eq!(column_width_plan(220., [Some(f32::NAN),Some(5000.),Some(20.)]), [220.,COLUMN_MAX,COLUMN_MIN]);
     }
     #[test]
     fn list_columns_resize_one_at_a_time() {
@@ -175,7 +181,7 @@ mod tests {
         assert_eq!(fit_list_column(1e6, 16.), LIST_MAX);
     }
     #[test]
-    fn resizing_changes_the_shared_width_within_limits() {
+    fn resizing_changes_only_explicit_width_within_limits() {
         assert_eq!(resize_columns(220., 40.), 260.);
         assert_eq!(resize_columns(220., -500.), COLUMN_MIN);
         assert_eq!(resize_columns(220., 5000.), COLUMN_MAX);

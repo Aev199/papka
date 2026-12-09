@@ -6,7 +6,9 @@ const FADE_IN: Duration = crate::motion::MODE_FADE_IN;
 // Keep a faint layout at the handover: no fully empty/white frame.
 const LOW:f32=0.12;
 
-pub(crate) use filemanager_core::panes::ViewMode as Mode;
+// Keep the standalone clock probe independent of GUI/core linkage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode { List, Columns, Thumbnails }
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {

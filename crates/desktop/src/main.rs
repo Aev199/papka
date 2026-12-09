@@ -87,8 +87,11 @@ use transfers::Transfer;
 
 struct ColumnResize {
     group: GroupId,
+    tab: u64,
+    folder: PathBuf,
     start_x: Pixels,
     start_width: f32,
+    width: f32,
 }
 
 /// Internal drag-and-drop payload. Dropping only stages a path; no file
@@ -468,8 +471,7 @@ struct Explorer {
     /// Shared width of Miller columns, changed by dragging any column edge.
     column_width: f32,
     column_resize: Option<ColumnResize>,
-    /// Each pane's own column width; `column_width` (the last set) starts new ones.
-    pane_column_widths: HashMap<GroupId, f32>,
+
     /// Widths of the list columns Изменён, Тип, Размер; the name takes the rest.
     list_widths: [f32; 4],
     /// Dragging a list column border: column, start x, start width.
@@ -753,7 +755,6 @@ impl Explorer {
                 .and_then(|text| text.parse::<f32>().ok()).filter(|width| width.is_finite())
                 .map_or(crate::layout::COLUMN_DEFAULT, |width| width.clamp(crate::layout::COLUMN_MIN, crate::layout::COLUMN_MAX)),
             column_resize: None,
-            pane_column_widths: HashMap::new(),
             list_widths: workspaces.as_ref().and_then(|store| store.value(LIST_WIDTHS).ok().flatten())
                 .and_then(|text| layout::parse_list_widths(&text)).unwrap_or(layout::LIST_DEFAULT),
             pane_list_widths: HashMap::new(),

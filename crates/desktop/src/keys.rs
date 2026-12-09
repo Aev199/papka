@@ -276,8 +276,14 @@ impl Explorer {
         if let Some(store) = &self.workspaces { let _ = store.set_value(crate::STACK_VERSIONS, if enabled { "1" } else { "0" }); }
     }
 
-    pub(crate) fn column_width_for(&self, group: GroupId) -> f32 {
-        self.pane_column_widths.get(&group).copied().unwrap_or(self.column_width)
+    pub(crate) fn column_width_for(&self, group: GroupId, folder: &Path) -> f32 {
+        let Some(g) = self.browser.group(group) else { return self.column_width; };
+        let tab = &g.tabs[g.active_tab];
+        self.column_resize.as_ref().filter(|r| r.group == group && r.tab == tab.id() && r.folder == folder)
+            .map(|r| r.width).or_else(|| tab.column_width(folder)).unwrap_or(self.column_width)
+    }
+    pub(crate) fn column_widths_for(&self, group: GroupId, folders: &[PathBuf]) -> Vec<f32> {
+        crate::layout::column_width_plan(self.column_width, folders.iter().map(|folder| Some(self.column_width_for(group, folder))))
     }
 
     /// Windows keeps counting quick clicks in one spot: 3, 4, … After a
@@ -988,7 +994,7 @@ impl Explorer {
             cx.notify();return;
         }
         if let Some(resize) = self.column_resize.take() {
-            self.pane_column_widths.insert(resize.group, resize.start_width);
+            self.column_reveal_keys.remove(&resize.group);
             cx.notify();
             return;
         }
@@ -1220,7 +1226,6 @@ impl Explorer {
         if self.dock_hover.is_some_and(|(id,_)|!ids.contains(&id)) {self.dock_hover=None;}
         self.pane_measured_widths.retain(|id,_|ids.contains(id));
         self.pane_list_widths.retain(|id,_|ids.contains(id));
-        self.pane_column_widths.retain(|id,_|ids.contains(id));
         self.column_scroll_handles.retain(|id,_|ids.contains(id));
         self.history_column_offset.retain(|id,_|ids.contains(id));
 

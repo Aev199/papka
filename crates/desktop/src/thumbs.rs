@@ -70,7 +70,11 @@ impl Explorer {
         let Some(group) = self.browser.group(side) else { return ViewMode::Columns };
         let tab = &group.tabs[group.active_tab];
         self.motion.modes.get(&side).filter(|motion| motion.tab_id == tab.id())
-            .map(|motion| motion.rendered).unwrap_or_else(|| group.view())
+            .map(|motion| match motion.rendered {
+                crate::mode_motion::Mode::List => ViewMode::List,
+                crate::mode_motion::Mode::Columns => ViewMode::Columns,
+                crate::mode_motion::Mode::Thumbnails => ViewMode::Thumbnails,
+            }).unwrap_or_else(|| group.view())
     }
 
     pub(crate) fn thumbs_view(&self, side: GroupId) -> bool {
@@ -82,7 +86,7 @@ impl Explorer {
         use crate::mode_motion::{Mode,ModeMotion,PaneMotion};
         let side = self.active_side();let folder=self.pane_path(side);
         let tab_id = self.browser.active_tab().id();
-        let current = self.displayed_view(side);
+        let current = match self.displayed_view(side) { ViewMode::List => Mode::List, ViewMode::Columns => Mode::Columns, ViewMode::Thumbnails => Mode::Thumbnails };
         let target=if miller{Mode::Columns}else if tiles{Mode::Thumbnails}else{Mode::List};
         let selected=self.selected.clone().filter(|p|p.parent()==Some(folder.as_path()));
         let anchor=selected.or_else(||{
@@ -95,7 +99,7 @@ impl Explorer {
         });
         // Persist the requested mode now, even if the user switches tabs
         // before the fade reaches its midpoint.
-        self.browser.active_group_mut().set_view(target);
+        self.browser.active_group_mut().set_view(match target { Mode::List => ViewMode::List, Mode::Columns => ViewMode::Columns, Mode::Thumbnails => ViewMode::Thumbnails });
         let motion=self.motion.modes.entry(side).or_insert_with(||PaneMotion{tab_id,rendered:current,transition:ModeMotion::new(current),folder:folder.clone(),anchor:anchor.clone()});
         if motion.tab_id != tab_id { *motion = PaneMotion {tab_id, rendered:current, transition:ModeMotion::new(current), folder:folder.clone(), anchor:anchor.clone()}; }
         motion.folder=folder;motion.anchor=anchor;
