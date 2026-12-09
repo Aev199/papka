@@ -11,7 +11,8 @@ use filemanager_core::shell_items::Item;
 use gpui::{Context, ElementId, SharedString, Stateful, Div, div, prelude::*, px};
 use gpui_component::tooltip::Tooltip;
 
-use crate::Explorer;
+use crate::{ContextMenu, Explorer};
+use crate::cascade_menu::Kind as CascadeKind;
 use crate::theme::*;
 use crate::view::small_icon;
 
@@ -30,9 +31,7 @@ pub(crate) enum ShellActions {
         token: u64,
         paths: Vec<PathBuf>,
         items: Vec<Item>,
-        /// The submenu unfolded in place, by its index in `items`, and the
-        /// one unfolded inside it, by its index there.
-        open: Option<(usize, Option<usize>)>,
+        loading: std::collections::HashSet<(usize, Option<usize>)>,
     },
     Failed(String),
 }
@@ -88,7 +87,7 @@ impl Explorer {
         #[cfg(not(windows))]
         {
             if std::env::var_os("PAPKA_SAMPLE_SHELL_MENU").is_some() {
-                ShellActions::Ready { token: 0, paths, items: sample(), open: None }
+                ShellActions::Ready { token: 0, paths, items: sample(), loading: Default::default() }
             } else {
                 ShellActions::None
             }
@@ -123,7 +122,7 @@ impl Explorer {
                         return;
                     };
                     menu.shell = match result {
-                        Ok((token, items)) => ShellActions::Ready { token, paths, items, open: None },
+                        Ok((token, items)) => ShellActions::Ready { token, paths, items, loading: Default::default() },
                         Err(error) => ShellActions::Failed(error.to_string()),
                     };
                     cx.notify();
@@ -135,28 +134,27 @@ impl Explorer {
     /// Unfolds or folds a submenu of the Explorer part; `path` is its index
     /// at the top and, for one inside it, its index there. A submenu not
     /// read yet is read now: only what the user opens costs time.
-    fn toggle_shell_submenu(&mut self, serial: u64, path: (usize, Option<usize>), cx: &mut Context<Self>) {
-        let Some(crate::ContextMenu { shell: ShellActions::Ready { open, items, token, .. }, .. }) =
+    pub(crate) fn expand_shell_cascade(&mut self, serial: u64, path: (usize, Option<usize>), cx: &mut Context<Self>) {
+        let Some(crate::ContextMenu { shell: ShellActions::Ready { loading, items, token, .. }, .. }) =
             self.context_menu.as_mut().filter(|menu| menu.serial == serial) else { return };
+        if loading.contains(&path) { return; }
         let (top, inner) = path;
-        *open = match (*open, inner) {
-            (Some((was, None)), None) if was == top => None,
-            (Some((was, Some(old))), Some(new)) if was == top && old == new => Some((top, None)),
-            _ => Some(path),
-        };
         let item = match inner {
             None => items.get_mut(top),
             Some(inner) => items.get_mut(top).and_then(|item| item.children.get_mut(inner)),
         };
         let Some(number) = item.filter(|item| item.children.is_empty()).and_then(|item| item.submenu) else { cx.notify(); return };
         let token = *token;
+        loading.insert(path);
         cx.notify();
         #[cfg(windows)]
         cx.spawn(async move |this, cx| {
             let result = filemanager_core::shell_menu::expand(token, number);
             let _ = this.update(cx, |this, cx| {
-                let Some(crate::ContextMenu { shell: ShellActions::Ready { items, .. }, .. }) =
+                let Some(crate::ContextMenu { shell: ShellActions::Ready { items, loading, token: active, .. }, .. }) =
                     this.context_menu.as_mut().filter(|menu| menu.serial == serial) else { return };
+                if *active != token { return; }
+                loading.remove(&path);
                 let item = match inner {
                     None => items.get_mut(top),
                     Some(inner) => items.get_mut(top).and_then(|item| item.children.get_mut(inner)),
@@ -166,7 +164,11 @@ impl Explorer {
                         item.submenu = None;
                         item.children = if children.is_empty() { vec![Item { enabled: false, ..Item::command("Пусто", u32::MAX) }] } else { children };
                     }
-                    (_, Err(error)) => this.status = format!("Подменю Проводника не прочитано: {error}"),
+                    (Some(item), Err(error)) => {
+                        item.submenu = None;
+                        item.children = vec![Item { enabled: false, ..Item::command("Не удалось прочитать", u32::MAX) }];
+                        this.status = format!("Подменю Проводника не прочитано: {error}");
+                    }
                     _ => {}
                 }
                 cx.notify();
@@ -178,7 +180,7 @@ impl Explorer {
 
     /// Runs a command of the Explorer part. Windows does the work, past
     /// Papka's journal and Ctrl+Z, as when chosen in Explorer itself.
-    fn run_shell_action(&mut self, token: u64, command: u32, label: String, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub(crate) fn run_shell_action(&mut self, token: u64, command: u32, label: String, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.context_menu = None;
         cx.notify();
         #[cfg(windows)]
@@ -217,7 +219,9 @@ impl Explorer {
     }
 
     /// The Explorer part of the menu, appended to Papka's own commands.
-    pub(crate) fn shell_section(&self, mut list: Stateful<Div>, shell: &ShellActions, serial: u64, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(crate) fn shell_section(&self, mut list: Stateful<Div>, menu: &ContextMenu, cx: &mut Context<Self>) -> Stateful<Div> {
+        let serial = menu.serial;
+        let shell = &menu.shell;
         let caption = |text: &'static str| div().h(px(22.)).flex_none().px_2().flex().items_center()
             .text_size(px(11.)).text_color(rgb(TEXT_DIM)).child(text);
         let rule = || div().my_1().flex_none().h(px(1.)).bg(rgb(BORDER));
@@ -238,51 +242,23 @@ impl Explorer {
                     .tooltip(move |window, cx| Tooltip::new(error.clone()).build(window, cx)));
             }
             ShellActions::Ready { items, .. } if items.is_empty() => {}
-            ShellActions::Ready { token, paths, items, open } => {
+            ShellActions::Ready { token, paths, items, .. } => {
                 list = list.child(rule()).child(caption("Проводник"));
                 let token = *token;
-                let command_row = |id: ElementId, item: &Item, indent: f32, cx: &mut Context<Self>| {
-                    let (command, label, paths) = (item.command, item.label.clone(), paths.clone());
-                    Self::shell_row(id, &item.label, item.enabled && command.is_some(), indent, item.checked, None)
-                        .when_some(command.filter(|_| item.enabled), |row, command| row.on_click(cx.listener(move |this, _, _, cx| {
-                            this.run_shell_action(token, command, label.clone(), paths.clone(), cx);
-                        })))
-                };
-                let open = *open;
                 for (index, item) in items.iter().enumerate() {
                     if item.separator { list = list.child(rule()); continue; }
-                    let folds = !item.children.is_empty() || item.submenu.is_some();
-                    if !folds {
-                        list = list.child(command_row(("shell", index).into(), item, 0., cx));
-                        continue;
-                    }
-                    let unfolded = open.is_some_and(|(top, _)| top == index);
-                    list = list.child(Self::shell_row(("shell", index), &item.label, item.enabled, 0., false, Some(unfolded))
-                        .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.toggle_shell_submenu(serial, (index, None), cx); })));
-                    if !unfolded { continue; }
-                    if item.children.is_empty() {
-                        list = list.child(div().h(px(24.)).flex_none().pl(px(34.)).flex().items_center().text_size(px(12.)).text_color(rgb(TEXT_DIM)).child("Читается…"));
-                        continue;
-                    }
-                    // The submenu unfolds in place; one inside it unfolds one step further in.
-                    for (child_index, child) in item.children.iter().enumerate() {
-                        let id = index * 1000 + child_index;
-                        if child.separator { list = list.child(rule()); continue; }
-                        let child_folds = !child.children.is_empty() || child.submenu.is_some();
-                        if !child_folds {
-                            list = list.child(command_row(("shell-sub", id).into(), child, 18., cx));
-                            continue;
-                        }
-                        let child_open = open == Some((index, Some(child_index)));
-                        list = list.child(Self::shell_row(("shell-sub", id), &child.label, child.enabled, 18., false, Some(child_open))
-                            .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.toggle_shell_submenu(serial, (index, Some(child_index)), cx); })));
-                        if !child_open { continue; }
-                        if child.children.is_empty() {
-                            list = list.child(div().h(px(24.)).flex_none().pl(px(52.)).flex().items_center().text_size(px(12.)).text_color(rgb(TEXT_DIM)).child("Читается…"));
-                        }
-                        for (deep_index, deep) in child.children.iter().enumerate().filter(|(_, deep)| !deep.separator && deep.children.is_empty() && deep.submenu.is_none()) {
-                            list = list.child(command_row(("shell-deep", id * 1000 + deep_index).into(), deep, 36., cx));
-                        }
+                    if !item.children.is_empty() || item.submenu.is_some() {
+                        list = list.child(Self::cascade_trigger(menu, CascadeKind::Shell(index), ("shell-cascade", index),
+                            "fm/command.svg", item.label.clone(), item.enabled, cx));
+                    } else {
+                        let (command, label, paths) = (item.command, item.label.clone(), paths.clone());
+                        list = list.child(Self::shell_row(("shell", index), &item.label, item.enabled && command.is_some(), 0., item.checked, None)
+                            .when_some(command.filter(|_| item.enabled), |row, command| row.on_click(cx.listener(move |this, _, _, cx| {
+                                if this.context_menu.as_ref().is_some_and(|menu| menu.serial == serial
+                                    && matches!(&menu.shell, ShellActions::Ready { token: active, .. } if *active == token)) {
+                                    this.run_shell_action(token, command, label.clone(), paths.clone(), cx);
+                                }
+                            }))));
                     }
                 }
             }

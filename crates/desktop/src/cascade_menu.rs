@@ -3,7 +3,7 @@ use std::time::Instant;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Kind { Create, CopyAs, Labels, Staged }
+pub(crate) enum Kind { Create, CopyAs, Labels, Staged, Shell(usize), ShellChild(usize, usize) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
@@ -19,6 +19,7 @@ pub(crate) struct Open {
 pub(crate) struct Cascade {
     pub anchors: Rc<RefCell<HashMap<Kind, Rect>>>,
     pub open: Option<Open>,
+    pub nested: Option<Open>,
     pub focused: Option<Kind>,
     pub pending: Option<Kind>,
     pub ticket: u64,
@@ -35,11 +36,24 @@ impl Cascade {
     pub fn show(&mut self, kind: Kind) {
         self.pending = None;
         self.ticket = self.ticket.wrapping_add(1);
+        if let Kind::ShellChild(top, _) = kind {
+            if self.open.as_ref().is_none_or(|open| open.kind != Kind::Shell(top)) { return; }
+            if self.nested.as_ref().is_some_and(|open| open.kind == kind) { return; }
+            self.nested = Some(Open { kind, selected: 0, opened: Instant::now() });
+            return;
+        }
         if self.open.as_ref().is_some_and(|open| open.kind == kind) { return; }
+        self.nested = None;
         self.focused = Some(kind);
         self.open = Some(Open { kind, selected: 0, opened: Instant::now() });
     }
+    pub fn close_nested(&mut self) {
+        self.pending = None;
+        self.ticket = self.ticket.wrapping_add(1);
+        self.nested = None;
+    }
     pub fn close(&mut self) {
+        self.nested = None;
         self.pending = None;
         self.ticket = self.ticket.wrapping_add(1);
         self.open = None;
@@ -70,6 +84,20 @@ mod tests {
         assert_eq!(placement(row, 240., 150., (900., 600.)), (356., 442.));
         let (x, y) = placement(row, 240., 150., (260., 160.));
         assert!(x >= 8. && y >= 8.);
+    }
+    #[test]
+    fn nested_shell_cascade_requires_its_own_parent() {
+        let mut state = Cascade::default();
+        state.show(Kind::Shell(1));
+        state.show(Kind::ShellChild(2, 0));
+        assert!(state.nested.is_none());
+        state.show(Kind::ShellChild(1, 0));
+        assert_eq!(state.nested.as_ref().unwrap().kind, Kind::ShellChild(1, 0));
+        state.close_nested();
+        assert_eq!(state.open.as_ref().unwrap().kind, Kind::Shell(1));
+        state.show(Kind::ShellChild(1, 2));
+        state.show(Kind::Create);
+        assert!(state.nested.is_none());
     }
     #[test]
     fn leaving_or_switching_invalidates_delayed_open() {

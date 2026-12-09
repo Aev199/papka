@@ -34,3 +34,7 @@ Native group triggers can also be selected with Up/Down and opened with Enter/Ri
 ### ShellNew
 
 Read-only discovery of registered Windows extension ShellNew entries, on a background worker; append supported types to Create. Supports NullFile, binary Data, and local FileName templates (absolute paths or standard ShellNew/Templates folders). No registry changes, Command or Handler execution. 16 MiB maximum per template, up to 128 types, discovery cached for the window lifetime. Creation uses the original target directory, the existing operation journal and no-clobber staged publishing; successful operations retain the existing undo semantics. Template content and type availability depend on installed applications. Actual Windows registry integration and menu hit-testing require manual testing.
+
+### Windows extension cascades
+
+System submenu roots and one nested level now use native cascade placement, delayed hover, click and arrow/Enter navigation; lazy expansion is deduplicated by menu serial and shell token. More deeply nested extension commands remain accessible through the native Explorer menu (Shift+right-click), not through Papka's cascade. Windows COM handlers retain their previous STA behavior and may block the UI briefly; network shell menus remain opt-in. Main-menu keyboard navigation still covers cascade groups rather than every flat command.

@@ -3028,7 +3028,7 @@ impl Explorer {
     }
 
     fn menu_item(
-        id: &'static str,
+        id: impl Into<ElementId>,
         icon_path: &'static str,
         label: impl Into<SharedString>,
         shortcut: &'static str,
@@ -3063,7 +3063,7 @@ impl Explorer {
         }).detach();
     }
 
-    fn cascade_trigger(menu: &ContextMenu, kind: CascadeKind, id: &'static str, glyph: &'static str,
+    pub(crate) fn cascade_trigger(menu: &ContextMenu, kind: CascadeKind, id: impl Into<ElementId>, glyph: &'static str,
         label: impl Into<SharedString>, enabled: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let serial = menu.serial;
         let anchors = menu.cascade.anchors.clone();
@@ -3088,24 +3088,52 @@ impl Explorer {
                         let _ = weak.update(cx, |this, cx| {
                             let Some(menu) = this.context_menu.as_mut().filter(|menu| menu.serial == serial) else { return };
                             if menu.cascade.ticket == ticket && menu.cascade.pending == Some(kind) {
-                                menu.cascade.show(kind);
-                                cx.notify();
+                                this.show_cascade(serial, kind, cx);
                             }
                         });
                     }).detach();
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    if let Some(menu) = this.context_menu.as_mut().filter(|menu| menu.serial == serial) {
-                        menu.cascade.show(kind);
-                        cx.notify();
-                    }
+                    this.show_cascade(serial, kind, cx);
                 })))
+    }
+
+    fn show_cascade(&mut self, serial: u64, kind: CascadeKind, cx: &mut Context<Self>) {
+        let Some(menu) = self.context_menu.as_mut().filter(|menu| menu.serial == serial) else { return };
+        menu.cascade.show(kind);
+        match kind {
+            CascadeKind::Shell(top) => self.expand_shell_cascade(serial, (top, None), cx),
+            CascadeKind::ShellChild(top, child) => self.expand_shell_cascade(serial, (top, Some(child)), cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn shell_cascade_rows<'a>(menu: &'a ContextMenu, kind: CascadeKind) -> Option<&'a [filemanager_core::shell_items::Item]> {
+        let crate::shell_actions::ShellActions::Ready { items, .. } = &menu.shell else { return None };
+        match kind {
+            CascadeKind::Shell(top) => Some(&items.get(top)?.children),
+            CascadeKind::ShellChild(top, child) => Some(&items.get(top)?.children.get(child)?.children),
+            _ => None,
+        }
     }
 
     /// Each submenu has a single ordered action list, used by mouse and
     /// keyboard alike. The entry target is the original right-clicked path.
     fn cascade_items(&self, menu: &ContextMenu, kind: CascadeKind) -> Vec<(&'static str, String, bool)> {
+        if let Some(items) = Self::shell_cascade_rows(menu, kind) {
+            if items.is_empty() { return vec![("fm/loader.svg", "Читается…".into(), false)]; }
+            return items.iter().map(|item| {
+                let folds = !item.children.is_empty() || item.submenu.is_some();
+                let can_fold = matches!(kind, CascadeKind::Shell(_)) && folds;
+                let glyph = if item.checked { "fm/check.svg" } else if folds { "fm/chevron-right.svg" } else { "fm/command.svg" };
+                let label = if item.separator { "────────────".into() } else if folds && !can_fold {
+                    format!("{} (в меню Проводника)", item.label)
+                } else { item.label.clone() };
+                (glyph, label, !item.separator && item.enabled && (can_fold || (!folds && item.command.is_some())))
+            }).collect();
+        }
         match (&menu.target, kind) {
             (MenuTarget::Folder(folder), CascadeKind::Create) => {
                 let enabled = !filemanager_core::archive::is_inside(folder);
@@ -3134,8 +3162,25 @@ impl Explorer {
 
     fn execute_cascade(&mut self, serial: u64, kind: CascadeKind, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.context_menu.as_ref().filter(|menu| menu.serial == serial
-            && menu.cascade.open.as_ref().is_some_and(|open| open.kind == kind)) else { return };
+            && (menu.cascade.open.as_ref().is_some_and(|open| open.kind == kind)
+                || menu.cascade.nested.as_ref().is_some_and(|open| open.kind == kind))) else { return };
         if !self.cascade_items(menu, kind).get(index).is_some_and(|row| row.2) { return; }
+        if let Some(items) = Self::shell_cascade_rows(menu, kind) {
+            let Some(item) = items.get(index) else { return };
+            if let CascadeKind::Shell(top) = kind {
+                if !item.children.is_empty() || item.submenu.is_some() {
+                    self.show_cascade(serial, CascadeKind::ShellChild(top, index), cx);
+                    return;
+                }
+            }
+            let Some(command) = item.command else { return };
+            let label = item.label.clone();
+            if let crate::shell_actions::ShellActions::Ready { token, paths, .. } = &menu.shell {
+                let (token, paths) = (*token, paths.clone());
+                self.run_shell_action(token, command, label, paths, cx);
+            }
+            return;
+        }
         let target = menu.target.clone();
         self.context_menu = None;
         match (target, kind) {
@@ -3174,12 +3219,14 @@ impl Explorer {
     fn cascade_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(menu) = self.context_menu.as_ref() else { return false };
         let serial = menu.serial;
-        if let Some(open) = menu.cascade.open.as_ref() {
+        if let Some(open) = menu.cascade.nested.as_ref().or(menu.cascade.open.as_ref()) {
             let (kind, selected) = (open.kind, open.selected);
             let rows = self.cascade_items(menu, kind);
             match key {
                 "escape" | "left" => {
-                    if let Some(menu) = self.context_menu.as_mut() { menu.cascade.close(); }
+                    if let Some(menu) = self.context_menu.as_mut() {
+                        if menu.cascade.nested.is_some() { menu.cascade.close_nested(); } else { menu.cascade.close(); }
+                    }
                     cx.notify(); true
                 }
                 "up" | "down" => {
@@ -3188,13 +3235,24 @@ impl Explorer {
                         let next = (1..=count).map(|step| if key == "down" { (selected + step) % count }
                             else { (selected + count - (step % count)) % count })
                             .find(|&index| rows[index].2).unwrap_or(selected);
-                        if let Some(open) = self.context_menu.as_mut().and_then(|menu| menu.cascade.open.as_mut()) { open.selected = next; }
+                        if let Some(menu) = self.context_menu.as_mut() {
+                            let open = if menu.cascade.nested.is_some() { menu.cascade.nested.as_mut() } else { menu.cascade.open.as_mut() };
+                            if let Some(open) = open { open.selected = next; }
+                        }
                         cx.notify();
                     }
                     true
                 }
                 "enter" => { self.execute_cascade(serial, kind, selected, window, cx); true }
-                "right" => true,
+                "right" => {
+                    if let CascadeKind::Shell(top) = kind {
+                        if Self::shell_cascade_rows(menu, kind).and_then(|rows| rows.get(selected))
+                            .is_some_and(|item| item.enabled && (!item.children.is_empty() || item.submenu.is_some())) {
+                            self.show_cascade(serial, CascadeKind::ShellChild(top, selected), cx);
+                        }
+                    }
+                    true
+                },
                 _ => false,
             }
         } else {
@@ -3203,8 +3261,12 @@ impl Explorer {
                 MenuTarget::Entry(_) => &[CascadeKind::CopyAs, CascadeKind::Labels],
                 _ => &[],
             };
-            let available: Vec<_> = kinds.iter().copied().filter(|&kind|
+            let mut available: Vec<_> = kinds.iter().copied().filter(|&kind|
                 self.cascade_items(menu, kind).iter().any(|row| row.2)).collect();
+            if let crate::shell_actions::ShellActions::Ready { items, .. } = &menu.shell {
+                available.extend(items.iter().enumerate().filter(|(_, item)| item.enabled
+                    && (!item.children.is_empty() || item.submenu.is_some())).map(|(i, _)| CascadeKind::Shell(i)));
+            }
             match key {
                 "escape" => {
                     self.context_menu = None; cx.notify(); true
@@ -3221,8 +3283,7 @@ impl Explorer {
                 }
                 "right" | "enter" if !available.is_empty() => {
                     let kind = menu.cascade.focused.filter(|k| available.contains(k)).unwrap_or(available[0]);
-                    if let Some(menu) = self.context_menu.as_mut() { menu.cascade.show(kind); }
-                    cx.notify(); true
+                    self.show_cascade(serial, kind, cx); true
                 }
                 "left" | "right" | "up" | "down" | "enter" => true,
                 _ => false,
@@ -3230,9 +3291,8 @@ impl Explorer {
         }
     }
 
-    fn cascade_panel(&self, menu: &ContextMenu, phase: crate::popup_motion::Phase,
+    fn cascade_panel(&self, menu: &ContextMenu, open: &cascade_menu::Open, phase: crate::popup_motion::Phase,
         window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let open = menu.cascade.open.as_ref()?;
         let kind = open.kind;
         let serial = menu.serial;
         let rows = self.cascade_items(menu, kind);
@@ -3244,7 +3304,8 @@ impl Explorer {
         let (x, y) = cascade_menu::placement(row, width, height, viewport);
         let alpha = if crate::theme::animations() { (open.opened.elapsed().as_secs_f32() / 0.12).clamp(0., 1.) } else { 1. };
         if alpha < 1. && !phase.closing { self.motion.late_frame.set(true); }
-        let mut panel = div().id(("cascade-menu", serial as usize)).occlude().w(px(width)).max_h(px(height))
+        let level = if matches!(kind, CascadeKind::ShellChild(..)) { 2 } else { 1 };
+        let mut panel = div().id(("cascade-menu", serial as usize * 3 + level)).occlude().w(px(width)).max_h(px(height))
             .overflow_y_scroll().p_1().flex().flex_col().rounded(px(ui::PANEL_RADIUS))
             .bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG));
         for (index, (glyph, label, enabled)) in rows.into_iter().enumerate() {
@@ -3261,13 +3322,46 @@ impl Explorer {
                     item = item.child(div().size(px(12.)).rounded_full().bg(rgb(crate::labels::color(*label))));
                 }
             }
+            let child_kind = if let CascadeKind::Shell(top) = kind {
+                Self::shell_cascade_rows(menu, kind).and_then(|rows| rows.get(index))
+                    .filter(|item| item.enabled && (!item.children.is_empty() || item.submenu.is_some()))
+                    .map(|_| CascadeKind::ShellChild(top, index))
+            } else { None };
+            if let Some(child) = child_kind {
+                let anchors = menu.cascade.anchors.clone();
+                item = item.on_prepaint(move |bounds, _, _| {
+                    anchors.borrow_mut().insert(child, cascade_menu::Rect {
+                        x: f32::from(bounds.origin.x), y: f32::from(bounds.origin.y),
+                        w: f32::from(bounds.size.width), h: f32::from(bounds.size.height),
+                    });
+                });
+            }
             if enabled {
                 item = item.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if !*hovered { return; }
-                    if let Some(open) = this.context_menu.as_mut().filter(|menu| menu.serial == serial)
-                        .and_then(|menu| menu.cascade.open.as_mut()).filter(|open| open.kind == kind) {
-                        if open.selected != index { open.selected = index; cx.notify(); }
+                    let Some(menu) = this.context_menu.as_mut().filter(|menu| menu.serial == serial) else { return };
+                    if !*hovered {
+                        if let Some(child) = child_kind { menu.cascade.leave(child); }
+                        return;
                     }
+                    let open = if matches!(kind, CascadeKind::ShellChild(..)) { menu.cascade.nested.as_mut() } else { menu.cascade.open.as_mut() };
+                    if let Some(open) = open.filter(|open| open.kind == kind) { open.selected = index; }
+                    if let Some(child) = child_kind {
+                        if menu.cascade.nested.as_ref().is_none_or(|open| open.kind != child) {
+                            let ticket = menu.cascade.schedule(child);
+                            cx.spawn(async move |weak, cx| {
+                                cx.background_executor().timer(Duration::from_millis(150)).await;
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this.context_menu.as_ref().is_some_and(|menu| menu.serial == serial
+                                        && menu.cascade.ticket == ticket && menu.cascade.pending == Some(child)) {
+                                        this.show_cascade(serial, child, cx);
+                                    }
+                                });
+                            }).detach();
+                        }
+                    } else if matches!(kind, CascadeKind::Shell(_)) {
+                        menu.cascade.close_nested();
+                    }
+                    cx.notify();
                 })).on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     this.execute_cascade(serial, kind, index, window, cx);
@@ -3278,7 +3372,7 @@ impl Explorer {
         let panel = panel.relative().opacity(alpha * phase.alpha)
             .when(phase.closing, |panel| panel.child(crate::popup_motion::shield()));
         Some(deferred(anchored().position(gpui::point(px(x), px(y))).snap_to_window_with_margin(px(8.)).child(panel))
-            .with_priority(2).into_any_element())
+            .with_priority(if level == 2 { 3 } else { 2 }).into_any_element())
     }
 
     fn separator() -> Div {
@@ -3563,7 +3657,7 @@ impl Explorer {
                             this.context_menu = None;
                             this.recycle(cx);
                         })));
-                list = self.shell_section(list, &menu.shell, menu.serial, cx);
+                list = self.shell_section(list, menu, cx);
             }
             MenuTarget::Folder(folder) => {
                 let copy_target = folder.clone();
@@ -3738,7 +3832,8 @@ impl Explorer {
                 cx.stop_propagation();
             }));
         div().absolute().inset_0().child(backdrop).child(main)
-            .children(self.cascade_panel(menu, phase, window, cx))
+            .children(menu.cascade.open.as_ref().and_then(|open| self.cascade_panel(menu, open, phase, window, cx)))
+            .children(menu.cascade.nested.as_ref().and_then(|open| self.cascade_panel(menu, open, phase, window, cx)))
             .into_any_element()
     }
 
