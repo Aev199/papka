@@ -27,6 +27,7 @@ use gpui_component::{ElementExt, InteractiveElementExt};
 
 use crate::keys;
 use crate::cascade_menu::{self, Kind as CascadeKind};
+use crate::menu_keyboard::MenuRow;
 use crate::theme::*;
 use crate::{ContextMenu, Explorer, FileDragInfo, FileDragPreview, MenuTarget, GroupId, TabDrag};
 
@@ -1061,7 +1062,7 @@ impl Explorer {
     }
 
     /// The subfolders listed under a › of the path bar, by name.
-    fn crumb_children(&self, side: GroupId, parent: &Path, next: Option<&Path>, mut list: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn crumb_children(&self, menu: &ContextMenu, side: GroupId, parent: &Path, next: Option<&Path>, mut list: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         let Some(listing) = self.dirs.cache.get(parent) else {
             let text = match self.dirs.errors.get(parent) {
                 Some(error) => format!("Не удалось прочитать: {error}"),
@@ -1084,11 +1085,11 @@ impl Explorer {
                 .when(here, |row| row.bg(rgb(ACCENT_SOFT)))
                 .child(small_icon("fm/folder-fill.svg", FOLDER))
                 .child(div().flex_1().min_w_0().truncate().child(entry.name.clone()))
-                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                .menu_action(menu, format!("crumb-{}", path.display()), true, None, cx, move |this, control, _, cx| {
                     this.context_menu = None;
                     // Ctrl: in a new tab, as with links elsewhere.
-                    if event.modifiers().control { this.open_in_new_tab(&path, cx); } else { this.navigate_side(side, &path, None, cx); }
-                })));
+                    if control { this.open_in_new_tab(&path, cx); } else { this.navigate_side(side, &path, None, cx); }
+                }));
         }
         list
     }
@@ -3021,7 +3022,7 @@ impl Explorer {
         };
         let load = matches!(shell, crate::shell_actions::ShellActions::Loading(_));
         let folder_menu = matches!(&target, MenuTarget::Folder(folder) if !filemanager_core::archive::is_inside(folder));
-        self.context_menu = Some(ContextMenu { position, target, serial: self.menu_serial, shell, cascade: Default::default() });
+        self.context_menu = Some(ContextMenu { position, target, serial: self.menu_serial, shell, cascade: Default::default(), keyboard: Default::default() });
         if folder_menu { self.load_shell_new(cx); }
         if load { self.load_shell_actions(self.menu_serial, cx); }
         cx.notify();
@@ -3093,15 +3094,17 @@ impl Explorer {
                         });
                     }).detach();
                 }))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
+                .menu_action(menu, format!("cascade-{kind:?}"), true, Some(kind), cx, move |this, _, _, cx| {
                     this.show_cascade(serial, kind, cx);
-                })))
+                }))
     }
 
     fn show_cascade(&mut self, serial: u64, kind: CascadeKind, cx: &mut Context<Self>) {
         let Some(menu) = self.context_menu.as_mut().filter(|menu| menu.serial == serial) else { return };
         menu.cascade.show(kind);
+        if !matches!(kind, CascadeKind::ShellChild(..)) {
+            menu.keyboard.focused = Some(format!("cascade-{kind:?}"));
+        }
         match kind {
             CascadeKind::Shell(top) => self.expand_shell_cascade(serial, (top, None), cx),
             CascadeKind::ShellChild(top, child) => self.expand_shell_cascade(serial, (top, Some(child)), cx),
@@ -3238,6 +3241,7 @@ impl Explorer {
                         if let Some(menu) = self.context_menu.as_mut() {
                             let open = if menu.cascade.nested.is_some() { menu.cascade.nested.as_mut() } else { menu.cascade.open.as_mut() };
                             if let Some(open) = open { open.selected = next; }
+                            menu.keyboard.child_scroll(kind).scroll_to_item(next);
                         }
                         cx.notify();
                     }
@@ -3256,36 +3260,29 @@ impl Explorer {
                 _ => false,
             }
         } else {
-            let kinds: &[CascadeKind] = match menu.target {
-                MenuTarget::Folder(_) => &[CascadeKind::Create, CascadeKind::Staged],
-                MenuTarget::Entry(_) => &[CascadeKind::CopyAs, CascadeKind::Labels],
-                _ => &[],
-            };
-            let mut available: Vec<_> = kinds.iter().copied().filter(|&kind|
-                self.cascade_items(menu, kind).iter().any(|row| row.2)).collect();
-            if let crate::shell_actions::ShellActions::Ready { items, .. } = &menu.shell {
-                available.extend(items.iter().enumerate().filter(|(_, item)| item.enabled
-                    && (!item.children.is_empty() || item.submenu.is_some())).map(|(i, _)| CascadeKind::Shell(i)));
-            }
             match key {
-                "escape" => {
-                    self.context_menu = None; cx.notify(); true
-                }
-                "up" | "down" if !available.is_empty() => {
-                    let next = menu.cascade.focused.and_then(|kind| available.iter().position(|&k| k == kind))
-                        .map_or(if key == "up" { available.len()-1 } else { 0 }, |index|
-                            if key == "up" { (index + available.len()-1) % available.len() } else { (index+1) % available.len() });
-                    if let Some(menu) = self.context_menu.as_mut() {
-                        menu.cascade.close();
-                        menu.cascade.focused = Some(available[next]);
+                "escape" => { self.context_menu = None; cx.notify(); true }
+                "up" | "down" => {
+                    let row = menu.keyboard.choose(if key == "up" { -1 } else { 1 });
+                    if let Some(row) = row {
+                        if let Some(menu) = self.context_menu.as_mut() {
+                            menu.cascade.close();
+                            menu.cascade.focused = row.kind;
+                            menu.keyboard.focused = Some(row.key.clone());
+                            menu.keyboard.reveal(&row);
+                        }
+                        cx.notify();
                     }
-                    cx.notify(); true
+                    true
                 }
-                "right" | "enter" if !available.is_empty() => {
-                    let kind = menu.cascade.focused.filter(|k| available.contains(k)).unwrap_or(available[0]);
-                    self.show_cascade(serial, kind, cx); true
+                "enter" | "right" => {
+                    let row = menu.keyboard.selected();
+                    if let Some(row) = row.filter(|row| key == "enter" || row.kind.is_some()) {
+                        row.invoke(self, false, window, cx);
+                    }
+                    true
                 }
-                "left" | "right" | "up" | "down" | "enter" => true,
+                "left" => true,
                 _ => false,
             }
         }
@@ -3305,8 +3302,9 @@ impl Explorer {
         let alpha = if crate::theme::animations() { (open.opened.elapsed().as_secs_f32() / 0.12).clamp(0., 1.) } else { 1. };
         if alpha < 1. && !phase.closing { self.motion.late_frame.set(true); }
         let level = if matches!(kind, CascadeKind::ShellChild(..)) { 2 } else { 1 };
+        let scroll = menu.keyboard.child_scroll(kind);
         let mut panel = div().id(("cascade-menu", serial as usize * 3 + level)).occlude().w(px(width)).max_h(px(height))
-            .overflow_y_scroll().p_1().flex().flex_col().rounded(px(ui::PANEL_RADIUS))
+            .overflow_y_scroll().track_scroll(&scroll).p_1().flex().flex_col().rounded(px(ui::PANEL_RADIUS))
             .bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG));
         for (index, (glyph, label, enabled)) in rows.into_iter().enumerate() {
             let chosen = open.selected == index;
@@ -3425,8 +3423,9 @@ impl Explorer {
         let max_height = (window.viewport_size().height - px(ui::POPUP_MARGIN*2.)).max(px(0.));
         let max_width = (window.viewport_size().width - px(ui::POPUP_MARGIN*2.)).max(px(0.));
         let serial = menu.serial;
+        menu.keyboard.begin_render();
         let mut list = div().id(("context-menu", menu.serial as usize)).occlude().w(px(300.).min(max_width)).max_h(max_height)
-            .overflow_y_scroll().p_1().flex().flex_col()
+            .overflow_y_scroll().track_scroll(&menu.keyboard.scroll).p_1().flex().flex_col()
             .rounded(px(ui::PANEL_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG))
             .on_mouse_move(cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
                 let Some(menu) = this.context_menu.as_mut().filter(|menu| menu.serial == serial) else { return };
@@ -3443,7 +3442,7 @@ impl Explorer {
         let staged = self.zone.items().len();
         match &menu.target {
             MenuTarget::Children(side, parent, next) => {
-                list = self.crumb_children(*side, parent, next.as_deref(), list, cx);
+                list = self.crumb_children(menu, *side, parent, next.as_deref(), list, cx);
             }
             MenuTarget::Kinds => {
                 let chosen = self.kinds.get(self.browser.active);
@@ -3460,51 +3459,51 @@ impl Explorer {
                         .child(small_icon(if current { "fm/check.svg" } else { "fm/filter.svg" }, if current { ACCENT } else { TEXT_MUTED }))
                         .child(div().flex_1().min_w_0().truncate().child(kind.name()))
                         .child(div().flex_none().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM)).child(count.to_string()))
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_kind_filter((!current).then_some(kind), cx))));
+                        .menu_action(menu, format!("kind-{index}"), true, None, cx, move |this, _, _, cx| this.set_kind_filter((!current).then_some(kind), cx)));
                 }
                 if chosen.is_some() {
                     list = list.child(Self::separator()).child(Self::menu_item("kind-all", "fm/x.svg", "Все типы", "", false, true)
-                        .on_click(cx.listener(|this, _, _, cx| this.set_kind_filter(None, cx))));
+                        .menu_action(menu, "kind-all", true, None, cx, |this, _, _, cx| this.set_kind_filter(None, cx)));
                 }
             }
             MenuTarget::Recent(path) => {
                 let (open, tab, forget, star) = (path.clone(), path.clone(), path.clone(), path.clone());
                 list = list.child(Self::menu_item("recent-open","fm/folder-fill.svg","Открыть","",false,true)
-                        .on_click(cx.listener(move |this,_,_,cx| {this.context_menu=None;this.navigate_side(this.active_side(),&open,None,cx);})))
+                        .menu_action(menu, "recent-open", true, None, cx, move |this,_,_,cx| {this.context_menu=None;this.navigate_side(this.active_side(),&open,None,cx);}))
                     .child(Self::menu_item("recent-tab","fm/plus.svg","Открыть в новой вкладке","",false,true)
-                        .on_click(cx.listener(move |this,_,_,cx| {this.context_menu=None;this.open_in_new_tab(&tab,cx);})))
+                        .menu_action(menu, "recent-tab", true, None, cx, move |this,_,_,cx| {this.context_menu=None;this.open_in_new_tab(&tab,cx);}))
                     .child(Self::menu_item("recent-star","fm/star.svg","Добавить в избранное","",false,true)
-                        .on_click(cx.listener(move |this,_,_,cx|this.toggle_favorite(&star,cx))))
+                        .menu_action(menu, "recent-star", true, None, cx, move |this,_,_,cx|this.toggle_favorite(&star,cx)))
                     .child(Self::separator())
                     .child(Self::menu_item("recent-forget","fm/x.svg","Убрать из недавних","",false,true)
-                        .on_click(cx.listener(move |this,_,_,cx|this.forget_recent(Some(&forget),cx))))
+                        .menu_action(menu, "recent-forget", true, None, cx, move |this,_,_,cx|this.forget_recent(Some(&forget),cx)))
                     .child(Self::menu_item("recent-clear","fm/trash.svg","Очистить недавние","",false,true)
-                        .on_click(cx.listener(|this,_,_,cx|this.forget_recent(None,cx))));
+                        .menu_action(menu, "recent-clear", true, None, cx, |this,_,_,cx|this.forget_recent(None,cx)));
             }
             MenuTarget::Place(index) => {
                 let hidden = self.hidden_places();
                 if let Some(index) = *index {
                     list = list.child(Self::menu_item("place-hide","fm/eye-off.svg","Скрыть из «Мест»","",false,true)
-                            .on_click(cx.listener(move |this,_,_,cx|this.hide_place(index,cx))))
+                            .menu_action(menu, "place-hide", true, None, cx, move |this,_,_,cx|this.hide_place(index,cx)))
                         .child(Self::menu_item("place-up","fm/arrow-up.svg","Выше","",false,index>0)
-                            .on_click(cx.listener(move |this,_,_,cx|this.move_place(index,index.saturating_sub(1),cx))))
+                            .menu_action(menu, "place-up", index>0, None, cx, move |this,_,_,cx|this.move_place(index,index.saturating_sub(1),cx)))
                         .child(Self::menu_item("place-down","fm/chevron-down.svg","Ниже","",false,index+1<self.places.len())
-                            .on_click(cx.listener(move |this,_,_,cx|this.move_place(index,index+1,cx))))
+                            .menu_action(menu, "place-down", index+1<self.places.len(), None, cx, move |this,_,_,cx|this.move_place(index,index+1,cx)))
                         .child(Self::separator());
                 }
                 list = list.child(Self::menu_item("places-show",  "fm/eye.svg",
                         if hidden > 0 { format!("Вернуть скрытые места ({hidden})") } else { "Скрытых мест нет".into() }, "", false, hidden > 0)
-                    .when(hidden > 0, |item| item.on_click(cx.listener(|this,_,_,cx|this.show_all_places(cx)))));
+                    .when(hidden > 0, |item| item.menu_action(menu, "places-show", true, None, cx, |this,_,_,cx|this.show_all_places(cx))));
             }
             MenuTarget::Favorite(index) => {
                 if let Some(path)=self.favorites.get(*index) {
                     let path=path.clone();let index=*index;
                     list=list.child(Self::menu_item("favorite-remove","fm/x.svg","Убрать из избранного","",false,true)
-                        .on_click(cx.listener(move |this,_,_,cx|this.toggle_favorite(&path,cx))))
+                        .menu_action(menu, "favorite-remove", true, None, cx, move |this,_,_,cx|this.toggle_favorite(&path,cx)))
                         .child(Self::menu_item("favorite-up","fm/arrow-up.svg","Выше","",false,index>0)
-                            .on_click(cx.listener(move |this,_,_,cx|this.move_favorite(index,index.saturating_sub(1),cx))))
+                            .menu_action(menu, "favorite-up", index>0, None, cx, move |this,_,_,cx|this.move_favorite(index,index.saturating_sub(1),cx)))
                         .child(Self::menu_item("favorite-down","fm/chevron-down.svg","Ниже","",false,index+1<self.favorites.len())
-                            .on_click(cx.listener(move |this,_,_,cx|this.move_favorite(index,index+1,cx))));
+                            .menu_action(menu, "favorite-down", index+1<self.favorites.len(), None, cx, move |this,_,_,cx|this.move_favorite(index,index+1,cx)));
                 }
             }
             MenuTarget::Entry(path) => {
@@ -3514,38 +3513,38 @@ impl Explorer {
                 let open_path = path.clone();
                 list = list.child(Self::menu_item("m-open", if is_dir { "fm/folder-fill.svg" } else { "fm/external.svg" },
                         "Открыть", "Enter", false, true)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .menu_action(menu, "m-open", true, None, cx, move |this, _, _, cx| {
                         this.context_menu = None;
                         let side = this.active_side();
                         this.open_entry(open_path.clone(), is_dir, side, cx);
-                    })));
+                    }));
                 if is_dir {
                     let favorite_path=path.clone();
                     list=list.child(Self::menu_item("m-favorite","fm/star.svg",
                         if self.favorites.contains(path) {"Убрать из избранного"} else {"Добавить в избранное"},"",false,true)
-                        .on_click(cx.listener(move |this,_,_,cx|this.toggle_favorite(&favorite_path,cx))));
+                        .menu_action(menu, "m-favorite", true, None, cx, move |this,_,_,cx|this.toggle_favorite(&favorite_path,cx)));
                     let tab_path = path.clone();
                     let other_path = path.clone();
                     list = list
                         .child(Self::menu_item("m-open-tab", "fm/plus.svg", "Открыть в новой вкладке", "", false, true)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .menu_action(menu, "m-open-tab", true, None, cx, move |this, _, _, cx| {
                                 this.context_menu = None;
                                 this.open_in_new_tab(&tab_path, cx);
-                            })))
+                            }))
                         .child(Self::menu_item("m-open-other", "fm/split.svg", "Открыть в другой панели", "", false, true)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .menu_action(menu, "m-open-other", true, None, cx, move |this, _, _, cx| {
                                 this.context_menu = None;
                                 this.open_in_other_pane(&other_path, cx);
-                            })));
+                            }));
                     // The pane shows a project: the folder can join its list.
                     let project = self.browser.active_group().project.as_ref().map(|project| project.name.clone());
                     if let Some(project) = project.filter(|_| !filemanager_core::archive::is_inside(path)) {
                         let keep = path.clone();
                         list = list.child(Self::menu_item("m-project-folder", "fm/layers.svg", format!("В папки проекта «{project}»"), "", false, true)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .menu_action(menu, "m-project-folder", true, None, cx, move |this, _, _, cx| {
                                 this.context_menu = None;
                                 this.add_folder_to_project(&project, keep.clone(), cx);
-                            })));
+                            }));
                     }
                 }
                 // Archives: the whole one next to it, or what is chosen inside
@@ -3556,16 +3555,16 @@ impl Explorer {
                     let stem = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
                     let program = path.clone();
                     list = list.child(Self::menu_item("m-extract-here", "fm/archive.svg", format!("Извлечь в папку «{stem}»"), "", false, true)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .menu_action(menu, "m-extract-here", true, None, cx, move |this, _, _, cx| {
                             this.context_menu = None;
                             this.extract_archive_here(whole.clone(), cx);
-                        })))
+                        }))
                         .child(Self::menu_item("m-open-archiver", "fm/external.svg", "Открыть в архиваторе", "", false, true)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .menu_action(menu, "m-open-archiver", true, None, cx, move |this, _, _, cx| {
                                 this.context_menu = None;
                                 if let Err(error) = open::that(&program) { this.status = format!("Не удалось открыть: {error}"); }
                                 cx.notify();
-                            })));
+                            }));
                 }
                 if in_archive {
                     let other = self.browser.other_group(self.browser.active).map(|group| self.pane_path(group))
@@ -3574,10 +3573,10 @@ impl Explorer {
                     list = list.child(Self::menu_item("m-extract-other", "fm/archive.svg",
                         match &other { Some(folder) => format!("Извлечь в «{}»", browser::display_name(folder)), None => "Извлечь: откройте папку во второй панели".into() },
                         "", false, other.is_some())
-                        .when_some(other, |item, folder| item.on_click(cx.listener(move |this, _, _, cx| {
+                        .when_some(other, |item, folder| item.menu_action(menu, "m-extract-other", true, None, cx, move |this, _, _, cx| {
                             this.context_menu = None;
                             this.extract_into(chosen.clone(), folder.clone(), cx);
-                        }))));
+                        })));
                 }
                 let stage_target = self.selection();
                 let explorer_target = stage_target.clone();
@@ -3586,27 +3585,27 @@ impl Explorer {
                 let has_other = self.browser.other_group(self.browser.active).is_some();
                 list = list.child(Self::separator())
                     .child(Self::menu_item("m-copy", "fm/copy.svg", "Копировать", "Ctrl+C", false, true)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .menu_action(menu, "m-copy", true, None, cx, |this, _, _, cx| {
                             this.context_menu = None;
                             this.clipboard_put(false, cx);
-                        })))
+                        }))
                     .child(Self::menu_item("m-cut", "fm/move.svg", "Вырезать", "Ctrl+X", false, true)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .menu_action(menu, "m-cut", true, None, cx, |this, _, _, cx| {
                             this.context_menu = None;
                             this.clipboard_put(true, cx);
-                        })))
+                        }))
                     .child(Self::menu_item("m-copy-other", "fm/copy.svg", "Копировать во вторую панель", "Alt+C", false, has_other)
-                        .when(has_other, |item| item.on_click(cx.listener(|this, _, _, cx| {
+                        .when(has_other, |item| item.menu_action(menu, "m-copy-other", true, None, cx, |this, _, _, cx| {
                             this.context_menu = None;
                             this.transfer_to_other(true, cx);
-                        }))))
+                        })))
                     .child(Self::menu_item("m-move-other", "fm/move.svg", "Переместить во вторую панель", "Alt+M", false, has_other)
-                        .when(has_other, |item| item.on_click(cx.listener(|this, _, _, cx| {
+                        .when(has_other, |item| item.menu_action(menu, "m-move-other", true, None, cx, |this, _, _, cx| {
                             this.context_menu = None;
                             this.transfer_to_other(false, cx);
-                        }))))
+                        })))
                     .child(Self::menu_item("m-rename", "fm/pencil.svg", "Переименовать", "F2", false, true)
-                        .on_click(cx.listener(|this, _, window, cx| this.begin_rename(window, cx))))
+                        .menu_action(menu, "m-rename", true, None, cx, |this, _, window, cx| this.begin_rename(window, cx)))
                     .child(Self::cascade_trigger(menu, CascadeKind::CopyAs, "m-copy-as", "fm/clipboard.svg",
                         if count > 1 { format!("Копировать как ({count})") } else { "Копировать как".into() }, true, cx))
                     .when(is_dir || copy_paths.len() > 1, |list| {
@@ -3623,28 +3622,28 @@ impl Explorer {
                         let n = folders.len();
                         list.child(Self::menu_item("m-measure", "fm/drive.svg",
                             if n > 1 { format!("Посчитать размер ({n})") } else { "Посчитать размер".into() }, "", false, n > 0)
-                            .when(n > 0, |item| item.on_click(cx.listener(move |this, _, _, cx| this.measure_folders(folders.clone(), cx)))))
+                            .when(n > 0, |item| item.menu_action(menu, "m-measure", true, None, cx, move |this, _, _, cx| this.measure_folders(folders.clone(), cx))))
                     })
                     .child(Self::cascade_trigger(menu, CascadeKind::Labels, "m-labels", "fm/tag.svg",
                         if count > 1 { format!("Метка ({count})") } else { "Метка".into() }, true, cx))
                     .when_some(self.label_of(path), |list, label| list.child(Self::menu_item("m-label-filter", "fm/eye.svg",
                         format!("Показать только «{}»", label.name()), "", false, true)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .menu_action(menu, "m-label-filter", true, None, cx, move |this, _, _, cx| {
                             this.context_menu = None;
                             this.set_label_filter(Some(label), cx);
-                        }))))
+                        })))
                     .child(Self::menu_item("m-stage", "fm/inbox.svg",
                         if count > 1 { format!("Отложить для переноса ({count})") } else { "Отложить для переноса".into() }, "Ctrl+Shift+D", false, true)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .menu_action(menu, "m-stage", true, None, cx, move |this, _, _, cx| {
                             this.context_menu = None;
                             this.stage_paths(&stage_target, cx);
-                        })))
+                        }))
                     .child(Self::menu_item("m-explorer", "fm/command.svg",
                         if count > 1 { format!("Системное меню Проводника ({count})") } else { "Системное меню Проводника".into() }, "Shift+ПКМ", false, true)
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .menu_action(menu, "m-explorer", true, None, cx, move |this, _, window, cx| {
                             let paths = if explorer_target.len() > 0 { explorer_target.clone() } else { Vec::new() };
                             this.explorer_menu(paths, true, window, cx);
-                        })))
+                        }))
                     .child(Self::separator())
                     .child(Self::menu_item("m-recycle", "fm/trash.svg",
                         match (filemanager_core::path_utils::has_recycle_bin(path), count > 1) {
@@ -3653,10 +3652,10 @@ impl Explorer {
                             (false, true) => format!("Удалить безвозвратно ({count})"),
                             (false, false) => "Удалить безвозвратно".into(),
                         }, "Del", true, true)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .menu_action(menu, "m-recycle", true, None, cx, |this, _, _, cx| {
                             this.context_menu = None;
                             this.recycle(cx);
-                        })));
+                        }));
                 list = self.shell_section(list, menu, cx);
             }
             MenuTarget::Folder(folder) => {
@@ -3667,10 +3666,10 @@ impl Explorer {
                 if let Some(undo) = self.undo_stack.last() {
                     list = list
                         .child(Self::menu_item("m-undo", "fm/undo.svg", format!("Отменить: {}", undo.label), "Ctrl+Z", false, true)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .menu_action(menu, "m-undo", true, None, cx, |this, _, _, cx| {
                                 this.context_menu = None;
                                 this.undo_last(cx);
-                            })))
+                            }))
                         .child(Self::separator());
                 }
                 // The pane shows a project: this folder can join its list.
@@ -3678,61 +3677,61 @@ impl Explorer {
                 if let Some(project) = project.filter(|_| !filemanager_core::archive::is_inside(folder)) {
                     let keep = folder.clone();
                     list = list.child(Self::menu_item("m-project-here", "fm/layers.svg", format!("Эту папку — в папки проекта «{project}»"), "", false, true)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .menu_action(menu, "m-project-here", true, None, cx, move |this, _, _, cx| {
                             this.context_menu = None;
                             this.add_folder_to_project(&project, keep.clone(), cx);
-                        })))
+                        }))
                         .child(Self::separator());
                 }
                 list = list
                     .child(Self::menu_item("m-explorer-folder", "fm/command.svg", "Меню Проводника для папки", "Shift+ПКМ", false, true)
-                        .on_click(cx.listener(move |this, _, window, cx| this.explorer_folder_menu(explorer_folder.clone(), window, cx))))
+                        .menu_action(menu, "m-explorer-folder", true, None, cx, move |this, _, window, cx| this.explorer_folder_menu(explorer_folder.clone(), window, cx)))
                     .child(Self::separator())
                     .child(Self::cascade_trigger(menu, CascadeKind::Create, "m-create", "fm/file-plus.svg", "Создать",
                         !filemanager_core::archive::is_inside(folder), cx))
                     .child(Self::menu_item("m-clipboard-paste", "fm/clipboard.svg", "Вставить", "Ctrl+V", false, true)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .menu_action(menu, "m-clipboard-paste", true, None, cx, move |this, _, _, cx| {
                             this.enter_folder(&f2, cx);
                             this.clipboard_paste(cx);
-                        })))
+                        }))
                     .child(Self::cascade_trigger(menu, CascadeKind::Staged, "m-staged", "fm/inbox.svg",
                         format!("Отложенные файлы ({staged})"), staged > 0, cx))
                     .child(Self::separator())
                     .child(Self::menu_item("m-terminal", "fm/terminal.svg", "Терминал здесь", "F10", false, true)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .menu_action(menu, "m-terminal", true, None, cx, move |this, _, _, cx| {
                             this.enter_folder(&f6, cx);
                             this.context_menu = None;
                             this.open_terminal(false, cx);
-                        })))
+                        }))
                     .child(Self::menu_item("m-refresh", "fm/refresh.svg", "Обновить", "F5", false, true)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .menu_action(menu, "m-refresh", true, None, cx, |this, _, _, cx| {
                             this.context_menu = None;
                             this.refresh_visible_directories(cx);
-                        })))
+                        }))
                     .child(Self::menu_item("m-hidden", if self.show_hidden { "fm/eye-off.svg" } else { "fm/eye.svg" },
                         if self.show_hidden { "Скрыть скрытые файлы и папки" } else { "Показать скрытые файлы и папки" }, "Ctrl+H", false, true)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .menu_action(menu, "m-hidden", true, None, cx, |this, _, _, cx| {
                             this.context_menu = None;
                             this.toggle_hidden_files(cx);
-                        })))
+                        }))
                     .child(Self::menu_item("m-folder-tab", "fm/plus.svg", "Открыть в новой вкладке", "", false, true)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .menu_action(menu, "m-folder-tab", true, None, cx, move |this, _, _, cx| {
                             this.context_menu = None;
                             this.open_in_new_tab(&tab_target, cx);
-                        })))
+                        }))
                     .child(Self::menu_item("m-folder-path", "fm/copy.svg", "Копировать путь папки", "", false, true)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .menu_action(menu, "m-folder-path", true, None, cx, move |this, _, _, cx| {
                             this.context_menu = None;
                             this.copy_path(&copy_target, cx);
-                        })))
+                        }))
                     .when(self.browser.groups.len() > 1, |list| list.child(Self::menu_item("m-folder-compare", "fm/split.svg", "Сравнить с соседней панелью", "", false, true)
-                        .on_click(cx.listener(|this, _, _, cx| this.open_comparison(cx)))))
+                        .menu_action(menu, "m-folder-compare", true, None, cx, |this, _, _, cx| this.open_comparison(cx))))
                     .child(Self::menu_item("m-folder-measure", "fm/drive.svg", "Посчитать размер папки", "", false, true)
-                        .on_click(cx.listener({ let target = vec![folder.clone()]; move |this, _, _, cx| this.measure_folders(target.clone(), cx) })))
+                        .menu_action(menu, "m-folder-measure", true, None, cx, { let target = vec![folder.clone()]; move |this, _, _, cx| this.measure_folders(target.clone(), cx) }))
                     .when(filemanager_core::path_utils::is_network_path(folder) && !folder.to_string_lossy().starts_with(r"\\"), |list| {
                         let target = vec![folder.clone()];
                         list.child(Self::menu_item("m-folder-unc", "fm/server.svg", "Копировать сетевой путь папки", "", false, true)
-                            .on_click(cx.listener(move |this, _, _, cx| this.copy_paths(&target, crate::CopyAs::Network, cx))))
+                            .menu_action(menu, "m-folder-unc", true, None, cx, move |this, _, _, cx| this.copy_paths(&target, crate::CopyAs::Network, cx)))
                     });
             }
             MenuTarget::Drop(paths, folder) => {
@@ -3746,14 +3745,14 @@ impl Explorer {
                                                       ("m-drop-move", "fm/move.svg", "Переместить сюда", false)] {
                     let (paths, folder) = (paths.clone(), folder.clone());
                     list = list.child(Self::menu_item(id, icon_path, label, "", false, true)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .menu_action(menu, id, true, None, cx, move |this, _, _, cx| {
                             this.context_menu = None;
                             this.drop_into(&paths, folder.clone(), copy, cx);
-                        })));
+                        }));
                 }
                 list = list.child(Self::separator())
                     .child(Self::menu_item("m-drop-cancel", "fm/x.svg", "Отмена", "Esc", false, true)
-                        .on_click(cx.listener(|this, _, _, cx| { this.context_menu = None; cx.notify(); })));
+                        .menu_action(menu, "m-drop-cancel", true, None, cx, |this, _, _, cx| { this.context_menu = None; cx.notify(); }));
             }
             MenuTarget::TabList(group) => {
                 let group=*group;
@@ -3765,7 +3764,7 @@ impl Explorer {
                             .hover(|style|style.bg(rgb(HOVER)))
                             .child(div().text_color(rgb(if index==g.active_tab {ACCENT} else {TEXT})).child(titles[index].clone()))
                             .child(div().max_w(px(420.)).truncate().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).child(tab.pane.path.display().to_string()))
-                            .on_click(cx.listener(move |this,_,_,cx|this.switch_group_tab(group,index,cx))));
+                            .menu_action(menu, format!("all-tab-{index}"), true, None, cx, move |this,_,_,cx|this.switch_group_tab(group,index,cx)));
                     }
                 }
             }
@@ -3778,37 +3777,37 @@ impl Explorer {
                 let closable = (many || self.browser.groups.len() > 1) && !tabs[index].pinned;
                 list = list
                     .child(Self::menu_item("m-tab-new", "fm/plus.svg", "Новая вкладка", "Ctrl+T", false, true)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .menu_action(menu, "m-tab-new", true, None, cx, |this, _, _, cx| {
                             this.context_menu = None;
                             this.add_tab(cx);
-                        })))
+                        }))
                     .child(Self::menu_item("m-tab-duplicate", "fm/copy.svg", "Дублировать", "", false, true)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .menu_action(menu, "m-tab-duplicate", true, None, cx, move |this, _, _, cx| {
                             this.context_menu = None;
                             if let Some(path) = this.browser.group(group).and_then(|g|g.tabs.get(index)).map(|tab| tab.active().path.clone()) {
                                 this.open_in_new_tab(&path, cx);
                             }
-                        })))
+                        }))
                     .child(Self::menu_item("m-tab-pin", "fm/folder-fill.svg", if tabs[index].pinned { "Открепить вкладку" } else { "Закрепить вкладку" }, "", false, true)
-                        .on_click(cx.listener(move |this,_,_,cx| { this.browser.toggle_pin(group, index); this.context_menu=None; cx.notify(); })))
+                        .menu_action(menu, "m-tab-pin", true, None, cx, move |this,_,_,cx| { this.browser.toggle_pin(group, index); this.context_menu=None; cx.notify(); }))
                     .child(Self::separator())
                     .child(Self::menu_item("m-tab-close", "fm/x.svg", "Закрыть", "Ctrl+W", false, closable)
-                        .when(closable, |this| this.on_click(cx.listener(move |this, _, _, cx| { this.focus_group(group,cx); this.close_tab_at(index, cx); }))))
+                        .when(closable, |this| this.menu_action(menu, "m-tab-close", true, None, cx, move |this, _, _, cx| { this.focus_group(group,cx); this.close_tab_at(index, cx); })))
                     .child(Self::menu_item("m-tab-move","fm/split.svg","Переместить в другую панель","",false,self.browser.groups.len()>1)
-                        .on_click(cx.listener(move |this,_,_,cx| {
+                        .menu_action(menu, "m-tab-move", self.browser.groups.len()>1, None, cx, move |this,_,_,cx| {
                             if let Some(target)=this.browser.other_group(group) {
                                 this.move_tab_to(&TabDrag {group,index,title:String::new()},target,usize::MAX,cx);
                             }
-                        })))
+                        }))
                     .child(Self::menu_item("m-tab-split-right","fm/split.svg","Разделить вправо","Ctrl+Shift+S",false,true)
-                        .on_click(cx.listener(move |this,_,window,cx|this.split_group(group,Edge::Right,if this.browser.group(group).is_some_and(|g|g.tabs.len()>1) {Some((group,index))} else {None},window,cx))))
+                        .menu_action(menu, "m-tab-split-right", true, None, cx, move |this,_,window,cx|this.split_group(group,Edge::Right,if this.browser.group(group).is_some_and(|g|g.tabs.len()>1) {Some((group,index))} else {None},window,cx)))
                     .child(Self::menu_item("m-tab-split-down","fm/split.svg","Разделить вниз","Ctrl+Alt+S",false,true)
-                        .on_click(cx.listener(move |this,_,window,cx|this.split_group(group,Edge::Bottom,if this.browser.group(group).is_some_and(|g|g.tabs.len()>1) {Some((group,index))} else {None},window,cx))))
+                        .menu_action(menu, "m-tab-split-down", true, None, cx, move |this,_,window,cx|this.split_group(group,Edge::Bottom,if this.browser.group(group).is_some_and(|g|g.tabs.len()>1) {Some((group,index))} else {None},window,cx)))
                     .child(Self::menu_item("m-tab-close-others", "fm/x.svg", "Закрыть другие", "", false, many)
-                        .when(many, |this| this.on_click(cx.listener(move |this, _, _, cx| {
+                        .when(many, |this| this.menu_action(menu, "m-tab-close-others", true, None, cx, move |this, _, _, cx| {
                             this.context_menu = None;
                             this.focus_group(group,cx); this.close_other_tabs(index, cx);
-                        }))));
+                        })));
             }
         }
         let animated=list.relative().opacity(phase.alpha).mt(px(-6.*(1.-phase.alpha)))

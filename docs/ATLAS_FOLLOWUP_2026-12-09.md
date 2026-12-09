@@ -40,3 +40,7 @@ Read-only discovery of registered Windows extension ShellNew entries, on a backg
 System submenu roots and one nested level now use native cascade placement, delayed hover, click and arrow/Enter navigation; lazy expansion is deduplicated by menu serial and shell token. More deeply nested extension commands remain accessible through the native Explorer menu (Shift+right-click), not through Papka's cascade. Windows COM handlers retain their previous STA behavior and may block the UI briefly; network shell menus remain opt-in. Main-menu keyboard navigation still covers cascade groups rather than every flat command.
 
 CI 48252193485: compile succeeded, 288 core tests passed and one failed (template document undo receipt). Use a normal staged payload with the write handle closed before taking its identity snapshot, and the existing Windows no-replace publication path. Preserve strict undo metadata checks.
+
+### Main-menu keyboard navigation
+
+Every ordinary visible menu action now registers its existing click callback as a keyboard command, without duplicating filesystem logic. Up/Down wrap over enabled rows, Enter invokes the focused action, Right opens a cascade, Left/Escape back out. Main menu and child panels track their scrolling. Stable row keys and opening serial guard against stale action callbacks. Breadcrumb and tab-list actions participate too. Disabled rows no longer execute on click. This needs Windows CI and GUI verification.

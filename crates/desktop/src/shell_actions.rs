@@ -13,6 +13,7 @@ use gpui_component::tooltip::Tooltip;
 
 use crate::{ContextMenu, Explorer};
 use crate::cascade_menu::Kind as CascadeKind;
+use crate::menu_keyboard::MenuRow;
 use crate::theme::*;
 use crate::view::small_icon;
 
@@ -230,7 +231,7 @@ impl Explorer {
             ShellActions::Offer(_) => {
                 list = list.child(rule()).child(Self::shell_row("shell-offer", "Действия Проводника…", true, 0., false, Some(false))
                     .tooltip(|window, cx| Tooltip::new("Сетевая папка: Проводник отвечает не сразу, поэтому его действия читаются по щелчку").build(window, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.load_shell_actions(serial, cx); })));
+                    .menu_action(menu, "shell-offer", true, None, cx, move |this, _, _, cx| { this.load_shell_actions(serial, cx); }));
             }
             ShellActions::Loading(_) => {
                 list = list.child(rule()).child(caption("Проводник: действия загружаются…"));
@@ -253,12 +254,12 @@ impl Explorer {
                     } else {
                         let (command, label, paths) = (item.command, item.label.clone(), paths.clone());
                         list = list.child(Self::shell_row(("shell", index), &item.label, item.enabled && command.is_some(), 0., item.checked, None)
-                            .when_some(command.filter(|_| item.enabled), |row, command| row.on_click(cx.listener(move |this, _, _, cx| {
+                            .when_some(command.filter(|_| item.enabled), |row, command| row.menu_action(menu, format!("shell-{token}-{index}"), true, None, cx, move |this, _, _, cx| {
                                 if this.context_menu.as_ref().is_some_and(|menu| menu.serial == serial
                                     && matches!(&menu.shell, ShellActions::Ready { token: active, .. } if *active == token)) {
                                     this.run_shell_action(token, command, label.clone(), paths.clone(), cx);
                                 }
-                            }))));
+                            })));
                     }
                 }
             }
