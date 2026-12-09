@@ -36,6 +36,15 @@ pub fn measure(path: &Path, cancel: &AtomicBool) -> FolderSize {
             size.complete = false;
             break;
         }
+        // A directory may have changed while waiting in the pending stack.
+        let Ok(meta) = std::fs::symlink_metadata(&folder) else {
+            size.complete = false;
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() || !supported_entry(&folder, &meta) {
+            size.complete = false;
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&folder) else {
             size.complete = false;
             continue;

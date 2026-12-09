@@ -3,7 +3,7 @@
 //! have their own cancellation token and stale completions cannot refill cache.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, Weak, atomic::{AtomicBool, Ordering}};
 
 use filemanager_core::folder_size::{measure, FolderSize};
 use gpui::{AppContext, Context};
@@ -20,6 +20,9 @@ pub(crate) struct FolderSizes {
     queue: VecDeque<PathBuf>,
     requested: HashSet<PathBuf>,
     running: HashMap<PathBuf, Arc<AtomicBool>>,
+    // Weak snapshot identity: no large listing kept alive by size scheduling.
+    scheduled: HashMap<PathBuf, (Weak<filemanager_core::browser::Listing>, bool)>,
+    visible: Option<HashSet<PathBuf>>,
     pub(crate) revision: u64,
 }
 
@@ -46,6 +49,13 @@ impl FolderSizes {
     }
 
     fn reconcile(&mut self, visible: &HashSet<PathBuf>) {
+        if self.visible.as_ref() == Some(visible) { return; }
+        let departed: HashSet<_> = self.scheduled.keys().filter(|p| !visible.contains(*p)).cloned().collect();
+        self.scheduled.retain(|p, _| visible.contains(p));
+        // A folder no longer watched must be measured again on return.
+        self.known.retain(|p, _| self.requested.contains(p)
+            || !p.parent().is_some_and(|parent| departed.contains(parent)));
+        self.visible = Some(visible.clone());
         let unwanted: Vec<_> = self.queue.iter().chain(self.running.keys())
             .filter(|path| !self.wanted(path, visible)).cloned().collect();
         for path in unwanted {
@@ -54,7 +64,9 @@ impl FolderSizes {
                 token.store(true, Ordering::Relaxed);
             }
             self.known.remove(&path);
+            if let Some(parent) = path.parent() { self.scheduled.remove(parent); }
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn invalidate(&mut self, changed: impl Fn(&Path) -> bool) {
@@ -62,6 +74,7 @@ impl FolderSizes {
             .filter(|path| changed(path)).cloned().collect::<HashSet<_>>().into_iter().collect();
         if paths.is_empty() { return; }
         for path in paths {
+            if let Some(parent) = path.parent() { self.scheduled.remove(parent); }
             self.known.remove(&path);
             self.queue.retain(|p| p != &path);
             if let Some(token) = self.running.get(&path) {
@@ -117,6 +130,10 @@ impl Explorer {
         if filemanager_core::path_utils::is_network_path(folder)
             || filemanager_core::archive::split(folder).is_some() || self.search.active { return; }
         let Some(listing) = self.dirs.cache.get(folder) else { return };
+        let snapshot = Arc::downgrade(listing);
+        if self.sizes.scheduled.get(folder).is_some_and(|(old, hidden)|
+            Weak::ptr_eq(old, &snapshot) && *hidden == self.show_hidden) { return; }
+        self.sizes.scheduled.insert(folder.to_path_buf(), (snapshot, self.show_hidden));
         let children: Vec<_> = listing.entries.iter()
             .filter(|e| e.is_directory && !e.is_symlink && (self.show_hidden || !e.hidden))
             .map(|e| e.path.clone()).filter(|p| !self.sizes.known.contains_key(p)).collect();
