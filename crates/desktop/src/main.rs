@@ -52,6 +52,7 @@ mod directories;
 mod transfers;
 mod transfer_panel;
 mod shell_actions;
+mod cascade_menu;
 mod project_card;
 mod inbox;
 mod inbox_previews;
@@ -347,6 +348,7 @@ struct ContextMenu {
     serial: u64,
     /// Explorer's own commands for the files, read after the menu opens.
     shell: shell_actions::ShellActions,
+    cascade: cascade_menu::Cascade,
 }
 
 /// Display order of one folder: the listing it was built from (by

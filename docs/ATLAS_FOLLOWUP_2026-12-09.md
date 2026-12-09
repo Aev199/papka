@@ -24,3 +24,7 @@ Capture/restore now also covers tab close, reorder/move, split, pane close, and 
 Previous recursive-search rows stay visually present (dimmed) until a new batch or definitive empty result. Actions verify both generation and path; keyboard navigation is disabled for old rows. A matching selection can return by path as fresh batches arrive. At most two outstanding search walks per window; the latest generation waits for a free slot, canceled network I/O may still be blocked by the OS. Stop also cancels scheduled restarts. Manual Windows GUI verification remains necessary.
 
 History restoration now waits for a new directory listing on Back/Forward and tab revisit, preventing stale selection from a cached listing while the folder was hidden. Clearing the quick filter no longer discards the pending snapshot. Search Stop invalidates outstanding results immediately (OS-level I/O can still take time to return).
+
+## Stage 3: native cascades (first block)
+
+Introduces shared native cascade state with actual parent-row placement, left-side fallback and viewport clamping, 150 ms hover delay and serial/ticket guards, short entrance fade, separate submenu keyboard navigation. Folder Create, staged-file actions, entry Copy As and labels now use the shared implementation. Right opens the default cascade; Up/Down/Enter and Left/Esc operate on an open child. Full main-menu keyboard navigation, Windows Shell extension cascades and ShellNew are still pending. Outside clicks close both panels. Manual GUI verification of hit-testing and layout is required.

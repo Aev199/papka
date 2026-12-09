@@ -26,6 +26,7 @@ use crate::projects::{FavoriteDrag, PlaceDrag};
 use gpui_component::{ElementExt, InteractiveElementExt};
 
 use crate::keys;
+use crate::cascade_menu::{self, Kind as CascadeKind};
 use crate::theme::*;
 use crate::{ContextMenu, Explorer, FileDragInfo, FileDragPreview, MenuTarget, GroupId, TabDrag};
 
@@ -3019,7 +3020,7 @@ impl Explorer {
             _ => crate::shell_actions::ShellActions::None,
         };
         let load = matches!(shell, crate::shell_actions::ShellActions::Loading(_));
-        self.context_menu = Some(ContextMenu { position, target, serial: self.menu_serial, shell });
+        self.context_menu = Some(ContextMenu { position, target, serial: self.menu_serial, shell, cascade: Default::default() });
         if load { self.load_shell_actions(self.menu_serial, cx); }
         cx.notify();
     }
@@ -3044,6 +3045,194 @@ impl Explorer {
             .child(small_icon(icon_path, if !enabled { TEXT_DIM } else if danger { DANGER } else { TEXT_MUTED }))
             .child(div().flex_1().min_w_0().truncate().child(label))
             .child(div().flex_none().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).child(shortcut))
+    }
+
+    fn cascade_trigger(menu: &ContextMenu, kind: CascadeKind, id: &'static str, glyph: &'static str,
+        label: impl Into<SharedString>, enabled: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let serial = menu.serial;
+        let anchors = menu.cascade.anchors.clone();
+        let active = menu.cascade.open.as_ref().is_some_and(|open| open.kind == kind);
+        Self::menu_item(id, glyph, label, "›", false, enabled)
+            .when(active, |row| row.bg(rgb(HOVER)))
+            .on_prepaint(move |bounds, _, _| {
+                anchors.borrow_mut().insert(kind, cascade_menu::Rect {
+                    x: f32::from(bounds.origin.x), y: f32::from(bounds.origin.y),
+                    w: f32::from(bounds.size.width), h: f32::from(bounds.size.height),
+                });
+            })
+            .when(enabled, |row| row
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    let Some(menu) = this.context_menu.as_mut().filter(|menu| menu.serial == serial) else { return };
+                    if !*hovered { menu.cascade.leave(kind); return; }
+                    if menu.cascade.open.as_ref().is_some_and(|open| open.kind == kind) { return; }
+                    let ticket = menu.cascade.schedule(kind);
+                    cx.spawn(async move |weak, cx| {
+                        cx.background_executor().timer(Duration::from_millis(150)).await;
+                        let _ = weak.update(cx, |this, cx| {
+                            let Some(menu) = this.context_menu.as_mut().filter(|menu| menu.serial == serial) else { return };
+                            if menu.cascade.ticket == ticket && menu.cascade.pending == Some(kind) {
+                                menu.cascade.show(kind);
+                                cx.notify();
+                            }
+                        });
+                    }).detach();
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(menu) = this.context_menu.as_mut().filter(|menu| menu.serial == serial) {
+                        menu.cascade.show(kind);
+                        cx.notify();
+                    }
+                })))
+    }
+
+    /// Each submenu has a single ordered action list, used by mouse and
+    /// keyboard alike. The entry target is the original right-clicked path.
+    fn cascade_items(&self, menu: &ContextMenu, kind: CascadeKind) -> Vec<(&'static str, String, bool)> {
+        match (&menu.target, kind) {
+            (MenuTarget::Folder(folder), CascadeKind::Create) => {
+                let enabled = !filemanager_core::archive::is_inside(folder);
+                vec![("fm/folder-plus.svg", "Новая папка".into(), enabled),
+                    ("fm/file-plus.svg", "Текстовый документ".into(), enabled)]
+            }
+            (MenuTarget::Folder(_), CascadeKind::Staged) => vec![
+                ("fm/copy.svg", "Копировать сюда".into(), !self.zone.items().is_empty()),
+                ("fm/move.svg", "Переместить сюда".into(), !self.zone.items().is_empty())],
+            (MenuTarget::Entry(path), CascadeKind::CopyAs) => vec![
+                ("fm/clipboard.svg", "Полный путь".into(), true),
+                ("fm/server.svg", "Сетевой путь".into(), filemanager_core::path_utils::is_network_path(path)),
+                ("fm/file-text.svg", "Имя файла или папки".into(), true)],
+            (MenuTarget::Entry(_), CascadeKind::Labels) => {
+                let mut rows: Vec<_> = Label::ALL.into_iter().map(|label| ("fm/tag.svg", label.name().to_string(), true)).collect();
+                rows.push(("fm/x.svg", "Снять метку".into(), true));
+                rows
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn execute_cascade(&mut self, serial: u64, kind: CascadeKind, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.context_menu.as_ref().filter(|menu| menu.serial == serial
+            && menu.cascade.open.as_ref().is_some_and(|open| open.kind == kind)) else { return };
+        if !self.cascade_items(menu, kind).get(index).is_some_and(|row| row.2) { return; }
+        let target = menu.target.clone();
+        self.context_menu = None;
+        match (target, kind) {
+            (MenuTarget::Folder(folder), CascadeKind::Create) => {
+                self.enter_folder(&folder, cx);
+                if self.pane_path(self.active_side()) != folder { return; }
+                if index == 0 { self.begin_new_folder(window, cx); } else { self.begin_new_file(window, cx); }
+            }
+            (MenuTarget::Folder(folder), CascadeKind::Staged) => {
+                self.enter_folder(&folder, cx);
+                if self.pane_path(self.active_side()) != folder { return; }
+                if index == 0 { self.paste(cx); } else { self.move_staged(cx); }
+            }
+            (MenuTarget::Entry(path), kind) => {
+                let paths = if self.is_selected(&path) { self.selection() } else { vec![path] };
+                match kind {
+                    CascadeKind::CopyAs => {
+                        let mode = [crate::CopyAs::Path, crate::CopyAs::Network, crate::CopyAs::Name][index];
+                        self.copy_paths(&paths, mode, cx);
+                    }
+                    CascadeKind::Labels => self.set_label(paths, Label::ALL.get(index).copied(), cx),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn cascade_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.context_menu.as_ref() else { return false };
+        let serial = menu.serial;
+        if let Some(open) = menu.cascade.open.as_ref() {
+            let (kind, selected) = (open.kind, open.selected);
+            let rows = self.cascade_items(menu, kind);
+            match key {
+                "escape" | "left" => {
+                    if let Some(menu) = self.context_menu.as_mut() { menu.cascade.close(); }
+                    cx.notify(); true
+                }
+                "up" | "down" => {
+                    let count = rows.len();
+                    if count > 0 {
+                        let next = (1..=count).map(|step| if key == "down" { (selected + step) % count }
+                            else { (selected + count - (step % count)) % count })
+                            .find(|&index| rows[index].2).unwrap_or(selected);
+                        if let Some(open) = self.context_menu.as_mut().and_then(|menu| menu.cascade.open.as_mut()) { open.selected = next; }
+                        cx.notify();
+                    }
+                    true
+                }
+                "enter" => { self.execute_cascade(serial, kind, selected, window, cx); true }
+                "right" => true,
+                _ => false,
+            }
+        } else if key == "right" {
+            let kind = match menu.target {
+                MenuTarget::Folder(_) => CascadeKind::Create,
+                MenuTarget::Entry(_) => CascadeKind::CopyAs,
+                _ => return false,
+            };
+            if self.cascade_items(menu, kind).iter().any(|row| row.2) {
+                if let Some(menu) = self.context_menu.as_mut() { menu.cascade.show(kind); }
+                cx.notify();
+            }
+            true
+        } else { false }
+    }
+
+    fn cascade_panel(&self, menu: &ContextMenu, phase: crate::popup_motion::Phase,
+        window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let open = menu.cascade.open.as_ref()?;
+        let kind = open.kind;
+        let serial = menu.serial;
+        let rows = self.cascade_items(menu, kind);
+        if rows.is_empty() { return None; }
+        let row = *menu.cascade.anchors.borrow().get(&kind)?;
+        let viewport = (f32::from(window.viewport_size().width), f32::from(window.viewport_size().height));
+        let width = 245f32.min((viewport.0 - 16.).max(1.));
+        let height = (rows.len() as f32 * ui::MENU_ROW_HEIGHT + 10.).min((viewport.1 - 16.).max(1.));
+        let (x, y) = cascade_menu::placement(row, width, height, viewport);
+        let alpha = if crate::theme::animations() { (open.opened.elapsed().as_secs_f32() / 0.12).clamp(0., 1.) } else { 1. };
+        if alpha < 1. && !phase.closing { self.motion.late_frame.set(true); }
+        let mut panel = div().id(("cascade-menu", serial as usize)).occlude().w(px(width)).max_h(px(height))
+            .overflow_y_scroll().p_1().flex().flex_col().rounded(px(ui::PANEL_RADIUS))
+            .bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG));
+        for (index, (glyph, label, enabled)) in rows.into_iter().enumerate() {
+            let chosen = open.selected == index;
+            let mut item = div().id(("cascade-row", index)).h(px(ui::MENU_ROW_HEIGHT)).flex_none().px_2()
+                .flex().items_center().gap_2().rounded(px(ui::CONTROL_RADIUS))
+                .text_size(px(ui::BODY_TEXT)).text_color(rgb(if enabled { TEXT } else { TEXT_DIM }))
+                .when(chosen && enabled, |row| row.bg(rgb(HOVER)))
+                .when(enabled, |row| row.cursor_pointer().hover(|row| row.bg(rgb(HOVER))))
+                .child(small_icon(glyph, if enabled { TEXT_MUTED } else { TEXT_DIM }))
+                .child(div().flex_1().min_w_0().truncate().child(label));
+            if kind == CascadeKind::Labels {
+                if let Some(label) = Label::ALL.get(index) {
+                    item = item.child(div().size(px(12.)).rounded_full().bg(rgb(crate::labels::color(*label))));
+                }
+            }
+            if enabled {
+                item = item.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if !*hovered { return; }
+                    if let Some(open) = this.context_menu.as_mut().filter(|menu| menu.serial == serial)
+                        .and_then(|menu| menu.cascade.open.as_mut()).filter(|open| open.kind == kind) {
+                        if open.selected != index { open.selected = index; cx.notify(); }
+                    }
+                })).on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.execute_cascade(serial, kind, index, window, cx);
+                }));
+            }
+            panel = panel.child(item);
+        }
+        let panel = panel.relative().opacity(alpha * phase.alpha)
+            .when(phase.closing, |panel| panel.child(crate::popup_motion::shield()));
+        Some(deferred(anchored().position(gpui::point(px(x), px(y))).snap_to_window_with_margin(px(8.)).child(panel))
+            .with_priority(2).into_any_element())
     }
 
     fn separator() -> Div {
@@ -3097,11 +3286,7 @@ impl Explorer {
         let max_width = (window.viewport_size().width - px(ui::POPUP_MARGIN*2.)).max(px(0.));
         let mut list = div().id(("context-menu", menu.serial as usize)).occlude().w(px(300.).min(max_width)).max_h(max_height)
             .overflow_y_scroll().p_1().flex().flex_col()
-            .rounded(px(ui::PANEL_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.context_menu = None;
-                cx.notify();
-            }));
+            .rounded(px(ui::PANEL_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG));
         let staged = self.zone.items().len();
         match &menu.target {
             MenuTarget::Children(side, parent, next) => {
@@ -3244,7 +3429,6 @@ impl Explorer {
                 let stage_target = self.selection();
                 let explorer_target = stage_target.clone();
                 let copy_paths = if stage_target.contains(path) { stage_target.clone() } else { vec![path.clone()] };
-                let network = filemanager_core::path_utils::is_network_path(path) && !path.to_string_lossy().starts_with(r"\\");
                 let count = stage_target.len();
                 let has_other = self.browser.other_group(self.browser.active).is_some();
                 list = list.child(Self::separator())
@@ -3270,14 +3454,8 @@ impl Explorer {
                         }))))
                     .child(Self::menu_item("m-rename", "fm/pencil.svg", "Переименовать", "F2", false, true)
                         .on_click(cx.listener(|this, _, window, cx| this.begin_rename(window, cx))))
-                    .child(Self::menu_item("m-copy-path", "fm/clipboard.svg",
-                        if count > 1 { format!("Копировать пути ({count})") } else { "Копировать путь".into() }, "Ctrl+Shift+C", false, true)
-                        .on_click(cx.listener({ let paths = copy_paths.clone(); move |this, _, _, cx| this.copy_paths(&paths, crate::CopyAs::Path, cx) })))
-                    .when(network, |list| list.child(Self::menu_item("m-copy-unc", "fm/server.svg", "Копировать сетевой путь (\\\\сервер\\…)", "", false, true)
-                        .on_click(cx.listener({ let paths = copy_paths.clone(); move |this, _, _, cx| this.copy_paths(&paths, crate::CopyAs::Network, cx) }))))
-                    .child(Self::menu_item("m-copy-name", "fm/file-text.svg",
-                        if count > 1 { format!("Копировать имена ({count})") } else { "Копировать имя".into() }, "", false, true)
-                        .on_click(cx.listener({ let paths = copy_paths.clone(); move |this, _, _, cx| this.copy_paths(&paths, crate::CopyAs::Name, cx) })))
+                    .child(Self::cascade_trigger(menu, CascadeKind::CopyAs, "m-copy-as", "fm/clipboard.svg",
+                        if count > 1 { format!("Копировать как ({count})") } else { "Копировать как".into() }, true, cx))
                     .when(is_dir || copy_paths.len() > 1, |list| {
                         // From the listing, not the disk: menus redraw every frame.
                         // Folder names per listing, once: the selection may be thousands.
@@ -3294,10 +3472,8 @@ impl Explorer {
                             if n > 1 { format!("Посчитать размер ({n})") } else { "Посчитать размер".into() }, "", false, n > 0)
                             .when(n > 0, |item| item.on_click(cx.listener(move |this, _, _, cx| this.measure_folders(folders.clone(), cx)))))
                     })
-                    .child(div().h(px(30.)).flex_none().px_2().flex().items_center().gap_2().text_size(px(ui::BODY_TEXT))
-                        .child(small_icon("fm/tag.svg", TEXT_MUTED))
-                        .child(div().flex_1().child(if count > 1 { format!("Метка ({count})") } else { "Метка".into() }))
-                        .child(self.label_picker("m-label", copy_paths.clone(), cx)))
+                    .child(Self::cascade_trigger(menu, CascadeKind::Labels, "m-labels", "fm/tag.svg",
+                        if count > 1 { format!("Метка ({count})") } else { "Метка".into() }, true, cx))
                     .when_some(self.label_of(path), |list, label| list.child(Self::menu_item("m-label-filter", "fm/eye.svg",
                         format!("Показать только «{}»", label.name()), "", false, true)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -3333,8 +3509,7 @@ impl Explorer {
             MenuTarget::Folder(folder) => {
                 let copy_target = folder.clone();
                 let tab_target = folder.clone();
-                let (f1, f2, f3, f4) = (folder.clone(), folder.clone(), folder.clone(), folder.clone());
-                let (f5, f6) = (folder.clone(), folder.clone());
+                let (f2, f6) = (folder.clone(), folder.clone());
                 let explorer_folder = folder.clone();
                 if let Some(undo) = self.undo_stack.last() {
                     list = list
@@ -3360,32 +3535,15 @@ impl Explorer {
                     .child(Self::menu_item("m-explorer-folder", "fm/command.svg", "Меню Проводника для папки", "Shift+ПКМ", false, true)
                         .on_click(cx.listener(move |this, _, window, cx| this.explorer_folder_menu(explorer_folder.clone(), window, cx))))
                     .child(Self::separator())
-                    .child(Self::menu_item("m-new-folder", "fm/folder-plus.svg", "Новая папка", "Ctrl+Shift+N", false, true)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.enter_folder(&f1, cx);
-                            this.begin_new_folder(window, cx);
-                        })))
-                    .child(Self::menu_item("m-new-file", "fm/file-plus.svg", "Новый текстовый файл", "Ctrl+N", false, true)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.enter_folder(&f5, cx);
-                            this.begin_new_file(window, cx);
-                        })))
+                    .child(Self::cascade_trigger(menu, CascadeKind::Create, "m-create", "fm/file-plus.svg", "Создать",
+                        !filemanager_core::archive::is_inside(folder), cx))
                     .child(Self::menu_item("m-clipboard-paste", "fm/clipboard.svg", "Вставить", "Ctrl+V", false, true)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.enter_folder(&f2, cx);
                             this.clipboard_paste(cx);
                         })))
-                    .child(Self::menu_item("m-paste", "fm/clipboard.svg",
-                        format!("Копировать отложенные сюда ({staged})"), "", false, staged > 0)
-                        .when(staged > 0, |this| this.on_click(cx.listener(move |this, _, _, cx| {
-                            this.enter_folder(&f3, cx);
-                            this.paste(cx);
-                        }))))
-                    .child(Self::menu_item("m-move-here", "fm/move.svg", "Переместить отложенные сюда", "", false, staged > 0)
-                        .when(staged > 0, |this| this.on_click(cx.listener(move |this, _, _, cx| {
-                            this.enter_folder(&f4, cx);
-                            this.move_staged(cx);
-                        }))))
+                    .child(Self::cascade_trigger(menu, CascadeKind::Staged, "m-staged", "fm/inbox.svg",
+                        format!("Отложенные файлы ({staged})"), staged > 0, cx))
                     .child(Self::separator())
                     .child(Self::menu_item("m-terminal", "fm/terminal.svg", "Терминал здесь", "F10", false, true)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -3502,8 +3660,26 @@ impl Explorer {
         }
         let animated=list.relative().opacity(phase.alpha).mt(px(-6.*(1.-phase.alpha)))
             .when(phase.closing,|list|list.child(crate::popup_motion::shield()));
-        deferred(anchored().position(menu.position).snap_to_window_with_margin(px(8.)).child(animated))
-            .with_priority(1)
+        let main = deferred(anchored().position(menu.position).snap_to_window_with_margin(px(8.)).child(animated))
+            .with_priority(1);
+        // One outside-click layer for both panels: clicking a submenu must
+        // not trigger the parent's former on_mouse_down_out callback.
+        let serial = menu.serial;
+        let backdrop = div().id(("context-backdrop", serial as usize)).absolute().inset_0().occlude()
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                if this.context_menu.as_ref().is_some_and(|menu| menu.serial == serial) {
+                    this.context_menu = None; cx.notify();
+                }
+                cx.stop_propagation();
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| {
+                if this.context_menu.as_ref().is_some_and(|menu| menu.serial == serial) {
+                    this.context_menu = None; cx.notify();
+                }
+                cx.stop_propagation();
+            }));
+        div().absolute().inset_0().child(backdrop).child(main)
+            .children(self.cascade_panel(menu, phase, window, cx))
             .into_any_element()
     }
 
@@ -3752,7 +3928,12 @@ impl Render for Explorer {
             .child(late_frame)
             .text_color(rgb(TEXT)).text_size(px(ui::BODY_TEXT))
             .key_context("Filemanager")
-            .capture_key_down(cx.listener(|this,event:&gpui::KeyDownEvent,_,cx|{
+            .capture_key_down(cx.listener(|this,event:&gpui::KeyDownEvent,window,cx|{
+                if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt
+                    && this.cascade_key(event.keystroke.key.as_str(), window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 let held=&this.motion.surfaces;
                 let closing=crate::popup_motion::blocks_input(&[
                     (this.version_editing.is_some(),held.versions.retained()),
