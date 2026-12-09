@@ -58,6 +58,12 @@ impl CopyControl {
     pub fn progress(&self) -> TransferProgress {
         self.progress.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+    /// One logical extraction job, with byte progress across its entries.
+    pub(crate) fn begin_archive(&self, source: &Path, total_bytes: u64) {
+        self.begin_batch(1);
+        self.progress.lock().unwrap_or_else(|e| e.into_inner()).source = Some(source.to_path_buf());
+        self.set_total_bytes(total_bytes);
+    }
     fn begin_batch(&self, total: usize) {
         *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = TransferProgress { total, ..Default::default() };
     }
@@ -104,7 +110,6 @@ impl CopyControl {
     pub fn is_cancelled(&self) -> bool { self.cancelled.load(Ordering::Relaxed) }
     pub fn bytes_copied(&self) -> u64 { self.copied_bytes.load(Ordering::Relaxed) }
     pub fn total_bytes(&self) -> u64 { self.total_bytes.load(Ordering::Relaxed) }
-    #[cfg(windows)]
     pub(crate) fn add_copied_bytes(&self, delta: u64) {
         self.copied_bytes.fetch_add(delta, Ordering::Relaxed);
     }

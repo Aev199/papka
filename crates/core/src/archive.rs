@@ -2,9 +2,10 @@
 //! the folder "Чертежи" inside the archive. Archives are only read here;
 //! files leave them by extraction into a real folder.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
+use crate::operations::CopyControl;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
@@ -174,87 +175,187 @@ fn safe_relative(name: &str) -> Option<PathBuf> {
         if part == ".." || part.contains(':') { return None; }
         let part: String = part.chars().map(|c| if "<>\"|?*".contains(c) || c.is_control() { '_' } else { c }).collect();
         let part = part.trim_end_matches([' ', '.']);
-        if part.is_empty() { return None; }
+        if crate::operations::validate_leaf_name(part).is_err() { return None; }
         path.push(part);
     }
     (!path.as_os_str().is_empty()).then_some(path)
 }
 
-/// A free name in `folder`: `name`, else `name (2)`, `name (3)`…
-fn free_name(folder: &Path, name: &str) -> PathBuf {
-    let first = folder.join(name);
-    if !first.exists() { return first; }
-    let (stem, ext) = match name.rfind('.').filter(|dot| *dot > 0) {
-        Some(dot) => (&name[..dot], &name[dot..]),
-        None => (name, ""),
-    };
-    (2..).map(|n| folder.join(format!("{stem} ({n}){ext}"))).find(|path| !path.exists()).unwrap()
+// Limit actual decoded data, not only archive header claims. Solid 7z
+// entries traversed to reach a selection consume the same budget.
+const MAX_DECODED: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_ENTRIES: usize = 100_000;
+
+fn limit_error() -> io::Error {
+    io::Error::other("Превышен безопасный предел распаковки (64 ГиБ или 100 000 записей)")
 }
 
-/// Extracts `items` (paths inside `archive`, files or folders with all they
-/// hold) into `target`, next to each other as they were selected. A name
-/// already taken in `target` gets " (2)". Returns what was created there.
+fn copy_bounded(input: &mut dyn Read, output: &mut dyn Write, control: &CopyControl,
+    decoded: &mut u64, max: u64) -> io::Result<()> {
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        control.check()?;
+        let n = input.read(&mut buffer)?;
+        if n == 0 { return Ok(()); }
+        let next = decoded.checked_add(n as u64).filter(|value| *value <= max).ok_or_else(limit_error)?;
+        control.check()?;
+        output.write_all(&buffer[..n])?;
+        *decoded = next;
+        control.add_copied_bytes(n as u64);
+    }
+}
+
+fn publish(source: &Path, target: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    { crate::operations::safe_rename(source, target) }
+    #[cfg(not(windows))]
+    {
+        // The desktop is Windows; keep the portable core usable without
+        // overwriting an existing file or directory on other platforms.
+        if source.is_dir() {
+            fs::create_dir(target)?;
+            for child in fs::read_dir(source)? {
+                let child = child?;
+                publish(&child.path(), &target.join(child.file_name()))?;
+            }
+            Ok(())
+        } else {
+            fs::hard_link(source, target)
+        }
+    }
+}
+
+/// Rename each complete staged top without replacing an existing object.
+/// In case of a publish-time failure, already published complete items
+/// remain intact and the error explicitly reports their count.
+fn publish_tops(tops: &[(PathBuf, PathBuf)], target: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut created = Vec::new();
+    for (name, source) in tops {
+        if !source.exists() { continue; }
+        let destination = crate::operations::free_destination(target, name, &created);
+        if let Err(error) = publish(source, &destination) {
+            return Err(io::Error::other(format!(
+                "Не удалось опубликовать «{}»: {error}. Уже завершённых элементов: {}",
+                destination.display(), created.len())));
+        }
+        created.push(destination);
+    }
+    Ok(created)
+}
+
+/// Existing callers (preview/open/clipboard) inherit the same limits and staging.
 pub fn extract(archive: &Path, items: &[String], target: &Path) -> io::Result<Vec<PathBuf>> {
-    crate::guard::catch("распаковка архива", || extract_unguarded(archive, items, target))?
+    extract_controlled(archive, items, target, &CopyControl::default())
 }
 
-fn extract_unguarded(archive: &Path, items: &[String], target: &Path) -> io::Result<Vec<PathBuf>> {
+pub fn extract_controlled(archive: &Path, selected: &[String], target: &Path,
+    control: &CopyControl) -> io::Result<Vec<PathBuf>> {
+    crate::guard::catch("распаковка архива", || {
+        extract_unguarded(archive, selected, target, control, None, MAX_DECODED)
+    })?
+}
+
+/// Extract the whole archive into one newly named folder. The final folder
+/// is not created until decoding has completed successfully.
+pub fn extract_archive_to_folder(archive: &Path, target: &Path, control: &CopyControl) -> io::Result<PathBuf> {
+    crate::guard::catch("распаковка архива", || {
+        control.check()?;
+        let stem = archive.file_stem().and_then(|s| s.to_str()).unwrap_or("Архив");
+        let name = safe_relative(stem).filter(|p| p.components().count() == 1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Недопустимое имя папки архива"))?;
+        let top = listing(archive, "")?;
+        let selected: Vec<_> = top.entries.into_iter().map(|entry| entry.name).collect();
+        let mut created = extract_unguarded(archive, &selected, target, control, Some(name), MAX_DECODED)?;
+        created.pop().ok_or_else(|| io::Error::other("Папка не извлечена"))
+    })?
+}
+
+fn extract_unguarded(archive: &Path, selected: &[String], target: &Path,
+    control: &CopyControl, whole: Option<PathBuf>, max: u64) -> io::Result<Vec<PathBuf>> {
+    control.check()?;
     if !target.is_dir() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "папки для извлечения нет"));
     }
-    // Each selected item lands in `target` under a free top name.
-    let mut tops: Vec<(String, PathBuf)> = Vec::new();
-    for item in items {
+    let stage = tempfile::Builder::new().prefix(".filemanager-archive-")
+        .suffix(".fm-partial").tempdir_in(target)?;
+    let output = stage.path().join("output");
+    fs::create_dir(&output)?;
+    // Separate selected roots by index, even if their leaf names coincide.
+    // When extracting the whole archive keep all contents in one staged tree.
+    let mut seen = HashSet::new();
+    let mut tops = Vec::new();
+    for item in selected {
         let item = clean(item);
-        let name = item.rsplit('/').next().unwrap_or(&item).to_owned();
-        let Some(safe) = safe_relative(&name) else { continue };
-        let top = free_name(target, &safe.to_string_lossy());
-        tops.push((item, top));
+        if !seen.insert(item.clone()) { continue; }
+        let name = item.rsplit('/').next().unwrap_or(&item);
+        let Some(name) = safe_relative(name) else { continue };
+        let root = if whole.is_some() { output.join(&name) }
+            else { output.join(tops.len().to_string()).join(&name) };
+        tops.push((item, name, root));
     }
     let destination = |name: &str| -> Option<PathBuf> {
-        tops.iter().find_map(|(item, top)| {
+        tops.iter().find_map(|(item, _, top)| {
             if name == item { return Some(top.clone()); }
             let rest = name.strip_prefix(item.as_str())?.strip_prefix('/')?;
             safe_relative(rest).map(|rest| top.join(rest))
         })
     };
-    let mut written: HashMap<PathBuf, ()> = HashMap::new();
-    let mut write = |path: PathBuf, is_dir: bool, reader: &mut dyn io::Read, modified: Option<SystemTime>| -> io::Result<()> {
+    // Estimate decoding work: ZIP can skip unselected entries; solid 7z cannot.
+    let metadata = items(archive)?;
+    if metadata.len() > MAX_ENTRIES { return Err(limit_error()); }
+    let solid = is_7z(archive);
+    let mut total = 0u64;
+    for item in &metadata {
+        control.check()?;
+        if !item.is_dir && (solid || destination(&item.name).is_some()) {
+            total = total.checked_add(item.size).filter(|size| *size <= max).ok_or_else(limit_error)?;
+        }
+    }
+    control.begin_archive(archive, total);
+    let mut decoded = 0u64;
+    let mut written = 0usize;
+    let mut write = |path: Option<PathBuf>, is_dir: bool, reader: &mut dyn Read, modified: Option<SystemTime>| -> io::Result<()> {
+        control.check()?;
+        let Some(path) = path else {
+            if !is_dir { copy_bounded(reader, &mut io::sink(), control, &mut decoded, max)?; }
+            return Ok(());
+        };
         if is_dir {
             fs::create_dir_all(&path)?;
         } else {
             if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
             let mut file = fs::File::create_new(&path)?;
-            io::copy(reader, &mut file)?;
+            copy_bounded(reader, &mut file, control, &mut decoded, max)?;
             drop(file);
             if let Some(modified) = modified {
                 let _ = filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(modified));
             }
         }
-        written.insert(path, ());
+        written += 1;
         Ok(())
     };
-    if is_7z(archive) {
+    if solid {
         let mut reader = sevenz_rust2::ArchiveReader::open(archive, sevenz_rust2::Password::empty()).map_err(sevenz_error)?;
-        let mut failure: Option<io::Error> = None;
-        reader.for_each_entries(|file, data| {
+        let mut failure = None;
+        let mut count = 0;
+        let result = reader.for_each_entries(|file, data| {
+            count += 1;
+            if count > MAX_ENTRIES { failure = Some(limit_error()); return Ok(false); }
             if file.is_anti_item { return Ok(true); }
-            if let Some(path) = destination(&clean(&file.name)) {
-                let modified = file.has_last_modified_date.then(|| file.last_modified_date.into());
-                if let Err(error) = write(path, file.is_directory, data, modified) {
-                    failure = Some(error);
-                    return Ok(false);
-                }
-            } else {
-                // Solid blocks must be read through to reach later files.
-                io::copy(data, &mut io::sink())?;
+            let modified = file.has_last_modified_date.then(|| file.last_modified_date.into());
+            if let Err(error) = write(destination(&clean(&file.name)), file.is_directory, data, modified) {
+                failure = Some(error);
+                return Ok(false);
             }
             Ok(true)
-        }).map_err(sevenz_error)?;
+        });
         if let Some(error) = failure { return Err(error); }
+        result.map_err(sevenz_error)?;
     } else {
         let mut zip = zip::ZipArchive::new(fs::File::open(archive)?).map_err(zip_error)?;
+        if zip.len() > MAX_ENTRIES { return Err(limit_error()); }
         for index in 0..zip.len() {
+            control.check()?;
             let name = clean(&zip_name(zip.by_index_raw(index).map_err(zip_error)?.name_raw()));
             let Some(path) = destination(&name) else { continue };
             let mut file = zip.by_index(index).map_err(|error| match error {
@@ -263,15 +364,20 @@ fn extract_unguarded(archive: &Path, items: &[String], target: &Path) -> io::Res
                 other => zip_error(other),
             })?;
             let (is_dir, modified) = (file.is_dir(), file.last_modified().and_then(zip_time));
-            write(path, is_dir, &mut file, modified)?;
+            write(Some(path), is_dir, &mut file, modified)?;
         }
     }
-    let created: Vec<PathBuf> = tops.into_iter().map(|(_, top)| top).filter(|top| written.contains_key(top)
-        || written.keys().any(|path| path.starts_with(top))).collect();
-    if created.is_empty() && !items.is_empty() {
+    if written == 0 && !selected.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "в архиве нет выбранных файлов"));
     }
-    Ok(created)
+    // Commit point: no cancellation during the short publication sequence.
+    // Never delete a published path to roll back; another process may use it.
+    control.check()?;
+    let publish_list = match whole {
+        Some(name) => vec![(name, output)],
+        None => tops.into_iter().map(|(_, name, root)| (name, root)).collect(),
+    };
+    publish_tops(&publish_list, target)
 }
 
 #[cfg(test)]
@@ -350,6 +456,43 @@ mod tests {
         let created = extract(&archive, &["Расчёты".into()], &target).unwrap();
         assert_eq!(created, [target.join("Расчёты")]);
         assert_eq!(fs::read(target.join("Расчёты/Модель.lir")).unwrap(), b"model");
+    }
+
+    #[test]
+    fn cancelled_or_oversize_extraction_does_not_publish_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("test.zip");
+        sample_zip(&archive);
+        let target = dir.path().join("out");
+        fs::create_dir(&target).unwrap();
+        let chosen = vec!["Чертежи".into(), "Записка.docx".into()];
+        let control = CopyControl::default();
+        assert!(extract_unguarded(&archive, &chosen, &target, &control, None, 4).is_err());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        control.cancel();
+        assert_eq!(extract_controlled(&archive, &chosen, &target, &control).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn actual_stream_limit_checks_before_writing_excess() {
+        let control = CopyControl::default();
+        let mut decoded = 0;
+        let mut output = Vec::new();
+        assert!(copy_bounded(&mut &b"012345"[..], &mut output, &control, &mut decoded, 5).is_err());
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn whole_archive_is_published_as_one_numbered_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("test.zip");
+        sample_zip(&archive);
+        fs::create_dir(dir.path().join("test")).unwrap();
+        let output = extract_archive_to_folder(&archive, dir.path(), &CopyControl::default()).unwrap();
+        assert_eq!(output, dir.path().join("test (2)"));
+        assert_eq!(fs::read(output.join("Записка.docx")).unwrap(), b"docx!");
+        assert!(!dir.path().join("escape.txt").exists());
     }
 
     #[test]
