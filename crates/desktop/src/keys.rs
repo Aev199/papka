@@ -343,6 +343,18 @@ impl Explorer {
         self.browser.active_pane_mut().remember_view(browser::NavigationView { selected, marked, anchor, scroll, column_offset, mode });
     }
 
+    /// New tabs must not inherit an old tab's shared scroll handles.
+    pub(crate) fn initialize_new_tab_view(&mut self) {
+        let side = self.active_side();
+        let mode = self.navigation_mode(side);
+        let scroll = self.pane_columns(side).into_iter().map(|path| (path, 0.)).collect();
+        self.browser.active_pane_mut().remember_view(browser::NavigationView {
+            selected: None, marked: Vec::new(), anchor: None, scroll,
+            column_offset: None, mode,
+        });
+        self.request_navigation_restore();
+    }
+
     /// Use after structural changes that can activate a different tab.
     pub(crate) fn request_navigation_restore(&mut self) {
         self.name_tips.clear();
@@ -1296,8 +1308,7 @@ impl Explorer {
         if self.browser.reopen_closed() {
             let folder=self.pane_path(self.active_side());
             if filemanager_core::path_utils::is_network_path(&folder) { self.load_directory(folder,true,cx); }
-            self.selected=None;self.marked.clear();self.anchor=None;self.marquee=None;
-            self.select_first_when_loaded=false;self.clear_filter=!self.filter.is_empty();self.close_search();
+            self.initialize_new_tab_view();
         } else {self.status="Закрытых вкладок нет".into();} cx.notify();
     }
 

@@ -915,10 +915,7 @@ impl Explorer {
         }
         let folder=self.pane_path(self.active_side());
         if filemanager_core::path_utils::is_network_path(&folder) { self.load_directory(folder,true,cx); }
-        self.selected = None; self.marked.clear(); self.anchor = None;
-        self.select_first_when_loaded = false;
-        self.clear_filter = !self.filter.is_empty();
-        self.close_search();
+        self.initialize_new_tab_view();
         cx.notify();
     }
 
@@ -993,9 +990,7 @@ impl Explorer {
         }
         let folder=self.pane_path(self.active_side());
         if filemanager_core::path_utils::is_network_path(&folder) { self.load_directory(folder,true,cx); }
-        self.selected = None; self.marked.clear(); self.anchor = None;
-        self.select_first_when_loaded = false;
-        self.close_search();
+        self.initialize_new_tab_view();
         cx.notify();
     }
 
@@ -1005,7 +1000,7 @@ impl Explorer {
         let other = match self.browser.other_group(active) {
             Some(id) => id,
             None => match self.browser.split(active, if self.pane_width<480. {Edge::Bottom} else {Edge::Right}, None) {
-                Ok(id) => id, Err(error) => { self.status=error.to_string(); cx.notify(); return; }
+                Ok(id) => { self.request_navigation_restore(); id }, Err(error) => { self.status=error.to_string(); cx.notify(); return; }
             },
         };
         self.navigate_side(other, path, None, cx);

@@ -40,11 +40,12 @@ impl Tab {
     }
     pub fn id(&self) -> u64 { self.id }
     pub fn column_width(&self, folder: &Path) -> Option<f32> {
-        self.column_widths.iter().find(|(path,_)| path == folder).map(|(_,width)| *width as f32)
+        self.column_widths.iter().find(|(path,_)| crate::path_utils::same_path(path, folder)).map(|(_,width)| *width as f32)
     }
     pub fn set_column_width(&mut self, folder: PathBuf, width: Option<f32>) {
-        self.column_widths.retain(|(path,_)| path != &folder);
-        if let Some(width) = width.filter(|width| width.is_finite()) {
+        if width.is_some_and(|width| !width.is_finite()) { return; }
+        self.column_widths.retain(|(path,_)| !crate::path_utils::same_path(path, &folder));
+        if let Some(width) = width {
             if self.column_widths.len() >= 128 { self.column_widths.remove(0); }
             self.column_widths.push((folder, width.round().clamp(150., 1200.) as u16));
         }

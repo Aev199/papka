@@ -469,7 +469,7 @@ impl WorkspaceStore {
             }
             if layout.is_none() {
                 if let Some(path) = right {
-                    if Path::new(path).is_dir() {
+                    if keep_missing || Path::new(path).is_dir() {
                         if *position == old_active { right_active = Some(path.clone()); }
                         if !right_paths.contains(path) { right_paths.push(path.clone()); }
                     }
@@ -482,9 +482,12 @@ impl WorkspaceStore {
         if !right_paths.is_empty() {
             let active_tab = right_active.as_ref().and_then(|path|right_paths.iter().position(|p|p==path)).unwrap_or(0);
             let budget = MAX_RESTORED_TABS - groups.iter().map(|g|g.tabs.len()).sum::<usize>();
-            let tabs: Vec<_> = right_paths.iter().take(budget).filter_map(|path|Tab::new(path).ok()).collect();
+            let tabs: Vec<_> = right_paths.iter().take(budget).filter_map(|path|
+                if keep_missing { Some(Tab::restored(PathBuf::from(path), false, None)) }
+                else { Tab::new(path).ok() }).collect();
             if !tabs.is_empty() { let active_tab=active_tab.min(tabs.len()-1); groups.push(Group {id:GroupId(2),tabs,active_tab,miller,project:None}); }
         }
+        if groups.is_empty() { return Ok(None); }
         let root = if groups.len()==2 { Node::Split {axis:crate::panes::Axis::Horizontal,ratio:0.5,first:Box::new(Node::Leaf(groups[0].id)),second:Box::new(Node::Leaf(groups[1].id))} } else { Node::Leaf(groups[0].id) };
         let active = groups[0].id;
         Ok(Some(Workspace::from_parts(groups,root,active)?))
@@ -580,6 +583,48 @@ mod tests {
         store.set_value("list_widths", "140,110,90").unwrap();
         store.set_value("list_widths", "200,110,90").unwrap();
         assert_eq!(store.value("list_widths").unwrap().as_deref(), Some("200,110,90"));
+    }
+
+    #[test]
+    fn beta109_schema_migrates_without_losing_project_or_session_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("beta109.sqlite3");
+        let store = WorkspaceStore::open(&db).unwrap();
+        let mut browser = Workspace::new(tmp.path()).unwrap();
+        let group = browser.active;
+        let folder = browser.active_pane().path.clone();
+        browser.active_group_mut().miller = false;
+        browser.new_tab(group, &folder).unwrap();
+        browser.start_project(group, "Legacy").unwrap();
+        store.save_session(&browser, &[]).unwrap();
+        store.set_value("thumbnail_panes", &group.0.to_string()).unwrap();
+        store.set_history_recording_enabled(false).unwrap();
+        // Exactly the two columns added to each Beta 109 table by this
+        // branch. Recreate the old database layout with real saved rows.
+        let conn = store.connection().unwrap();
+        for table in ["workspace_tabs", "pane_previous_tabs"] {
+            conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN column_widths;
+                ALTER TABLE {table} DROP COLUMN view_mode;")).unwrap();
+        }
+        drop(conn); drop(store);
+        let store = WorkspaceStore::open(&db).unwrap();
+        let mut loaded = store.load_session().unwrap().unwrap();
+        assert_eq!(loaded.active_group().tabs.len(), 2);
+        assert_eq!(loaded.project_group("Legacy"), Some(group));
+        assert_eq!(loaded.active_group().view(), ViewMode::List);
+        assert_eq!(loaded.active_tab().column_width(&folder), None);
+        assert!(!store.history_recording_enabled().unwrap());
+        loaded.active_group_mut().set_view(ViewMode::Thumbnails);
+        loaded.active_mut().set_column_width(folder.clone(), Some(420.));
+        store.save_session(&loaded, &[]).unwrap();
+        let store = WorkspaceStore::open(&db).unwrap();
+        let mut loaded = store.load_session().unwrap().unwrap();
+        assert_eq!(loaded.active_group().view(), ViewMode::Thumbnails);
+        assert_eq!(loaded.active_tab().column_width(&folder), Some(420.));
+        loaded.close_project(group).unwrap();
+        assert_eq!(loaded.active_group().view(), ViewMode::List);
+        assert_eq!(loaded.active_tab().column_width(&folder), None);
+        assert_eq!(store.load_project("Legacy").unwrap().unwrap().active_group().view(), ViewMode::Thumbnails);
     }
 
     #[test]

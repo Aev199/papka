@@ -48,6 +48,8 @@ impl Explorer {
     }
     fn commit_session(&mut self,next: Workspace,outgoing: Vec<(String,Workspace)>,cx: &mut Context<Self>) -> io::Result<()> {
         self.save_session(&next,&outgoing)?;
+        self.network.invalidate_open();
+        self.name_tips.clear();
         self.browser=next;self.reset_project_view(cx);self.refresh_workspace_names();self.publish_active_project(cx);
         Ok(())
     }
