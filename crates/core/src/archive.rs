@@ -2,7 +2,7 @@
 //! the folder "Чертежи" inside the archive. Archives are only read here;
 //! files leave them by extraction into a real folder.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use crate::operations::CopyControl;
@@ -295,12 +295,21 @@ fn extract_unguarded(archive: &Path, selected: &[String], target: &Path,
             else { output.join(tops.len().to_string()).join(&name) };
         tops.push((item, name, root));
     }
+    // Look up ancestors by path, not a linear scan over every selected
+    // root for every archive member. Preserve the first matching selection.
+    let roots: HashMap<&str, usize> = tops.iter().enumerate()
+        .map(|(index, (item, _, _))| (item.as_str(), index)).collect();
     let destination = |name: &str| -> Option<PathBuf> {
-        tops.iter().find_map(|(item, _, top)| {
-            if name == item { return Some(top.clone()); }
-            let rest = name.strip_prefix(item.as_str())?.strip_prefix('/')?;
-            safe_relative(rest).map(|rest| top.join(rest))
-        })
+        let mut best = roots.get(name).copied();
+        for (end, _) in name.match_indices('/') {
+            if let Some(&index) = roots.get(&name[..end]) {
+                best = Some(best.map_or(index, |old| old.min(index)));
+            }
+        }
+        let (item, _, top) = &tops[best?];
+        if name == item { return Some(top.clone()); }
+        let rest = name.strip_prefix(item.as_str())?.strip_prefix('/')?;
+        safe_relative(rest).map(|rest| top.join(rest))
     };
     // Estimate decoding work: ZIP can skip unselected entries; solid 7z cannot.
     let metadata = items(archive)?;
@@ -483,6 +492,45 @@ mod tests {
         let mut output = Vec::new();
         assert!(copy_bounded(&mut &b"012345"[..], &mut output, &control, &mut decoded, 5).is_err());
         assert!(output.is_empty());
+    }
+
+    #[test]
+    fn selected_identical_leaf_names_are_numbered_without_merging() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("same.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, data) in [("a/report.txt", b"first".as_slice()), ("b/report.txt", b"second".as_slice())] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+        let target = dir.path().join("out");
+        fs::create_dir(&target).unwrap();
+        let chosen = vec!["a/report.txt".into(), "b/report.txt".into()];
+        let files = extract(&archive, &chosen, &target).unwrap();
+        assert_eq!(files, [target.join("report.txt"), target.join("report (2).txt")]);
+        assert_eq!(fs::read(&files[0]).unwrap(), b"first");
+        assert_eq!(fs::read(&files[1]).unwrap(), b"second");
+    }
+
+    #[test]
+    fn sanitized_collision_after_writing_keeps_destination_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("collision.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for name in ["folder/a?.txt", "folder/a*.txt"] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(b"data").unwrap();
+        }
+        zip.finish().unwrap();
+        let target = dir.path().join("out");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"mine").unwrap();
+        assert!(extract(&archive, &["folder".into()], &target).is_err());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+        assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"mine");
     }
 
     #[test]
