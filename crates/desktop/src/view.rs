@@ -1306,6 +1306,35 @@ impl Explorer {
             });
         }
         side = side.child(crate::disclosure_motion::reveal("sidebar-body-Диски".into(), open("Диски"), height, body.into_any_element()));
+        #[cfg(windows)]
+        {
+            side = side.child(self.section("Сеть",cx));
+            let mut body=div().flex_none().flex().flex_col()
+                .child(self.sidebar_action("network-connect","fm/sidebar-server.svg","Подключиться по адресу…",
+                    cx.listener(|this,_,window,cx|this.connect_network_address(window,cx))))
+                .child(self.sidebar_action("network-scan","fm/refresh.svg",
+                    if self.network.scanning.is_some() {"Остановить поиск"} else {"Найти ресурсы"},
+                    cx.listener(|this,_,_,cx|this.discover_network(cx))));
+            let mut height=2.*ui::SIDEBAR_ROW_HEIGHT;
+            if self.network.scanned && (self.network.shares.is_empty() || self.network.limited || !self.network.errors.is_empty()) {
+                height+=36.;
+                body=body.child(div().mx_2().px_2().h(px(36.)).text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
+                    .child(if self.network.shares.is_empty() {"Ресурсы не найдены. Введите адрес вручную."} else {"Список может быть неполным."}));
+            }
+            for share in &self.network.shares {
+                height+=ui::SIDEBAR_ROW_HEIGHT;
+                let target=share.path.clone();
+                let tip=share.label.clone();
+                let active=filemanager_core::path_utils::same_path(&current,&target) || filemanager_core::path_utils::is_inside(&current,&target);
+                body=body.child(sidebar_row_style(div().id(SharedString::from(format!("network-{}",share.label)))
+                    .mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(),active,true)
+                    .child(icon("fm/sidebar-server.svg",if active {ACCENT}else{TEXT_MUTED}))
+                    .child(div().flex_1().min_w_0().truncate().child(share.label.clone()))
+                    .tooltip(move |window,cx|Tooltip::new(tip.clone()).build(window,cx))
+                    .on_click(cx.listener(move |this,_,_,cx|this.open_network_location(target.clone(),cx))));
+            }
+            side=side.child(crate::disclosure_motion::reveal("sidebar-body-Сеть".into(),open("Сеть"),height,body.into_any_element()));
+        }
         side = side.child(div().mt_3().child(self.drop_zone(cx)));
         if !self.workspace_names.is_empty() {
             side = side.child(self.section("Проекты", cx));

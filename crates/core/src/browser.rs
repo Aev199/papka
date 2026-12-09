@@ -60,13 +60,18 @@ impl Pane {
     }
 
     pub fn navigate(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
-        let next = canonical_directory(path)?;
+        let next = DirectoryTarget::resolve(path)?;
+        self.navigate_resolved(next);
+        Ok(())
+    }
+
+    pub(crate) fn navigate_resolved(&mut self, next: DirectoryTarget) {
+        let next = next.0;
         if next != self.path {
             let visit = self.depart(next);
             push_visit(&mut self.back, visit);
             self.forward.clear();
         }
-        Ok(())
     }
 
     /// Capture the outgoing visit before changing the directory. Rapid Back/
@@ -146,6 +151,15 @@ impl Pane {
     }
 }
 
+/// An owned, already validated directory. Resolve on a background worker,
+/// then commit without another round trip on the UI thread.
+pub struct DirectoryTarget(PathBuf);
+impl DirectoryTarget {
+    pub fn resolve(path: impl AsRef<Path>) -> io::Result<Self> {
+        canonical_directory(path).map(Self)
+    }
+}
+
 fn canonical_directory(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     // Windows canonicalize() returns verbatim `\\?\C:\...` paths. They work,
     // but must never reach breadcrumbs, tab titles or copied paths.
@@ -154,7 +168,12 @@ fn canonical_directory(path: impl AsRef<Path>) -> io::Result<PathBuf> {
         let file = normalize_extended_path(&crate::path_utils::canonical(&archive)?);
         return Ok(crate::archive::inner_path(&file, &inner));
     }
-    let path = normalize_extended_path(&crate::path_utils::canonical(path.as_ref())?);
+    let absolute = std::path::absolute(path.as_ref())?;
+    // Keep UNC/DFS aliases, and avoid canonical()'s redundant metadata
+    // request: directory validation itself supplies the existence check.
+    let path = if crate::path_utils::is_network_path(&absolute) {
+        normalize_extended_path(&absolute)
+    } else { normalize_extended_path(&crate::path_utils::canonical(&absolute)?) };
     if !fs::metadata(&path)?.is_dir() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected a directory"));
     }

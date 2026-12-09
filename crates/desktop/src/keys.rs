@@ -345,6 +345,8 @@ impl Explorer {
 
     /// Use after structural changes that can activate a different tab.
     pub(crate) fn request_navigation_restore(&mut self) {
+        self.name_tips.clear();
+        self.network.invalidate_open();
         self.history_column_offset.clear();
         self.browser.active_pane_mut().request_saved_view();
         self.selected = None;
@@ -414,6 +416,7 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         self.name_tips.clear();
+        self.network.invalidate_open();
         self.leave_project_card(side, cx);
         self.marquee=None;
         self.focus_group(side,cx);
@@ -667,6 +670,7 @@ impl Explorer {
     }
 
     pub(crate) fn go_back(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.network.invalidate_open();
         let side = self.active_side();
         let before = self.pane_path(side);
         self.remember_navigation_view();

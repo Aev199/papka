@@ -72,6 +72,10 @@ impl Tab {
     pub fn navigate(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
         self.pane.navigate(path)?; self.title = display_name(&self.pane.path); Ok(())
     }
+    pub fn navigate_resolved(&mut self, target: crate::browser::DirectoryTarget) {
+        self.pane.navigate_resolved(target);
+        self.title = display_name(&self.pane.path);
+    }
 }
 #[derive(Clone, Debug)]
 /// `miller`: legacy pane-wide view fallback for tabs without an explicit mode.

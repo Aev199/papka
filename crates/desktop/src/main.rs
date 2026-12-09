@@ -33,6 +33,7 @@ mod dock_motion;
 mod tab_reorder;
 mod popup_motion;
 mod name_tips;
+mod network;
 mod mode_motion;
 mod column_reveal;
 mod spatial_motion;
@@ -445,6 +446,7 @@ struct Explorer {
     quick_look: Option<quick_look::QuickLook>,
     comparison: Option<compare::Comparison>,
     drives: Vec<Place>,
+    network: network::NetworkState,
     /// Free and total bytes per local drive, filled in the background.
     drive_space: HashMap<PathBuf, (u64, u64)>,
     /// Sort order of each pane, chosen by its list header.
@@ -728,6 +730,7 @@ impl Explorer {
                 .map(|text| filemanager_core::jump::Visits::parse(&text)).unwrap_or_default()),
             kinds: Default::default(),
             drives: places::drives(),
+            network: Default::default(),
             drive_space: HashMap::new(),
             sorts: HashMap::new(),
             manual_orders: Self::load_manual_orders(workspaces.as_ref()),
@@ -2380,6 +2383,11 @@ impl Explorer {
             return;
         }
         if let Some(group)=self.address_editing {self.focus_group(group, cx);}
+        if filemanager_core::path_utils::is_network_path(&candidate) {
+            self.open_network_location(candidate, cx);
+            return;
+        }
+        self.network.invalidate_open();
         self.remember_navigation_view();
         let active = self.active_side();
         self.history_column_offset.remove(&active);
