@@ -500,16 +500,14 @@ impl Explorer {
 
     fn group_view(&mut self, group: GroupId, cx: &mut Context<Self>) -> AnyElement {
         let now=std::time::Instant::now();
-        let scope_key=self.browser.group(group).map_or((0,0),|g|(g.active_tab,g.tabs.len()));
+        let tab_id = self.browser.group(group).map_or(0, |g|g.tabs[g.active_tab].id());
+        let scope_key = (tab_id as usize, 0);
+        if self.motion.scope_tab(group, tab_id) {
+            self.column_reveal_keys.remove(&group);
+            self.smooth.cancel_group(group.0);
+        }
         self.manual_drag.landings.scope(group.0,&self.pane_path(group),scope_key);
         if let Some(spatial)=self.motion.spatial.get(&group){spatial.scope(scope_key);}
-        let tab_id = self.browser.group(group).map(|g|g.tabs[g.active_tab].id());
-        if self.motion.modes.get(&group).is_some_and(|motion| Some(motion.tab_id) != tab_id) {
-            self.motion.modes.remove(&group);
-            self.motion.spatial.remove(&group);
-            self.column_reveal_keys.remove(&group);
-            self.motion.cancel_plate();
-        }
         let (opacity,commit)=self.motion.modes.get_mut(&group).map_or((1.,None),|m|{
             let (opacity,_,commit)=m.transition.sample(now,crate::theme::animations());
             if m.transition.active(){self.motion.late_frame.set(true);} (opacity,commit)
@@ -1443,7 +1441,7 @@ impl Explorer {
             let group_id = format!(
                 "miller-{}-{}-{}",
                 // This pane's own tab: another pane's tab switch must not reset its columns.
-                self.browser.group(side).map_or(0, |group| group.active_tab),
+                self.browser.group(side).map_or(0, |group| group.tabs[group.active_tab].id()),
                 side.0,
                 crate::layout::column_identity(pane_width, folders.len(), current_index),
             );
@@ -1467,7 +1465,7 @@ impl Explorer {
                 }
             }
             let now=std::time::Instant::now();
-            let tab=self.browser.group(side).map_or(0,|g|g.active_tab);
+            let tab=self.browser.group(side).map_or(0,|g|g.tabs[g.active_tab].id() as usize);
             let animate=crate::theme::animations() && self.column_resize.is_none() && self.marquee.is_none()
                 && !self.renaming && !self.dragging_files(cx)
                 && !self.motion.modes.get(&side).is_some_and(|m|m.transition.active());
@@ -1510,7 +1508,7 @@ impl Explorer {
                 let reveal_key = reveal_key.clone();
                 let reveal_widths = widths.clone();
                 let reveal_path = path.clone();
-                let reveal_tab = self.browser.group(side).map(|group|group.active_tab);
+                let reveal_tab = self.browser.group(side).map(|group|group.tabs[group.active_tab].id());
                 let reveal_last = folders.last().cloned();
                 let (alpha,slide)=poses[index];
                 let column = div().relative().w(px(widths[index])).h_full().flex_none()
@@ -1534,7 +1532,7 @@ impl Explorer {
                             let _ = weak.update(cx, |this, cx| {
                                 // A deferred layout callback must not scroll a different tab/path.
                                 if !this.miller(side) || this.pane_path(side) != reveal_path
-                                    || this.browser.group(side).map(|group|group.active_tab) != reveal_tab
+                                    || this.browser.group(side).map(|group|group.tabs[group.active_tab].id()) != reveal_tab
                                     || this.pane_columns(side).last() != reveal_last.as_ref() { return; }
                                 if this.column_reveal_keys.get(&side) == Some(&reveal_key) {
                                     return;

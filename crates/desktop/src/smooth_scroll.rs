@@ -53,6 +53,13 @@ struct Glide {
 pub(crate) struct SmoothScroll(Rc<RefCell<HashMap<SharedString, Glide>>>);
 
 impl SmoothScroll {
+    pub(crate) fn clear(&self) { self.0.borrow_mut().clear(); }
+
+    pub(crate) fn cancel_group(&self, group: u64) {
+        let prefix = format!("list-{group}-");
+        self.0.borrow_mut().retain(|key,_| !key.as_ref().starts_with(&prefix));
+    }
+
     pub(crate) fn cancel(&self, key: &SharedString) {
         self.0.borrow_mut().remove(key);
     }

@@ -85,6 +85,8 @@ pub(crate) struct Motion {
     pub(crate) lists: HashMap<(GroupId,PathBuf),crate::list_motion::ListMotion>,
     pub(crate) docks: HashMap<GroupId,crate::dock_motion::DockMotion>,
     pub(crate) modes: HashMap<GroupId,crate::mode_motion::PaneMotion>,
+    /// Identity of the tab whose visual state is retained in each pane.
+    pub(crate) tab_scopes: HashMap<GroupId,u64>,
     pub(crate) spatial: HashMap<GroupId,crate::spatial_motion::SpatialMotion>,
     pub(crate) column_reveals: HashMap<GroupId,crate::column_reveal::Reveal>,
     pub(crate) column_presence: HashMap<GroupId,crate::column_reveal::Presence>,
@@ -320,6 +322,25 @@ impl Motion {
         self.plate = Some((group, folder.to_path_buf(), shown, to, Instant::now()));
     }
 
+    /// A new active tab must not inherit another tab's paint-only poses,
+    /// even when it occupies the same index and shows the same directory.
+    pub(crate) fn scope_tab(&mut self, group: GroupId, tab: u64) -> bool {
+        let changed = self.tab_scopes.insert(group, tab).is_some_and(|old| old != tab);
+        if changed {
+            self.grids.remove(&group);
+            self.rows.retain(|(id,_),_| *id != group);
+            self.lists.retain(|(id,_),_| *id != group);
+            self.entrances.remove(&group);
+            self.spatial.remove(&group);
+            self.column_reveals.remove(&group);
+            self.column_presence.remove(&group);
+            if self.modes.get(&group).is_some_and(|mode| mode.tab_id != tab) { self.modes.remove(&group); }
+            if self.plate.as_ref().is_some_and(|(id,..)| *id == group) { self.plate = None; }
+            self.tile_plate.cancel();
+        }
+        changed
+    }
+
     pub(crate) fn cancel_plate(&mut self) { self.plate = None; self.tile_plate.cancel(); }
 
     /// Where the sliding selection is in `folder` of `group` (in rows), and
@@ -511,5 +532,24 @@ mod column_return_tests {
             assert_eq!(motion.list_appearance(group),(1.,0.));
             assert!(!motion.wants_frame(None),"only column reveal should request navigation frames");
         }
+    }
+}
+
+#[cfg(test)]
+mod tab_scope_tests {
+    use super::*;
+    #[test]
+    fn switching_tab_clears_only_that_panes_retained_geometry() {
+        let mut motion = Motion::default();
+        let a = GroupId(1); let b = GroupId(2);
+        assert!(!motion.scope_tab(a, 100));
+        assert!(!motion.scope_tab(b, 200));
+        motion.column_presence.entry(a).or_default();
+        motion.column_presence.entry(b).or_default();
+        assert!(!motion.scope_tab(a, 100));
+        assert!(motion.column_presence.contains_key(&a));
+        assert!(motion.scope_tab(a, 101));
+        assert!(!motion.column_presence.contains_key(&a));
+        assert!(motion.column_presence.contains_key(&b));
     }
 }

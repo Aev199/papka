@@ -1230,6 +1230,7 @@ impl Explorer {
         self.motion.tab_reorder.prune(&ids);
         self.motion.docks.retain(|id,_| ids.contains(id));
         self.motion.modes.retain(|id,_| ids.contains(id));
+        self.motion.tab_scopes.retain(|id,_| ids.contains(id));
         self.motion.spatial.retain(|id,_| ids.contains(id));
         self.motion.column_reveals.retain(|id,_| ids.contains(id));
         self.motion.column_presence.retain(|id,_| ids.contains(id));

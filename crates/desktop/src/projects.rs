@@ -70,6 +70,13 @@ impl Explorer {
     fn reset_project_view(&mut self,cx: &mut Context<Self>) {
         self.motion.modes.clear();
         self.motion.spatial.clear();
+        self.motion.tab_scopes.clear();
+        self.motion.column_presence.clear();
+        self.motion.column_reveals.clear();
+        self.motion.rows.clear();
+        self.motion.lists.clear();
+        self.motion.grids.clear();
+        self.smooth.clear();
         self.pane_measured_widths.clear();self.column_scroll_handles.clear();self.list_scroll_handles.clear();self.column_reveal_keys.clear();self.history_column_offset.clear();
         self.browser.active_pane_mut().request_saved_view();
         self.pane_bounds.clear();self.tab_scroll.clear();self.tab_reveal.clear();
