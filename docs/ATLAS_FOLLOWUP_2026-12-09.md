@@ -8,3 +8,7 @@ Based on Beta 109 (ea05f10). Independent Papka implementation; no Atlas source c
 - Next: archive staging, bounded extraction, progress/cancellation in transfer UI; then navigation. No beta release request for this commit.
 
 Validation: regression tests cover queue bounds, request promotion/cancellation and stale results, path sorting, missing root and Windows junction. Windows CI required; real SMB acceptance remains manual.
+
+## Archive safety and UI
+
+ZIP/7z decoded output is staged on the destination volume. A whole archive publishes as one directory; selections publish completed top-level items separately with no overwrite on Windows. Cancel and pause use the existing exclusive transfer card. A late publish collision can leave already published complete roots; the error reports their count, no unsafe rollback. Decoded stream and metadata count limited to 64 GiB and 100,000 entries (solid 7z skipped streams count as work). Existing preview/open/clipboard extraction also uses staging and limits; only explicit extraction has live controls. No archive-specific journal receipts or undo/retry yet; archive jobs remain exclusive, not parallel with other transfers. Non-Windows fallback uses no-clobber hard links and directory creation, not atomic directory publication. Windows runner and real network manual tests required.

@@ -3,6 +3,8 @@
 //! dragging or pasting them into a real folder, or opening them.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use filemanager_core::operations::CopyControl;
 
 use filemanager_core::archive;
 use filemanager_core::browser;
@@ -54,7 +56,60 @@ impl Explorer {
         false
     }
 
-    /// Copies `paths` out of their archive into `target`.
+    /// Reserve the existing exclusive transfer slot. Copy/move requests
+    /// wait and deletion cannot race the archive's source or staging tree.
+    fn begin_archive_transfer(&mut self, target: PathBuf, cx: &mut Context<Self>) -> Option<Arc<CopyControl>> {
+        if self.transfers.occupied() {
+            self.status = "Выполняется другая операция, дождитесь её завершения".into();
+            cx.notify();
+            return None;
+        }
+        let control = Arc::new(CopyControl::default());
+        self.transfers.busy = true;
+        self.transfers.copying = true;
+        self.transfers.control = Some(control.clone());
+        self.start_transfer_progress("Распаковка", target, cx);
+        self.status = "Подготовка распаковки…".into();
+        Some(control)
+    }
+
+    fn finish_archive_transfer(&mut self, archive: PathBuf, target: PathBuf,
+        result: std::io::Result<Vec<PathBuf>>, cx: &mut Context<Self>) {
+        self.transfers.busy = false;
+        self.transfers.copying = false;
+        self.transfers.control = None;
+        self.transfers.fraction = None;
+        let (title, failures) = match result {
+            Ok(created) => {
+                let title = format!("Извлечено: {}", created.len());
+                self.motion.flash(created.iter().cloned());
+                if self.pane_path(self.active_side()) == target {
+                    self.selected = created.first().cloned();
+                    self.marked = if created.len() > 1 { created.into_iter().collect() } else { Default::default() };
+                }
+                (title, Vec::new())
+            }
+            Err(error) if crate::transfers::is_cancellation(&error) =>
+                ("Распаковка отменена".into(), Vec::new()),
+            Err(error) => ("Ошибка распаковки".into(),
+                vec![crate::transfers::Failure { path: archive, error: error.to_string() }]),
+        };
+        self.forget_sizes(&target);
+        self.load_directory(target.clone(), true, cx);
+        self.status = title.clone();
+        // Extraction does not yet produce undo receipts. Do not advertise
+        // Ctrl+Z or retry through the unrelated copy/move machinery.
+        if let Some(id) = self.transfers.finish(title, target, failures) {
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(6)).await;
+                let _ = weak.update(cx, |this, cx| { this.transfers.dismiss(id); cx.notify(); });
+            }).detach();
+        }
+        self.start_queued(cx);
+        cx.notify();
+    }
+
+    /// Copies selected archive entries out into a real directory.
     pub(crate) fn extract_into(&mut self, paths: Vec<PathBuf>, target: PathBuf, cx: &mut Context<Self>) {
         if self.refuse_in_archive(&target, cx) { return; }
         let Some((archive_path, items)) = one_archive(&paths) else {
@@ -62,75 +117,30 @@ impl Explorer {
             cx.notify();
             return;
         };
-        if self.transfers.busy || self.transfers.copying {
-            self.status = "Выполняется другая операция, дождитесь её завершения".into();
-            cx.notify();
-            return;
-        }
-        self.transfers.busy = true;
-        self.status = format!("Извлечение из «{}»…", browser::display_name(&archive_path));
+        let Some(control) = self.begin_archive_transfer(target.clone(), cx) else { return };
         let folder = target.clone();
-        let task = cx.background_spawn(async move { archive::extract(&archive_path, &items, &folder) });
+        let source = archive_path.clone();
+        let task = cx.background_spawn(async move { archive::extract_controlled(&source, &items, &folder, &control) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.transfers.busy = false;
-                this.start_queued(cx);
-                match result {
-                    Ok(created) => {
-                        this.status = format!("Извлечено в «{}»: {}", browser::display_name(&target), created.len());
-                        this.motion.flash(created.iter().cloned());
-                        this.load_directory(target.clone(), true, cx);
-                        if this.pane_path(this.active_side()) == target {
-                            this.marked = created.iter().skip(1).cloned().collect();
-                            if !this.marked.is_empty() { this.marked.extend(created.first().cloned()); }
-                            this.selected = created.first().cloned();
-                        }
-                    }
-                    Err(error) => this.status = format!("Не удалось извлечь: {error}"),
-                }
-                cx.notify();
-            });
+            let _ = this.update(cx, |this, cx| this.finish_archive_transfer(archive_path, target, result, cx));
         }).detach();
         cx.notify();
     }
 
-    /// The whole archive into a folder named after it, next to it.
+    /// The whole archive into a new, numbered folder beside the archive.
     pub(crate) fn extract_archive_here(&mut self, archive_path: PathBuf, cx: &mut Context<Self>) {
         let Some(parent) = archive_path.parent().map(Path::to_path_buf) else { return };
         if self.refuse_in_archive(&parent, cx) { return; }
-        if self.transfers.busy || self.transfers.copying {
-            self.status = "Выполняется другая операция, дождитесь её завершения".into();
-            cx.notify();
-            return;
-        }
-        self.transfers.busy = true;
-        self.status = format!("Извлечение «{}»…", browser::display_name(&archive_path));
+        let Some(control) = self.begin_archive_transfer(parent.clone(), cx) else { return };
+        let source = archive_path.clone();
+        let folder = parent.clone();
         let task = cx.background_spawn(async move {
-            let stem = archive_path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "Архив".into());
-            let mut folder = parent.join(&stem);
-            let mut n = 2;
-            while folder.exists() { folder = parent.join(format!("{stem} ({n})")); n += 1; }
-            std::fs::create_dir(&folder)?;
-            let top = archive::listing(&archive_path, "")?;
-            let items: Vec<String> = top.entries.iter().map(|entry| entry.name.clone()).collect();
-            archive::extract(&archive_path, &items, &folder).map(|_| folder)
+            archive::extract_archive_to_folder(&source, &folder, &control).map(|path| vec![path])
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.transfers.busy = false;
-                this.start_queued(cx);
-                match result {
-                    Ok(folder) => {
-                        this.status = format!("Извлечено в папку «{}»", browser::display_name(&folder));
-                        this.refresh_parent_of(&folder, cx);
-                        this.selected = Some(folder);
-                    }
-                    Err(error) => this.status = format!("Не удалось извлечь: {error}"),
-                }
-                cx.notify();
-            });
+            let _ = this.update(cx, |this, cx| this.finish_archive_transfer(archive_path, parent, result, cx));
         }).detach();
         cx.notify();
     }

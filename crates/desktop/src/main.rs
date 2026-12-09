@@ -1909,7 +1909,17 @@ impl Explorer {
     }
 
     pub(crate) fn cancel_transfer(&mut self,id:u64,cx:&mut Context<Self>) {
-        if id==0 {self.cancel_copy(cx);return;}
+        if id==0 {
+            if self.transfers.live.as_ref().is_some_and(|live| live.action == "Распаковка") {
+                if let Some(control) = &self.transfers.control {
+                    control.set_paused(false);
+                    control.cancel();
+                    self.status = "Запрошена отмена распаковки…".into();
+                }
+                cx.notify();
+            } else { self.cancel_copy(cx); }
+            return;
+        }
         if let Some(job)=self.transfers.running.iter().find(|job|job.id==id) {
             job.control.set_paused(false);job.control.cancel();
             self.status=format!("Отмена передачи #{id} запрошена. Остальные продолжаются.");

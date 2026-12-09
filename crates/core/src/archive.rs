@@ -102,6 +102,7 @@ fn clean(name: &str) -> String {
 fn items(archive: &Path) -> io::Result<Vec<Item>> {
     if is_7z(archive) {
         let read = sevenz_rust2::Archive::open(archive).map_err(sevenz_error)?;
+        if read.files.len() > MAX_ENTRIES { return Err(limit_error()); }
         Ok(read.files.iter().filter(|file| !file.is_anti_item).map(|file| Item {
             name: clean(&file.name),
             is_dir: file.is_directory,
@@ -110,6 +111,7 @@ fn items(archive: &Path) -> io::Result<Vec<Item>> {
         }).collect())
     } else {
         let mut zip = zip::ZipArchive::new(fs::File::open(archive)?).map_err(zip_error)?;
+        if zip.len() > MAX_ENTRIES { return Err(limit_error()); }
         let mut items = Vec::with_capacity(zip.len());
         for index in 0..zip.len() {
             let file = zip.by_index_raw(index).map_err(zip_error)?;
