@@ -1,7 +1,7 @@
 //! Network operations only on explicit user request. One worker per action
 //! type, with result ownership tied to the original tab and folder.
 use std::{path::PathBuf, sync::{Arc,atomic::{AtomicBool,Ordering}}};
-use gpui::{Context,Focusable,Window};
+use gpui::{AppContext,Context,Focusable,Window};
 use filemanager_core::{browser::DirectoryTarget,network::Share};
 use crate::Explorer;
 
@@ -15,14 +15,16 @@ pub(crate) struct NetworkState {
     pub(crate) listing_reads: usize,
     pub(crate) deferred_refresh: std::collections::HashSet<PathBuf>,
     opening: bool,
+    open_pending: bool,
     open_generation: u64,
 }
 impl NetworkState {
     pub fn invalidate_open(&mut self) {
         self.open_generation = self.open_generation.wrapping_add(1);
+        self.open_pending = false;
     }
     pub fn cancel_open(&mut self) -> bool {
-        if !self.opening { return false; }
+        if !self.open_pending { return false; }
         self.invalidate_open();
         true
     }
@@ -90,12 +92,14 @@ impl Explorer {
         let tab=self.browser.active_tab().id();
         let from=self.pane_path(group);
         self.network.opening=true;
+        self.network.open_pending=true;
         self.status=format!("Подключение: {}",path.display());
         let task=cx.background_spawn(async move {DirectoryTarget::resolve(&path)});
         cx.spawn(async move |weak,cx| {
             let result=task.await;
             let _=weak.update(cx, |this,cx| {
                 this.network.opening=false;
+                this.network.open_pending=false;
                 if this.network.open_generation!=generation || this.active_side()!=group
                     || this.browser.active_tab().id()!=tab || this.pane_path(group)!=from
                     || this.interface_modal() || this.renaming || this.creating_folder
@@ -103,6 +107,7 @@ impl Explorer {
                     || this.search.active || this.quick_look.is_some() {
                     cx.notify();return;
                 }
+                this.network.open_pending=false;
                 match result {
                     Ok(target)=>{
                         this.leave_project_card(group,cx);

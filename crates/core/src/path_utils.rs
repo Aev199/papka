@@ -69,8 +69,12 @@ pub fn network_path(path: &Path) -> Option<PathBuf> {
         if status != 0 { return None; }
         let info = unsafe { &*(buffer.as_ptr() as *const UNIVERSAL_NAME_INFOW) };
         if info.lpUniversalName.is_null() { return None; }
-        let len = (0..).take_while(|&i| unsafe { *info.lpUniversalName.add(i) } != 0).count();
-        let name = std::ffi::OsString::from_wide(unsafe { std::slice::from_raw_parts(info.lpUniversalName, len) });
+        let offset = (info.lpUniversalName as usize).checked_sub(buffer.as_ptr() as usize)?;
+        if offset % 2 != 0 || offset >= buffer.len()*8 { return None; }
+        let available = (buffer.len()*8-offset)/2;
+        let wide = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>().add(offset).cast::<u16>(), available) };
+        let len = wide.iter().position(|&ch|ch==0)?;
+        let name = std::ffi::OsString::from_wide(&wide[..len]);
         Some(PathBuf::from(name))
     }
     #[cfg(not(windows))]

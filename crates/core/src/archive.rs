@@ -94,9 +94,19 @@ fn zip_time(time: zip::DateTime) -> Option<SystemTime> {
     Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(local.timestamp().max(0) as u64))
 }
 
-/// Names cleaned of `\`, leading `/` and `./`.
+/// Normalize harmless dot components and separators. Unsafe archive names
+/// are excluded before constructing any virtual path or matching extraction.
 fn clean(name: &str) -> String {
-    name.replace('\\', "/").split('/').filter(|part| !part.is_empty() && *part != ".").collect::<Vec<_>>().join("/")
+    let name = name.replace('\\', "/");
+    if name.starts_with('/') { return String::new(); }
+    let mut parts = Vec::new();
+    for part in name.split('/').filter(|part| !part.is_empty() && *part != ".") {
+        if crate::operations::validate_leaf_name(part).is_err() || part.contains(':') {
+            return String::new();
+        }
+        parts.push(part);
+    }
+    parts.join("/")
 }
 
 fn items(archive: &Path) -> io::Result<Vec<Item>> {
@@ -129,6 +139,7 @@ fn items(archive: &Path) -> io::Result<Vec<Item>> {
 /// The contents of `inner` ("" for the top) of `archive`, as a folder listing.
 /// Folders named only in the paths of their files are there too.
 pub fn listing(archive: &Path, inner: &str) -> io::Result<Listing> {
+    if !inner.is_empty() && clean(inner) != inner { return Err(io::Error::new(io::ErrorKind::InvalidInput, "Недопустимый путь в архиве")); }
     let prefix = if inner.is_empty() { String::new() } else { format!("{inner}/") };
     let mut children: BTreeMap<String, Entry> = BTreeMap::new();
     let mut found_inner = inner.is_empty();
@@ -288,6 +299,7 @@ fn extract_unguarded(archive: &Path, selected: &[String], target: &Path,
     let mut tops = Vec::new();
     for item in selected {
         let item = clean(item);
+        if item.is_empty() { continue; }
         if !seen.insert(item.clone()) { continue; }
         let name = item.rsplit('/').next().unwrap_or(&item);
         let Some(name) = safe_relative(name) else { continue };
@@ -300,6 +312,7 @@ fn extract_unguarded(archive: &Path, selected: &[String], target: &Path,
     let roots: HashMap<&str, usize> = tops.iter().enumerate()
         .map(|(index, (item, _, _))| (item.as_str(), index)).collect();
     let destination = |name: &str| -> Option<PathBuf> {
+        if name.is_empty() { return None; }
         let mut best = roots.get(name).copied();
         for (end, _) in name.match_indices('/') {
             if let Some(&index) = roots.get(&name[..end]) {
@@ -425,11 +438,20 @@ mod tests {
         let names: Vec<(&str, bool)> = top.entries.iter().map(|entry| (entry.name.as_str(), entry.is_directory)).collect();
         assert!(names.contains(&("Чертежи", true)));
         assert!(names.contains(&("Записка.docx", false)));
+        assert!(!names.iter().any(|(name,_)| *name == ".."));
         assert_eq!(top.entries.iter().find(|entry| entry.name == "Записка.docx").unwrap().size, 5);
         let drawings = listing(&archive, "Чертежи").unwrap();
         assert_eq!(drawings.entries.len(), 2);
         assert_eq!(drawings.entries[0].path, archive.join("Чертежи").join("Лист 1.dwg"));
         assert!(listing(&archive, "Нет такой").is_err());
+    }
+
+    #[test]
+    fn unsafe_member_names_never_become_virtual_paths() {
+        for path in ["../a", "/absolute/a", r"C:\other\a", r"\\server\share\a", "nested/../../a", "NUL.txt", "file:stream", "name. "] {
+            assert!(clean(path).is_empty(), "{path}");
+        }
+        assert_eq!(clean("./folder//file.txt"), "folder/file.txt");
     }
 
     #[test]
@@ -441,8 +463,10 @@ mod tests {
         fs::create_dir(&target).unwrap();
         fs::write(target.join("Записка.docx"), b"mine").unwrap();
         let created = extract(&archive, &["Чертежи".into(), "Записка.docx".into(), "../escape.txt".into()], &target).unwrap();
-        // A name climbing out with ".." lands inside the target all the same.
-        assert_eq!(created, [target.join("Чертежи"), target.join("Записка (2).docx"), target.join("escape.txt")]);
+        // Unsafe members are never exposed or extracted, even explicitly.
+        assert_eq!(created, [target.join("Чертежи"), target.join("Записка (2).docx")]);
+        assert!(!target.join("escape.txt").exists());
+        assert!(extract(&archive, &["../escape.txt".into()], &target).is_err());
         assert_eq!(fs::read(target.join("Чертежи/Узлы/Узел А.pdf")).unwrap(), b"pdf");
         assert_eq!(fs::read(target.join("Записка.docx")).unwrap(), b"mine");
         assert!(!dir.path().join("escape.txt").exists());

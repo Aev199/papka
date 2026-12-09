@@ -2300,7 +2300,14 @@ impl Explorer {
                 let visible: HashSet<PathBuf> = this.visible_directories().into_iter().collect();
                 match this.dirs.finish(&folder, request, result, &visible) {
                     directories::Finished::Stale => {}
-                    directories::Finished::Reload => this.load_directory(folder, true, cx),
+                    directories::Finished::Reload => {
+                        if network && !visible.contains(&folder) {
+                            this.dirs.invalidate_hidden(&folder);
+                            this.dirs.refresh_ended(&folder);
+                        } else {
+                            this.load_directory(folder, true, cx);
+                        }
+                    },
                     directories::Finished::Stored => {
                         // F5's «Обновление…» gives way once its folders are read.
                         if this.dirs.refresh_ended(&folder) && this.status == "Обновление…" {
@@ -2344,14 +2351,15 @@ impl Explorer {
         let hidden: Vec<_> = self.network.deferred_refresh.iter().filter(|p| !visible.contains(*p)).cloned().collect();
         for folder in hidden {
             self.network.deferred_refresh.remove(&folder);
-            self.dirs.cache.remove(&folder);
-            self.dirs.errors.remove(&folder);
+            self.dirs.invalidate_hidden(&folder);
             self.dirs.refresh_ended(&folder);
         }
     }
 
     fn refresh_visible_directories(&mut self, cx: &mut Context<Self>) {
-        let folders = self.visible_directories();
+        let mut folders = self.visible_directories();
+        let active = self.pane_path(self.active_side());
+        folders.sort_by_key(|folder| folder != &active);
         self.dirs.start_refresh(folders.iter().cloned());
         for folder in folders {
             self.forget_sizes(&folder);

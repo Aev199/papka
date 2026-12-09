@@ -15,6 +15,7 @@ pub(crate) struct DirectoryCache<L> {
     /// Changed while being read: read once more when the scan returns.
     dirty: HashSet<PathBuf>,
     order: VecDeque<PathBuf>,
+    error_order: VecDeque<PathBuf>,
     request: u64,
     /// Folders an F5 is reading again; the status says «Обновлено» once
     /// none is left.
@@ -24,7 +25,7 @@ pub(crate) struct DirectoryCache<L> {
 impl<L> Default for DirectoryCache<L> {
     fn default() -> Self {
         Self { cache: HashMap::new(), errors: HashMap::new(), loading: HashMap::new(), dirty: HashSet::new(),
-            order: VecDeque::new(), request: 0, refreshing: HashSet::new() }
+            order: VecDeque::new(), error_order: VecDeque::new(), request: 0, refreshing: HashSet::new() }
     }
 }
 
@@ -40,6 +41,13 @@ pub(crate) enum Finished {
 
 impl<L> DirectoryCache<L> {
     pub(crate) fn is_loading(&self, folder: &Path) -> bool { self.loading.contains_key(folder) }
+
+    pub(crate) fn invalidate_hidden(&mut self, folder: &Path) {
+        self.cache.remove(folder);
+        self.errors.remove(folder);
+        self.order.retain(|path| path != folder);
+        self.error_order.retain(|path| path != folder);
+    }
 
     /// An F5: these folders are read again.
     pub(crate) fn start_refresh(&mut self, folders: impl IntoIterator<Item = PathBuf>) {
@@ -69,6 +77,7 @@ impl<L> DirectoryCache<L> {
         self.request = self.request.wrapping_add(1);
         // Keep the visible snapshot until its replacement is ready.
         self.errors.remove(folder);
+        self.error_order.retain(|path| path != folder);
         self.loading.insert(folder.to_path_buf(), self.request);
         Some(self.request)
     }
@@ -92,7 +101,20 @@ impl<L> DirectoryCache<L> {
                 kept.append(&mut self.order);
                 self.order = kept;
             }
-            Err(error) => { self.cache.remove(folder); self.errors.insert(folder.to_path_buf(), error); }
+            Err(error) => {
+                self.cache.remove(folder);
+                self.order.retain(|path| path != folder);
+                self.errors.insert(folder.to_path_buf(), error);
+                self.error_order.retain(|path| path != folder);
+                self.error_order.push_back(folder.to_path_buf());
+                let mut kept = VecDeque::new();
+                while self.error_order.len() + kept.len() > SLOTS {
+                    let Some(old) = self.error_order.pop_front() else { break };
+                    if visible.contains(&old) { kept.push_back(old); } else { self.errors.remove(&old); }
+                }
+                kept.append(&mut self.error_order);
+                self.error_order = kept;
+            }
         }
         Finished::Stored
     }
@@ -181,6 +203,21 @@ mod tests {
         assert!(dirs.errors.is_empty());
     }
 
+    #[test]
+    fn failed_listings_are_bounded_and_visible_errors_retained() {
+        let mut dirs = DirectoryCache::<usize>::default();
+        let visible = [PathBuf::from("0")].into_iter().collect();
+        for index in 0..SLOTS+10 {
+            let path = PathBuf::from(index.to_string());
+            let id = dirs.begin(&path,false).unwrap();
+            dirs.finish(&path,id,Err("offline".into()),&visible);
+        }
+        assert_eq!(dirs.errors.len(),SLOTS);
+        assert!(dirs.errors.contains_key(Path::new("0")));
+        assert!(!dirs.errors.contains_key(Path::new("1")));
+        dirs.invalidate_hidden(Path::new("0"));
+        assert!(dirs.begin(Path::new("0"),false).is_some());
+    }
     #[test]
     fn old_listings_are_dropped_but_never_visible_ones() {
         let mut dirs = DirectoryCache::<usize>::default();
