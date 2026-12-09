@@ -361,6 +361,9 @@ impl Explorer {
         if self.browser.active_pane().pending_view().is_none() { return; }
         let side = self.active_side();
         let folder = self.pane_path(side);
+        // A cached listing can predate changes while the folder was hidden.
+        // Do not restore an actionable selection before the refresh returns.
+        if self.dirs.is_loading(&folder) { return; }
         let Some((listing, order)) = self.folder_view(side, &folder) else {
             if self.dirs.errors.contains_key(&folder) { self.browser.active_pane_mut().discard_pending_view(); }
             return;
@@ -462,7 +465,7 @@ impl Explorer {
         modifiers: gpui::Modifiers,
         cx: &mut Context<Self>,
     ) {
-        self.browser.active_pane_mut().discard_pending_view();
+        if side == self.active_side() { self.browser.active_pane_mut().discard_pending_view(); }
         self.motion.cancel_plate();
         let same_folder = self.anchor.as_deref().and_then(Path::parent) == Some(folder)
             && side == self.active_side();
@@ -681,6 +684,9 @@ impl Explorer {
             }
             self.browser.active_mut().title = browser::display_name(&now);
             self.close_search();
+            if self.browser.active_pane().pending_view().is_some() {
+                self.load_directory(now, true, cx);
+            }
             cx.notify();
         }
     }
@@ -697,9 +703,12 @@ impl Explorer {
         if index < self.browser.active_group().tabs.len() && index != self.browser.active_group().active_tab {
             self.remember_navigation_view();
             let active = self.active_side();
-        self.history_column_offset.remove(&active);
+            self.history_column_offset.remove(&active);
             self.browser.active_group_mut().active_tab = index;
             self.browser.active_pane_mut().request_saved_view();
+            if self.browser.active_pane().pending_view().is_some() {
+                self.load_directory(self.pane_path(active), true, cx);
+            }
             self.clear_filter = !self.filter.is_empty();
             self.select_first_when_loaded=false;
             self.address_editing=None;
@@ -1054,8 +1063,8 @@ impl Explorer {
     /// While the filter narrows the list, the selection stays on a visible
     /// name: the first match when the old one was filtered out.
     pub(crate) fn select_first_match(&mut self, cx: &mut Context<Self>) {
-        self.browser.active_pane_mut().discard_pending_view();
         if self.filter.is_empty() { return; }
+        self.browser.active_pane_mut().discard_pending_view();
         let folder = self.pane_path(self.active_side());
         let Some((listing, indices)) = self.folder_view(self.browser.active, &folder) else { return };
         let visible = self.selected.as_ref().is_some_and(|selected| position_of(&listing, &indices, selected).is_some());

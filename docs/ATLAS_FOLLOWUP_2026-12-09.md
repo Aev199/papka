@@ -22,3 +22,5 @@ Capture/restore now also covers tab close, reorder/move, split, pane close, and 
 ### Search stability
 
 Previous recursive-search rows stay visually present (dimmed) until a new batch or definitive empty result. Actions verify both generation and path; keyboard navigation is disabled for old rows. A matching selection can return by path as fresh batches arrive. At most two outstanding search walks per window; the latest generation waits for a free slot, canceled network I/O may still be blocked by the OS. Stop also cancels scheduled restarts. Manual Windows GUI verification remains necessary.
+
+History restoration now waits for a new directory listing on Back/Forward and tab revisit, preventing stale selection from a cached listing while the folder was hidden. Clearing the quick filter no longer discards the pending snapshot. Search Stop invalidates outstanding results immediately (OS-level I/O can still take time to return).

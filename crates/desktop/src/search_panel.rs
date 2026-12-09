@@ -49,8 +49,8 @@ pub(crate) struct SearchState {
     /// Visible rows can belong to the previous query while waiting for a new
     /// batch. They are dimmed and strictly non-interactive.
     pub(crate) displayed_generation: u64,
-    selection_to_restore: Option<PathBuf>,
-    workers: Arc<AtomicUsize>,
+    pub(crate) selection_to_restore: Option<PathBuf>,
+    pub(crate) workers: Arc<AtomicUsize>,
     pub(crate) waiting: bool,
     pub(crate) stopped: bool,
     pub(crate) progress: Progress,
@@ -278,14 +278,21 @@ impl Explorer {
 
     /// Stop also invalidates a queued debounce or capacity wait.
     pub(crate) fn cancel_search(&mut self) {
+        let current = self.search.current_rows();
         self.stop_search();
-        if !self.search.current_rows() {
-            self.search.generation = self.search.generation.wrapping_add(1);
+        self.search.generation = self.search.generation.wrapping_add(1);
+        if current {
+            // Retain the valid partial results, but do not accept late batches.
+            self.search.displayed_generation = self.search.generation;
+            self.search.selection_to_restore = None;
+        } else {
             self.search.clear_results();
-            self.search.busy = false;
+            self.search.progress = Progress::default();
         }
+        self.search.busy = false;
         self.search.waiting = false;
         self.search.stopped = true;
+        self.search.elapsed = self.search.started.map_or(Duration::ZERO, |start| start.elapsed());
     }
 
     pub(crate) fn set_search_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
@@ -354,7 +361,7 @@ impl Explorer {
         };
         let scanned = format!("просмотрено папок: {}, файлов: {}", progress.folders, progress.files);
         let denied = if progress.denied > 0 { format!(", без доступа: {}", progress.denied) } else { String::new() };
-        let time = if self.search.busy { String::new() } else { format!(" · {:.1} с", self.search.elapsed.as_secs_f32()) };
+        let time = if self.search.busy { String::new() } else if self.search.stopped { " · остановлено".into() } else { format!(" · {:.1} с", self.search.elapsed.as_secs_f32()) };
         format!("{found} · {scanned}{denied}{time}")
     }
 }

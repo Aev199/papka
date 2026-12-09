@@ -2468,7 +2468,7 @@ impl Explorer {
                 div().flex_1().flex().flex_col().items_center().justify_center().gap_2().px_6()
                     .text_color(rgb(TEXT_DIM)).text_size(px(ui::SECONDARY_TEXT))
                     .child(icon("fm/search.svg", BORDER_STRONG))
-                    .child("Ничего не найдено")
+                    .child(if self.search.stopped { "Поиск остановлен" } else { "Ничего не найдено" })
                     .child(div().max_w(px(520.)).text_center().child(SYNTAX_HINT))))
             .into_any_element()
     }
