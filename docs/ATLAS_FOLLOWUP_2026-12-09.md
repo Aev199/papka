@@ -44,3 +44,5 @@ CI 48252193485: compile succeeded, 288 core tests passed and one failed (templat
 ### Main-menu keyboard navigation
 
 Every ordinary visible menu action now registers its existing click callback as a keyboard command, without duplicating filesystem logic. Up/Down wrap over enabled rows, Enter invokes the focused action, Right opens a cascade, Left/Escape back out. Main menu and child panels track their scrolling. Stable row keys and opening serial guard against stale action callbacks. Breadcrumb and tab-list actions participate too. Disabled rows no longer execute on click. This needs Windows CI and GUI verification.
+
+Review safeguards: menu paste/terminal actions refuse to target an unrelated folder after navigation fails. Creation prompt cannot open during an active transfer. Registry binary template cache limited to 32 MiB total. Keyboard registration also records the actual cascade trigger geometry.

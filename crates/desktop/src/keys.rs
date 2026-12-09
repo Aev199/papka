@@ -829,6 +829,11 @@ impl Explorer {
 
     fn begin_new_item(&mut self, file: bool, template: Option<filemanager_core::shell_new::NewType>, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        if self.transfers.busy || self.transfers.copying {
+            self.status = "Дождитесь завершения текущей операции".into();
+            cx.notify();
+            return;
+        }
         let folder = self.pane_path(self.active_side());
         if self.refuse_in_archive(&folder, cx) { return; }
         self.creating_folder = true;

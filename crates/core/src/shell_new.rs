@@ -113,6 +113,7 @@ mod registry {
     }
     pub(super) fn discover() -> Vec<NewType> {
         let mut out = Vec::new();
+        let mut cached_bytes = 0usize;
         // Registry enumeration only, on a background worker. Bound the scan
         // and menu size, even with unusually large installed class lists.
         for index in 0..100_000 {
@@ -124,7 +125,13 @@ mod registry {
             if status != 0 { continue; }
             let Ok(ext) = String::from_utf16(&name[..len as usize]) else { continue };
             if !extension_valid(&ext) { continue; }
-            if let Some(item) = extension(ext) { out.push(item); }
+            if let Some(item) = extension(ext) {
+                let bytes = match &item.template { Template::Data(data) => data.len(), _ => 0 };
+                if cached_bytes.saturating_add(bytes) <= 32 * 1024 * 1024 {
+                    cached_bytes += bytes;
+                    out.push(item);
+                }
+            }
             if out.len() >= 128 { break; }
         }
         out.sort_by(|a,b| crate::sort::natural_cmp(&a.label, &b.label).then_with(|| a.extension.cmp(&b.extension)));

@@ -3692,7 +3692,7 @@ impl Explorer {
                     .child(Self::menu_item("m-clipboard-paste", "fm/clipboard.svg", "Вставить", "Ctrl+V", false, true)
                         .menu_action(menu, "m-clipboard-paste", true, None, cx, move |this, _, _, cx| {
                             this.enter_folder(&f2, cx);
-                            this.clipboard_paste(cx);
+                            if this.pane_path(this.active_side()) == f2 { this.clipboard_paste(cx); }
                         }))
                     .child(Self::cascade_trigger(menu, CascadeKind::Staged, "m-staged", "fm/inbox.svg",
                         format!("Отложенные файлы ({staged})"), staged > 0, cx))
@@ -3701,7 +3701,7 @@ impl Explorer {
                         .menu_action(menu, "m-terminal", true, None, cx, move |this, _, _, cx| {
                             this.enter_folder(&f6, cx);
                             this.context_menu = None;
-                            this.open_terminal(false, cx);
+                            if this.pane_path(this.active_side()) == f6 { this.open_terminal(false, cx); }
                         }))
                     .child(Self::menu_item("m-refresh", "fm/refresh.svg", "Обновить", "F5", false, true)
                         .menu_action(menu, "m-refresh", true, None, cx, |this, _, _, cx| {

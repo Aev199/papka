@@ -3,6 +3,7 @@ use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
 use gpui::{prelude::*, px, ClickEvent, Context, Div, ScrollHandle, Stateful, Window};
 use crate::{ContextMenu, Explorer, cascade_menu::{Kind, Rect}};
 use crate::theme::*;
+use gpui_component::InteractiveElementExt;
 
 type Action = Rc<dyn Fn(&mut Explorer, bool, &mut Window, &mut Context<Explorer>)>;
 
@@ -19,12 +20,18 @@ impl Row {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Keyboard {
     rows: Rc<RefCell<Vec<Row>>>,
     pub focused: Option<String>,
     pub scroll: ScrollHandle,
     child_scrolls: Rc<RefCell<HashMap<Kind, ScrollHandle>>>,
+}
+
+impl Default for Keyboard {
+    fn default() -> Self {
+        Self { rows: Default::default(), focused: None, scroll: ScrollHandle::new(), child_scrolls: Default::default() }
+    }
 }
 
 fn next_index(count: usize, current: Option<usize>, direction: isize) -> Option<usize> {
@@ -85,10 +92,13 @@ impl MenuRow for Stateful<Div> {
         let chosen = menu.keyboard.focused.as_ref() == Some(&key);
         let serial = menu.serial;
         let hover_key = key.clone();
+        let anchors = menu.cascade.anchors.clone();
         self.when(chosen, |row| row.bg(rgb(HOVER)))
             .on_prepaint(move |rect, _, _| {
-                bounds.set(Some(Rect { x: f32::from(rect.origin.x), y: f32::from(rect.origin.y),
-                    w: f32::from(rect.size.width), h: f32::from(rect.size.height) }));
+                let rect = Rect { x: f32::from(rect.origin.x), y: f32::from(rect.origin.y),
+                    w: f32::from(rect.size.width), h: f32::from(rect.size.height) };
+                bounds.set(Some(rect));
+                if let Some(kind) = kind { anchors.borrow_mut().insert(kind, rect); }
             })
             .on_mouse_move(cx.listener(move |this, _, _, cx| {
                 let Some(menu) = this.context_menu.as_mut().filter(|menu| menu.serial == serial) else { return };
