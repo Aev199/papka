@@ -2178,6 +2178,11 @@ impl Explorer {
                         cx.notify();
                     }
                     let visible = this.visible_directories();
+                    if changes.refresh_all {
+                        for folder in &visible { this.forget_sizes(folder); }
+                    } else {
+                        for path in &changes.paths { this.invalidate_size_path(path); }
+                    }
                     // Files another program or person changed light up softly where
                     // they are on screen. A burst (a sync, an unpacked archive) and
                     // the folder Papka itself is copying into stay unlit.
@@ -2258,6 +2263,7 @@ impl Explorer {
         // Operation receipts carry verbatim \\?\ paths (kept for long-path
         // Win32 calls); the listing cache is keyed by normal paths.
         let path = filemanager_core::path_utils::normalize_extended_path(path);
+        self.invalidate_size_path(&path);
         if let Some(parent) = path.parent() {
             self.load_directory(parent.to_path_buf(), true, cx);
         }
@@ -2273,6 +2279,7 @@ impl Explorer {
         let folders = self.visible_directories();
         self.dirs.start_refresh(folders.iter().cloned());
         for folder in folders {
+            self.forget_sizes(&folder);
             self.load_directory(folder, true, cx);
         }
         self.inspector.path = None;

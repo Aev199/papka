@@ -42,7 +42,7 @@ pub fn compare_entries(a: &Entry, b: &Entry, spec: SortSpec) -> Ordering {
 pub fn compare_with_sizes(a: &Entry, b: &Entry, spec: SortSpec, size: &dyn Fn(&Entry) -> Option<u64>) -> Ordering {
     b.is_directory.cmp(&a.is_directory).then_with(|| {
         if spec.key == SortKey::Name {
-            let ordering = natural_cmp(&a.name, &b.name);
+            let ordering = natural_cmp(&a.name, &b.name).then_with(|| a.path.cmp(&b.path));
             return if spec.descending { ordering.reverse() } else { ordering };
         }
         let by_key = match spec.key {
@@ -57,7 +57,7 @@ pub fn compare_with_sizes(a: &Entry, b: &Entry, spec: SortSpec, size: &dyn Fn(&E
             SortKey::Modified => { let o = a.modified.cmp(&b.modified); if spec.descending { o.reverse() } else { o } }
             SortKey::Kind => { let o = a.extension().cmp(&b.extension()); if spec.descending { o.reverse() } else { o } }
         };
-        by_key.then_with(|| natural_cmp(&a.name, &b.name))
+        by_key.then_with(|| natural_cmp(&a.name, &b.name)).then_with(|| a.path.cmp(&b.path))
     })
 }
 
@@ -169,6 +169,23 @@ mod tests {
             .into_iter().map(|i| entries[i].name.as_str()).collect::<Vec<_>>();
         assert_eq!(names(true), ["Сваи", "Оценка", "Лира", "a.pdf", "b.pdf"]);
         assert_eq!(names(false), ["Оценка", "Сваи", "Лира", "a.pdf", "b.pdf"]);
+    }
+
+    #[test]
+    fn identical_names_have_a_deterministic_path_tie_breaker() {
+        let mut a = entry("report.pdf", false, 42, 3);
+        a.path = "a/report.pdf".into();
+        let mut b = a.clone();
+        b.path = "b/report.pdf".into();
+        for key in [SortKey::Name, SortKey::Modified, SortKey::Kind, SortKey::Size] {
+            for descending in [false, true] {
+                let spec = SortSpec { key, descending };
+                let expected = if key == SortKey::Name && descending { &b.path } else { &a.path };
+                for entries in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
+                    assert_eq!(&entries[sorted_indices(&entries, spec)[0]].path, expected);
+                }
+            }
+        }
     }
 
     #[test]

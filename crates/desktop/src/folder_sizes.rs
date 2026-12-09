@@ -1,105 +1,166 @@
-//! Folder sizes: one background queue measures folders one at a time. In
-//! list view the subfolders of a local folder are measured by themselves;
-//! on network drives only on request, so a share is never walked unasked.
+//! Bounded background folder-size queue. Explicit requests take priority;
+//! automatic requests are limited to visible local folders. Running walks
+//! have their own cancellation token and stale completions cannot refill cache.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 use filemanager_core::folder_size::{measure, FolderSize};
 use gpui::{AppContext, Context};
 
 use crate::Explorer;
 
+// Keep I/O bounded even on machines with many cores.
+const MAX_WALKS: usize = 3;
+
 #[derive(Default)]
 pub(crate) struct FolderSizes {
-    /// Measured folders; `None` while waiting or counting.
+    /// Measured folders; None while queued or running.
     pub(crate) known: HashMap<PathBuf, Option<FolderSize>>,
     queue: VecDeque<PathBuf>,
-    /// Asked for by the user: measured even when no longer shown.
     requested: HashSet<PathBuf>,
-    /// Folders whose subfolders were already queued by themselves.
-    scheduled: HashSet<PathBuf>,
-    running: bool,
-    /// Bumped on every measured size, so a size order sorts again.
+    running: HashMap<PathBuf, Arc<AtomicBool>>,
     pub(crate) revision: u64,
 }
 
+impl FolderSizes {
+    fn enqueue(&mut self, path: PathBuf, explicit: bool) {
+        if explicit {
+            self.requested.insert(path.clone());
+            self.queue.retain(|p| p != &path);
+        } else if self.known.contains_key(&path) {
+            return;
+        }
+        self.known.insert(path.clone(), None);
+        if self.running.get(&path).is_some_and(|token| !token.load(Ordering::Relaxed)) {
+            // Promote an existing walk, not a duplicate one.
+            return;
+        }
+        if explicit { self.queue.push_front(path); }
+        else { self.queue.push_back(path); }
+    }
+
+    fn wanted(&self, path: &Path, visible: &HashSet<PathBuf>) -> bool {
+        self.requested.contains(path)
+            || path.parent().is_some_and(|parent| visible.contains(parent))
+    }
+
+    fn reconcile(&mut self, visible: &HashSet<PathBuf>) {
+        let unwanted: Vec<_> = self.queue.iter().chain(self.running.keys())
+            .filter(|path| !self.wanted(path, visible)).cloned().collect();
+        for path in unwanted {
+            self.queue.retain(|p| p != &path);
+            if let Some(token) = self.running.get(&path) {
+                token.store(true, Ordering::Relaxed);
+            }
+            self.known.remove(&path);
+        }
+    }
+
+    fn invalidate(&mut self, changed: impl Fn(&Path) -> bool) {
+        let paths: Vec<_> = self.known.keys().chain(self.running.keys())
+            .filter(|path| changed(path)).cloned().collect::<HashSet<_>>().into_iter().collect();
+        if paths.is_empty() { return; }
+        for path in paths {
+            self.known.remove(&path);
+            self.queue.retain(|p| p != &path);
+            if let Some(token) = self.running.get(&path) {
+                token.store(true, Ordering::Relaxed);
+            }
+            if self.requested.contains(&path) {
+                self.known.insert(path.clone(), None);
+                self.queue.push_front(path);
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn next(&mut self) -> Option<(PathBuf, Arc<AtomicBool>)> {
+        if self.running.len() >= MAX_WALKS { return None; }
+        let index = self.queue.iter().position(|path| !self.running.contains_key(path))?;
+        let path = self.queue.remove(index)?;
+        let token = Arc::new(AtomicBool::new(false));
+        self.running.insert(path.clone(), token.clone());
+        Some((path, token))
+    }
+
+    /// Release the occupied slot even when canceled. The token is the job's
+    /// identity; invalidation or navigation can never publish an old result.
+    fn finish(&mut self, path: &Path, token: &Arc<AtomicBool>, size: FolderSize) -> Option<bool> {
+        if !self.running.get(path).is_some_and(|current| Arc::ptr_eq(current, token)) { return None; }
+        self.running.remove(path);
+        if token.load(Ordering::Relaxed) { return None; }
+        self.known.insert(path.to_path_buf(), Some(size));
+        self.revision = self.revision.wrapping_add(1);
+        Some(self.requested.remove(path))
+    }
+}
+
 impl Explorer {
-    /// Measures `paths` on request, network ones included, and reports the result.
+    fn visible_size_parents(&self) -> HashSet<PathBuf> {
+        if self.search.active { return HashSet::new(); }
+        self.browser.leaves().into_iter().filter(|id| !self.miller(*id))
+            .map(|id| self.pane_path(id)).collect()
+    }
+
+    /// Measures paths explicitly, including network shares.
     pub(crate) fn measure_folders(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let paths: Vec<PathBuf> = paths.into_iter().filter(|path| !filemanager_core::archive::is_inside(path)).collect();
-        for path in paths.iter().rev() {
-            self.sizes.known.insert(path.clone(), None);
-            self.sizes.requested.insert(path.clone());
-            self.sizes.queue.retain(|queued| queued != path);
-            self.sizes.queue.push_front(path.clone());
-        }
+        for path in paths.iter().rev() { self.sizes.enqueue(path.clone(), true); }
         self.context_menu = None;
         self.status = if paths.len() == 1 { "Считаем размер папки…".into() } else { format!("Считаем размер папок: {}", paths.len()) };
-        self.run_size_queue(cx);
+        self.reconcile_folder_sizes(cx);
         cx.notify();
     }
 
-    /// List view of a local folder: its subfolders get sizes by themselves.
     pub(crate) fn auto_folder_sizes(&mut self, folder: &Path, cx: &mut Context<Self>) {
-        if self.sizes.scheduled.contains(folder) || filemanager_core::path_utils::is_network_path(folder)
-            || filemanager_core::archive::split(folder).is_some() {
-            return;
-        }
+        if filemanager_core::path_utils::is_network_path(folder)
+            || filemanager_core::archive::split(folder).is_some() || self.search.active { return; }
         let Some(listing) = self.dirs.cache.get(folder) else { return };
-        let children: Vec<PathBuf> = listing.entries.iter().filter(|e| e.is_directory)
+        let children: Vec<_> = listing.entries.iter()
+            .filter(|e| e.is_directory && !e.is_symlink && (self.show_hidden || !e.hidden))
             .map(|e| e.path.clone()).filter(|p| !self.sizes.known.contains_key(p)).collect();
-        self.sizes.scheduled.insert(folder.to_path_buf());
-        for child in children {
-            self.sizes.known.insert(child.clone(), None);
-            self.sizes.queue.push_back(child);
-        }
+        for path in children { self.sizes.enqueue(path, false); }
         self.run_size_queue(cx);
     }
 
-    /// F5: sizes inside `folder` are counted again when next shown.
+    /// Explicit refresh invalidates the folder, its visible children and
+    /// measured ancestors (their aggregate may have changed).
     pub(crate) fn forget_sizes(&mut self, folder: &Path) {
-        self.sizes.known.retain(|path, _| path.parent() != Some(folder) && path != folder);
-        self.sizes.scheduled.remove(folder);
+        self.sizes.invalidate(|path| folder.starts_with(path) || path.parent() == Some(folder));
     }
 
-    /// Folders currently shown in list view; queued folders outside them
-    /// are skipped unless the user asked for them.
-    fn wanted(&self, path: &Path) -> bool {
-        self.sizes.requested.contains(path)
-            || self.browser.leaves().into_iter().any(|id| !self.miller(id) && path.parent() == Some(self.pane_path(id).as_path()))
+    /// Filesystem changes invalidate aggregate ancestors and moved/deleted trees.
+    pub(crate) fn invalidate_size_path(&mut self, changed: &Path) {
+        let changed = filemanager_core::path_utils::normalize_extended_path(changed);
+        self.sizes.invalidate(|path| changed.starts_with(path) || path.starts_with(&changed));
+    }
+
+    pub(crate) fn reconcile_folder_sizes(&mut self, cx: &mut Context<Self>) {
+        let visible = self.visible_size_parents();
+        self.sizes.reconcile(&visible);
+        self.run_size_queue(cx);
     }
 
     fn run_size_queue(&mut self, cx: &mut Context<Self>) {
-        if self.sizes.running { return; }
-        self.sizes.running = true;
-        cx.spawn(async move |this, cx| loop {
-            let next = this.update(cx, |this, _| {
-                while let Some(path) = this.sizes.queue.pop_front() {
-                    if this.wanted(&path) { return Some(path); }
-                    // Left behind: forget the pending mark so it is counted next time.
-                    this.sizes.known.remove(&path);
-                    if let Some(parent) = path.parent() { this.sizes.scheduled.remove(parent); }
-                }
-                this.sizes.running = false;
-                None
-            });
-            let Ok(Some(path)) = next else { break };
+        while let Some((path, token)) = self.sizes.next() {
             let target = path.clone();
-            let size = cx.background_spawn(async move { measure(&target, &AtomicBool::new(false)) }).await;
-            if this.update(cx, |this, cx| {
-                this.sizes.known.insert(path.clone(), Some(size));
-                this.sizes.revision += 1;
-                if this.sizes.requested.remove(&path) {
-                    this.status = format!("Размер «{}»: {}{}, файлов: {}", filemanager_core::browser::display_name(&path),
-                        if size.complete { "" } else { "не меньше " }, filemanager_core::format::format_size(size.bytes), size.files);
-                }
-                cx.notify();
-            }).is_err() { break }
-        }).detach();
+            let cancel = token.clone();
+            let task = cx.background_spawn(async move { measure(&target, &cancel) });
+            cx.spawn(async move |this, cx| {
+                let size = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.sizes.finish(&path, &token, size) == Some(true) {
+                        this.status = format!("Размер «{}»: {}{}, файлов: {}", filemanager_core::browser::display_name(&path),
+                            if size.complete { "" } else { "не меньше " }, filemanager_core::format::format_size(size.bytes), size.files);
+                    }
+                    this.reconcile_folder_sizes(cx);
+                    cx.notify();
+                });
+            }).detach();
+        }
     }
 
-    /// Text for a folder's size cell: the size, "…" while counting.
     pub(crate) fn folder_size_label(&self, path: &Path) -> String {
         match self.sizes.known.get(path) {
             Some(Some(size)) => format!("{}{}", if size.complete { "" } else { "≥ " }, filemanager_core::format::format_size(size.bytes)),
@@ -109,3 +170,48 @@ impl Explorer {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn path(name: &str) -> PathBuf { PathBuf::from("root").join(name) }
+
+    #[test]
+    fn bounded_workers_and_explicit_priority() {
+        let mut state = FolderSizes::default();
+        for n in 0..8 { state.enqueue(path(&n.to_string()), false); }
+        state.enqueue(path("manual"), true);
+        assert_eq!(state.next().unwrap().0, path("manual"));
+        for _ in 1..MAX_WALKS { state.next().unwrap(); }
+        assert!(state.next().is_none());
+    }
+
+    #[test]
+    fn navigation_cancels_automatic_but_not_explicit_walks() {
+        let mut state = FolderSizes::default();
+        state.enqueue(path("automatic"), false);
+        let (a, token_a) = state.next().unwrap();
+        state.enqueue(path("manual"), true);
+        let (b, token_b) = state.next().unwrap();
+        state.reconcile(&HashSet::new());
+        assert!(token_a.load(Ordering::Relaxed));
+        assert!(!token_b.load(Ordering::Relaxed));
+        assert_eq!(state.finish(&a, &token_a, FolderSize::default()), None);
+        assert!(!state.known.contains_key(&a));
+        assert_eq!(state.finish(&b, &token_b, FolderSize::default()), Some(true));
+    }
+
+    #[test]
+    fn invalidation_requeues_manual_and_rejects_old_completion() {
+        let mut state = FolderSizes::default();
+        state.enqueue(path("manual"), true);
+        let (p, old) = state.next().unwrap();
+        state.invalidate(|candidate| candidate == p);
+        assert!(old.load(Ordering::Relaxed));
+        assert!(state.next().is_none());
+        assert_eq!(state.finish(&p, &old, FolderSize::default()), None);
+        let (_, new) = state.next().unwrap();
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert_eq!(state.finish(&p, &old, FolderSize::default()), None);
+        assert_eq!(state.finish(&p, &new, FolderSize::default()), Some(true));
+    }
+}

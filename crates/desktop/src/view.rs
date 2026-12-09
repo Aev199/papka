@@ -3669,6 +3669,7 @@ impl Render for Explorer {
             self.search_input.update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.ensure_live_watch(cx);
+        self.reconcile_folder_sizes(cx);
         // Do not compete with the search walk for I/O while showing results.
         if !self.search.active {
             self.load_visible_directories(cx);
