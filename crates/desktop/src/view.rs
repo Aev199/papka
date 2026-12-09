@@ -3051,7 +3051,8 @@ impl Explorer {
         label: impl Into<SharedString>, enabled: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let serial = menu.serial;
         let anchors = menu.cascade.anchors.clone();
-        let active = menu.cascade.open.as_ref().is_some_and(|open| open.kind == kind);
+        let active = menu.cascade.open.as_ref().is_some_and(|open| open.kind == kind)
+            || menu.cascade.focused == Some(kind);
         Self::menu_item(id, glyph, label, "›", false, enabled)
             .when(active, |row| row.bg(rgb(HOVER)))
             .on_prepaint(move |bounds, _, _| {
@@ -3170,18 +3171,37 @@ impl Explorer {
                 "right" => true,
                 _ => false,
             }
-        } else if key == "right" {
-            let kind = match menu.target {
-                MenuTarget::Folder(_) => CascadeKind::Create,
-                MenuTarget::Entry(_) => CascadeKind::CopyAs,
-                _ => return false,
+        } else {
+            let kinds: &[CascadeKind] = match menu.target {
+                MenuTarget::Folder(_) => &[CascadeKind::Create, CascadeKind::Staged],
+                MenuTarget::Entry(_) => &[CascadeKind::CopyAs, CascadeKind::Labels],
+                _ => &[],
             };
-            if self.cascade_items(menu, kind).iter().any(|row| row.2) {
-                if let Some(menu) = self.context_menu.as_mut() { menu.cascade.show(kind); }
-                cx.notify();
+            let available: Vec<_> = kinds.iter().copied().filter(|&kind|
+                self.cascade_items(menu, kind).iter().any(|row| row.2)).collect();
+            match key {
+                "escape" => {
+                    self.context_menu = None; cx.notify(); true
+                }
+                "up" | "down" if !available.is_empty() => {
+                    let next = menu.cascade.focused.and_then(|kind| available.iter().position(|&k| k == kind))
+                        .map_or(if key == "up" { available.len()-1 } else { 0 }, |index|
+                            if key == "up" { (index + available.len()-1) % available.len() } else { (index+1) % available.len() });
+                    if let Some(menu) = self.context_menu.as_mut() {
+                        menu.cascade.close();
+                        menu.cascade.focused = Some(available[next]);
+                    }
+                    cx.notify(); true
+                }
+                "right" | "enter" if !available.is_empty() => {
+                    let kind = menu.cascade.focused.filter(|k| available.contains(k)).unwrap_or(available[0]);
+                    if let Some(menu) = self.context_menu.as_mut() { menu.cascade.show(kind); }
+                    cx.notify(); true
+                }
+                "left" | "right" | "up" | "down" | "enter" => true,
+                _ => false,
             }
-            true
-        } else { false }
+        }
     }
 
     fn cascade_panel(&self, menu: &ContextMenu, phase: crate::popup_motion::Phase,
@@ -3284,9 +3304,22 @@ impl Explorer {
         // running past the bottom edge.
         let max_height = (window.viewport_size().height - px(ui::POPUP_MARGIN*2.)).max(px(0.));
         let max_width = (window.viewport_size().width - px(ui::POPUP_MARGIN*2.)).max(px(0.));
+        let serial = menu.serial;
         let mut list = div().id(("context-menu", menu.serial as usize)).occlude().w(px(300.).min(max_width)).max_h(max_height)
             .overflow_y_scroll().p_1().flex().flex_col()
-            .rounded(px(ui::PANEL_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG));
+            .rounded(px(ui::PANEL_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG))
+            .on_mouse_move(cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                let Some(menu) = this.context_menu.as_mut().filter(|menu| menu.serial == serial) else { return };
+                if menu.cascade.open.is_none() && menu.cascade.focused.is_none() { return; }
+                let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
+                let over_trigger = menu.cascade.anchors.borrow().values().any(|row|
+                    x >= row.x && x <= row.x+row.w && y >= row.y && y <= row.y+row.h);
+                if !over_trigger {
+                    menu.cascade.close();
+                    menu.cascade.focused = None;
+                    cx.notify();
+                }
+            }));
         let staged = self.zone.items().len();
         match &menu.target {
             MenuTarget::Children(side, parent, next) => {

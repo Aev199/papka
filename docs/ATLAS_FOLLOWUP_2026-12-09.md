@@ -28,3 +28,5 @@ History restoration now waits for a new directory listing on Back/Forward and ta
 ## Stage 3: native cascades (first block)
 
 Introduces shared native cascade state with actual parent-row placement, left-side fallback and viewport clamping, 150 ms hover delay and serial/ticket guards, short entrance fade, separate submenu keyboard navigation. Folder Create, staged-file actions, entry Copy As and labels now use the shared implementation. Right opens the default cascade; Up/Down/Enter and Left/Esc operate on an open child. Full main-menu keyboard navigation, Windows Shell extension cascades and ShellNew are still pending. Outside clicks close both panels. Manual GUI verification of hit-testing and layout is required.
+
+Native group triggers can also be selected with Up/Down and opened with Enter/Right. Hovering other main-menu rows closes the active cascade. Main-menu keyboard support is limited to grouped triggers for now; conventional actions remain mouse/shortcut driven.

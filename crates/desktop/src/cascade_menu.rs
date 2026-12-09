@@ -19,6 +19,7 @@ pub(crate) struct Open {
 pub(crate) struct Cascade {
     pub anchors: Rc<RefCell<HashMap<Kind, Rect>>>,
     pub open: Option<Open>,
+    pub focused: Option<Kind>,
     pub pending: Option<Kind>,
     pub ticket: u64,
 }
@@ -35,6 +36,7 @@ impl Cascade {
         self.pending = None;
         self.ticket = self.ticket.wrapping_add(1);
         if self.open.as_ref().is_some_and(|open| open.kind == kind) { return; }
+        self.focused = Some(kind);
         self.open = Some(Open { kind, selected: 0, opened: Instant::now() });
     }
     pub fn close(&mut self) {
