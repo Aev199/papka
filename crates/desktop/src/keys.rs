@@ -337,6 +337,23 @@ impl Explorer {
         self.browser.active_pane_mut().remember_view(browser::NavigationView { selected, marked, anchor, scroll, column_offset, mode });
     }
 
+    /// Use after structural changes that can activate a different tab.
+    pub(crate) fn request_navigation_restore(&mut self) {
+        self.history_column_offset.clear();
+        self.browser.active_pane_mut().request_saved_view();
+        self.selected = None;
+        self.marked.clear();
+        self.anchor = None;
+        self.select_first_when_loaded = false;
+        self.marquee = None;
+        self.address_editing = None;
+        self.selected_history_event = None;
+        self.confirm_recycle = None;
+        self.context_menu = None;
+        self.clear_filter = !self.filter.is_empty();
+        self.close_search();
+    }
+
     /// Apply a history/tab snapshot once its current listing is available.
     /// Restore by path rather than old row index; filters and deletion win.
     pub(crate) fn restore_navigation_view(&mut self) {
@@ -537,6 +554,7 @@ impl Explorer {
     }
 
     fn extend_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.browser.active_pane_mut().discard_pending_view();
         let side = self.active_side();
         let folder = self.pane_path(side);
         let order = self.ordered_paths(&folder);
@@ -678,7 +696,8 @@ impl Explorer {
         self.marquee=None;
         if index < self.browser.active_group().tabs.len() && index != self.browser.active_group().active_tab {
             self.remember_navigation_view();
-            self.history_column_offset.remove(&self.active_side());
+            let active = self.active_side();
+        self.history_column_offset.remove(&active);
             self.browser.active_group_mut().active_tab = index;
             self.browser.active_pane_mut().request_saved_view();
             self.clear_filter = !self.filter.is_empty();
@@ -704,8 +723,8 @@ impl Explorer {
         if self.motion.layout.closing.is_some() {return;}
         if crate::theme::animations() && self.browser.groups.len()>1 && self.browser.active_group().tabs.len()==1 {
             self.motion.layout.begin_close(group);
-            if let Some(next)=self.browser.leaves().into_iter().find(|id|*id!=group){self.browser.focus(next);}
-            self.selected=None;self.marked.clear();self.anchor=None;self.context_menu=None;
+            if let Some(next)=self.browser.leaves().into_iter().find(|id|*id!=group){self.focus_group(next,cx);}
+            self.context_menu=None;
             cx.spawn(async move|this,cx|{
                 for tick in 0..64 {
                     cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
@@ -720,9 +739,10 @@ impl Explorer {
         }
         let width = self.tab_scroll.get(&group).and_then(|scroll| scroll.bounds_for_item(index)).map_or(120., |tab| f32::from(tab.size.width));
         self.motion.tab_closed(group, index, width);
+        self.remember_navigation_view();
         self.browser.close_tab(self.browser.active, index);
         self.prune_group_state();
-        self.selected = None; self.marked.clear(); self.anchor = None;
+        self.request_navigation_restore();
         self.context_menu = None;
         cx.notify();
     }
@@ -737,17 +757,19 @@ impl Explorer {
         }
         // A sole tab dragged onto its own edge must not destroy its source.
         if tab.is_some_and(|(src,_)|src==group && self.browser.group(group).is_some_and(|g|g.tabs.len()==1)) {return;}
-        if let Err(error)=self.browser.split(group,edge,tab) {self.status=error.to_string();}
-        self.prune_group_state();self.selected=None;self.marked.clear();self.anchor=None;
+        self.remember_navigation_view();
+        if let Err(error)=self.browser.split(group,edge,tab) {self.status=error.to_string();cx.notify();return;}
+        self.prune_group_state();self.request_navigation_restore();
         self.marquee=None;self.context_menu=None;self.clear_filter=!self.filter.is_empty();self.close_search();cx.notify();
     }
 
     pub(crate) fn toggle_split(&mut self, cx: &mut Context<Self>) {
+        self.remember_navigation_view();
         if self.browser.groups.len() == 1 {
             if let Err(error)=self.browser.split(self.browser.active, if self.pane_width<480. {crate::Edge::Bottom} else {crate::Edge::Right}, None) { self.status=error.to_string(); }
         } else { self.browser.close_group(self.browser.active); }
         self.prune_group_state();
-        self.selected = None;
+        self.request_navigation_restore();
         cx.notify();
     }
 
@@ -1152,7 +1174,8 @@ impl Explorer {
         if self.browser.active != id && self.browser.group(id).is_some() {
             self.motion.cancel_plate();
             self.remember_navigation_view();
-            self.history_column_offset.remove(&self.active_side());
+            let active = self.active_side();
+            self.history_column_offset.remove(&active);
             self.browser.focus(id);
             self.browser.active_pane_mut().request_saved_view();
             self.select_first_when_loaded=false;
@@ -1201,11 +1224,13 @@ impl Explorer {
         if let Some(id)=self.browser.neighbour(self.browser.active,edge) {self.focus_group(id,cx);window.focus(&self.focus_handle,cx);}
     }
     pub(crate) fn close_active_group(&mut self, cx: &mut Context<Self>) {
+        self.remember_navigation_view();
         self.browser.close_group(self.browser.active); self.prune_group_state();
-        self.selected=None;self.marked.clear();self.anchor=None;self.marquee=None;self.dock_hover=None;
+        self.request_navigation_restore();self.dock_hover=None;
         self.select_first_when_loaded=false;self.address_editing=None;self.clear_filter=!self.filter.is_empty();self.close_search();cx.notify();
     }
     pub(crate) fn reopen_tab(&mut self, cx: &mut Context<Self>) {
+        self.remember_navigation_view();
         if self.browser.reopen_closed() {
             self.selected=None;self.marked.clear();self.anchor=None;self.marquee=None;
             self.select_first_when_loaded=false;self.clear_filter=!self.filter.is_empty();self.close_search();
@@ -1232,6 +1257,7 @@ impl Explorer {
     }
 
     pub(crate) fn key_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.browser.active_pane_mut().discard_pending_view();
         let folder = self.pane_path(self.active_side());
         let order = self.ordered_paths(&folder);
         if order.is_empty() { return; }

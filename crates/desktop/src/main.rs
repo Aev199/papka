@@ -888,12 +888,15 @@ impl Explorer {
         // The new tab is shown: a project card over the pane gives way.
         self.leave_project_card(self.browser.active, cx);
         self.remember_navigation_view();
+        self.history_column_offset.clear();
         let path = self.browser.active().active().path.clone();
         match self.browser.new_tab(self.browser.active, path) {
             Ok(_) => self.motion.tab_opened(self.browser.active, self.browser.active_group().active_tab),
             Err(e) => self.status = e.to_string(),
         }
         self.selected = None; self.marked.clear(); self.anchor = None;
+        self.select_first_when_loaded = false;
+        self.clear_filter = !self.filter.is_empty();
         self.close_search();
         cx.notify();
     }
@@ -961,6 +964,7 @@ impl Explorer {
     fn open_in_new_tab(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
         self.leave_project_card(self.browser.active, cx);
         self.remember_navigation_view();
+        self.history_column_offset.clear();
         match self.browser.new_tab(self.browser.active, path) {
             Ok(_) => self.motion.tab_opened(self.browser.active, self.browser.active_group().active_tab),
             Err(error) => self.status = format!("Не удалось открыть вкладку: {error}"),
@@ -973,6 +977,7 @@ impl Explorer {
 
     fn open_in_other_pane(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
         let active = self.browser.active;
+        self.remember_navigation_view();
         let other = match self.browser.other_group(active) {
             Some(id) => id,
             None => match self.browser.split(active, if self.pane_width<480. {Edge::Bottom} else {Edge::Right}, None) {
@@ -983,8 +988,9 @@ impl Explorer {
     }
 
     fn close_other_tabs(&mut self, keep: usize, cx: &mut Context<Self>) {
+        self.remember_navigation_view();
         self.browser.close_other_tabs(self.browser.active, keep);
-        self.selected=None; self.marked.clear(); self.context_menu=None; self.close_search(); cx.notify();
+        self.request_navigation_restore(); cx.notify();
     }
 
     /// Ctrl+C / Ctrl+X: the selection goes to the Windows clipboard, so it
@@ -2357,7 +2363,8 @@ impl Explorer {
         }
         if let Some(group)=self.address_editing {self.focus_group(group, cx);}
         self.remember_navigation_view();
-        self.history_column_offset.remove(&self.active_side());
+        let active = self.active_side();
+        self.history_column_offset.remove(&active);
         let tab = self.browser.active_mut();
         // Navigating in the currently focused pane retains the other pane
         // and its independent history, as in a conventional file manager.

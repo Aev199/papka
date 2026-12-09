@@ -480,8 +480,9 @@ impl Explorer {
 
     fn move_tab_to(&mut self, drag: &TabDrag, group: GroupId, index: usize, cx: &mut Context<Self>) {
         self.motion.tab_reorder.reset();
-        if let Err(error)=self.browser.move_tab(drag.group,drag.index,group,index) {self.status=error.to_string();}
-        self.prune_group_state(); self.selected=None; self.marked.clear(); self.anchor=None;
+        self.remember_navigation_view();
+        if let Err(error)=self.browser.move_tab(drag.group,drag.index,group,index) {self.status=error.to_string();cx.notify();return;}
+        self.prune_group_state(); self.request_navigation_restore();
         self.marquee=None; self.context_menu=None; self.clear_filter=!self.filter.is_empty(); self.close_search(); cx.notify();
     }
 

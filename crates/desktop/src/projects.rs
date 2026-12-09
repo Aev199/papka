@@ -68,7 +68,8 @@ impl Explorer {
         }}).detach();
     }
     fn reset_project_view(&mut self,cx: &mut Context<Self>) {
-        self.pane_measured_widths.clear();self.column_scroll_handles.clear();self.list_scroll_handles.clear();self.column_reveal_keys.clear();
+        self.pane_measured_widths.clear();self.column_scroll_handles.clear();self.list_scroll_handles.clear();self.column_reveal_keys.clear();self.history_column_offset.clear();
+        self.browser.active_pane_mut().request_saved_view();
         self.pane_bounds.clear();self.tab_scroll.clear();self.tab_reveal.clear();
         self.scroll_handles.clear();self.folder_views.clear();self.column_resize=None;self.dock_hover=None;
         self.marquee=None;self.anchor=None;self.address_editing=None;self.select_first_when_loaded=false;
@@ -79,6 +80,7 @@ impl Explorer {
     /// project already open in some pane is focused there instead.
     pub(crate) fn restore_workspace(&mut self,name: &str,cx: &mut Context<Self>) {
         if let Some(group)=self.browser.project_group(name) {self.focus_group(group,cx);return;}
+        self.remember_navigation_view();
         let result=self.workspaces.as_ref().ok_or_else(||io::Error::other("База проектов недоступна"))
             .and_then(|store|store.load_project(name)?.ok_or_else(||io::Error::other("Проект не найден")))
             .and_then(|content| {
@@ -91,6 +93,7 @@ impl Explorer {
     }
     /// Returns pane `group` to the tabs it showed before its project.
     pub(crate) fn close_project(&mut self,group: GroupId,cx: &mut Context<Self>) {
+        self.remember_navigation_view();
         let mut next=self.browser.clone();
         let Some(closed)=next.close_project(group) else {return};
         match self.commit_session(next,vec![closed],cx) {Ok(())=>self.status.clear(),Err(e)=>self.status=format!("Проект не закрыт: {e}")}

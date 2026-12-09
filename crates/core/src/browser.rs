@@ -34,13 +34,22 @@ fn push_visit(stack: &mut Vec<Visit>, visit: Visit) {
 }
 
 /// A pane owns its navigation history. Switching tabs does not affect other tabs.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Pane {
     pub path: PathBuf,
     back: Vec<Visit>,
     forward: Vec<Visit>,
     view: Option<NavigationView>,
     restore_pending: bool,
+}
+
+impl std::fmt::Debug for Pane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pane").field("path", &self.path)
+            .field("back", &self.back.iter().map(|visit| &visit.path).collect::<Vec<_>>())
+            .field("forward", &self.forward.iter().map(|visit| &visit.path).collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl Pane {
