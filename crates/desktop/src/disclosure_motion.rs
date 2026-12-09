@@ -60,18 +60,34 @@ impl Motion {
     }
 }
 
+/// Animate the absolute visible height, not a fraction of the latest content
+/// height. A drive-space result or reordered section can arrive mid-disclosure.
+#[derive(Default)]
+struct HeightMotion {
+    initialized: bool,
+    tween: crate::motion_policy::Tween,
+}
+impl HeightMotion {
+    fn sample(&mut self, open: bool, height: f32, now: Instant, animate: bool) -> (f32, bool) {
+        let target = if open { height.max(0.) } else { 0. };
+        let instant = !self.initialized || !animate;
+        self.initialized = true;
+        let (value, active) = self.tween.sample(target, instant, now, DURATION_MS);
+        (value.max(0.), active)
+    }
+}
+
 impl RenderOnce for Reveal {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_keyed_state(self.id.clone(), cx, |_, _| Motion::default());
+        let state = window.use_keyed_state(self.id.clone(), cx, |_, _| HeightMotion::default());
         let now = Instant::now();
-        let (amount, active) = state.update(cx, |motion, _| {
-            motion.sample(self.open, now, crate::theme::animations())
+        let (visible_height, active) = state.update(cx, |motion, _| {
+            motion.sample(self.open, self.height, now, crate::theme::animations())
         });
         if active {
             window.request_animation_frame();
         }
-        let visible_height = self.height * amount;
-        let fully_closed = amount <= 0. && !self.open;
+        let fully_closed = visible_height <= 0. && !self.open;
         div()
             .id(self.id)
             .relative()
@@ -128,6 +144,20 @@ mod tests {
         let (reversed, active) = motion.sample(false, midway, true);
         assert_eq!(reversed, before);
         assert!(active);
+    }
+
+    #[test]
+    fn content_resize_during_opening_preserves_visible_height() {
+        let now = Instant::now();
+        let mut motion = HeightMotion::default();
+        assert_eq!(motion.sample(false, 100., now, true), (0., false));
+        motion.sample(true, 100., now, true);
+        let middle = now + Duration::from_millis(80);
+        let before = motion.sample(true, 100., middle, true).0;
+        assert_eq!(motion.sample(true, 200., middle, true).0, before);
+        assert_eq!(motion.sample(true, 200., middle + Duration::from_millis(200), true), (200., false));
+        assert_eq!(motion.sample(false, 50., middle + Duration::from_millis(200), true).0, 200.);
+        assert_eq!(motion.sample(false, 50., middle + Duration::from_millis(200), false), (0., false));
     }
 
     #[test]

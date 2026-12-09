@@ -294,17 +294,27 @@ pub(crate) enum ButtonKind { Primary, Danger, Ghost }
 
 fn place_icon(kind: PlaceKind) -> &'static str {
     match kind {
-        PlaceKind::Home => "fm/home.svg",
-        PlaceKind::Desktop => "fm/monitor.svg",
-        PlaceKind::Documents => "fm/file-text.svg",
-        PlaceKind::Downloads => "fm/download.svg",
-        PlaceKind::Pictures => "fm/image.svg",
-        PlaceKind::Music => "fm/music.svg",
-        PlaceKind::Videos => "fm/film.svg",
-        PlaceKind::Drive => "fm/drive.svg",
-        PlaceKind::RemovableDrive => "fm/usb.svg",
-        PlaceKind::NetworkDrive => "fm/server.svg",
+        PlaceKind::Home => "fm/sidebar-home.svg",
+        PlaceKind::Desktop => "fm/sidebar-monitor.svg",
+        PlaceKind::Documents => "fm/sidebar-document.svg",
+        PlaceKind::Downloads => "fm/sidebar-download.svg",
+        PlaceKind::Pictures => "fm/sidebar-picture.svg",
+        PlaceKind::Music => "fm/sidebar-music.svg",
+        PlaceKind::Videos => "fm/sidebar-video.svg",
+        PlaceKind::Drive => "fm/sidebar-drive.svg",
+        PlaceKind::RemovableDrive => "fm/sidebar-usb.svg",
+        PlaceKind::NetworkDrive => "fm/sidebar-server.svg",
     }
+}
+
+/// Shared sidebar row state. Keep dimensions and text contrast stable; active
+/// rows retain their accent on hover and all actionable rows have press feedback.
+fn sidebar_row_style(row: Stateful<Div>, active: bool, framed: bool) -> Stateful<Div> {
+    row.relative().rounded(px(ui::CONTROL_RADIUS)).cursor_pointer()
+        .text_color(rgb(if active { TEXT } else { TEXT_MUTED }))
+        .when(active && framed, |row| row.bg(rgb(ACCENT_SOFT)).child(focus_mark()))
+        .when(!active && framed, |row| row.hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT))))
+        .when(framed, |row| row.active(|style| style.bg(rgb(PRESSED)).text_color(rgb(TEXT))))
 }
 
 fn entry_icon(entry: &Entry) -> (&'static str, u32) {
@@ -1135,15 +1145,10 @@ impl Explorer {
         let middle=path.clone();
         let spring=path.clone();
         let fill = self.spring_fill(&crate::spring::SpringTarget::Folder(self.active_side(), path.clone()));
-        div().id(id).relative().overflow_hidden().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2().rounded(px(ui::CONTROL_RADIUS))
-            .cursor_pointer()
+        sidebar_row_style(div().id(SharedString::from(format!("{}-{}", id.0, path.display())))
+            .overflow_hidden().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2()
+            .when(framed, |this| this.mx_2()), active, framed)
             .children(item_overlays(None, fill))
-            .when(active && framed, |this| this.child(focus_mark()))
-            .when(framed, |this| this.mx_2())
-            .when(active, |this| this.text_color(rgb(TEXT)))
-            .when(active && framed, |this| this.bg(rgb(ACCENT_SOFT)))
-            .when(!active, |this| this.text_color(rgb(TEXT_MUTED)))
-            .when(!active && framed, |this| this.hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT))))
             .child(icon(place_icon(place.kind), if active { ACCENT } else { TEXT_MUTED }))
             .child(div().flex_1().min_w_0().truncate().child(place.label.clone()))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1206,9 +1211,10 @@ impl Explorer {
         let mut body = div().flex_none().flex().flex_col();
         for (index,path) in self.favorites.iter().enumerate() {
             let target=path.clone();let tip=path.display().to_string();let name=browser::display_name(path);let drag_name=name.clone();
-            body=body.child(div().id(("favorite",index)).mx_2().h(px(28.)).px_2().flex().items_center().gap_2()
-                .rounded_sm().cursor_pointer().text_color(rgb(TEXT_MUTED)).hover(|style|style.bg(rgb(HOVER)))
-                .child(small_icon("fm/folder-fill.svg",FOLDER)).child(div().flex_1().min_w_0().truncate().child(name))
+            let active = path == &current;
+            body=body.child(sidebar_row_style(div().id(SharedString::from(format!("favorite-{}", path.display())))
+                .mx_2().h(px(28.)).px_2().flex().items_center().gap_2(), active, true)
+                .child(icon("fm/sidebar-folder.svg", if active { ACCENT } else { FOLDER })).child(div().flex_1().min_w_0().truncate().child(name))
                 .tooltip(move |window,cx|Tooltip::new(tip.clone()).build(window,cx))
                 .on_click(cx.listener(move |this,_,_,cx|this.navigate_side(this.active_side(),&target,None,cx)))
                 .on_mouse_down(MouseButton::Right,cx.listener(move |this,event: &MouseDownEvent,_,cx|this.open_menu(event.position,MenuTarget::Favorite(index),cx)))
@@ -1226,11 +1232,12 @@ impl Explorer {
             side = side.child(self.section("Недавние", cx));
         let height = 28. * recent.len() as f32;
         let mut body = div().flex_none().flex().flex_col();
-            for (index, path) in recent.into_iter().enumerate() {
+            for path in recent {
                 let target = path.clone(); let tip = path.display().to_string(); let menu_path = path.clone();
-                body = body.child(div().id(("recent", index)).mx_2().h(px(28.)).px_2().flex().items_center().gap_2()
-                    .rounded_sm().cursor_pointer().text_color(rgb(TEXT_MUTED)).hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                    .child(small_icon("fm/history.svg", TEXT_DIM))
+                let active = path == current;
+                body = body.child(sidebar_row_style(div().id(SharedString::from(format!("recent-{}", path.display())))
+                    .mx_2().h(px(28.)).px_2().flex().items_center().gap_2(), active, true)
+                    .child(icon("fm/sidebar-history.svg", if active { ACCENT } else { TEXT_MUTED }))
                     .child(div().flex_1().min_w_0().truncate().child(browser::display_name(&path)))
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| this.navigate_side(this.active_side(), &target, None, cx)))
@@ -1252,9 +1259,8 @@ impl Explorer {
                     let used = 1. - free as f32 / total.max(1) as f32;
                     let color = if used > 0.9 { DANGER } else if active { ACCENT } else { TEXT_DIM };
                     let target = place.path.clone();
-                    div().id(("drive-block", index)).relative().mx_2().rounded(px(ui::CONTROL_RADIUS)).group("drive-block")
-                        .when(active, |block| block.bg(rgb(ACCENT_SOFT)).child(focus_mark()))
-                        .when(!active, |block| block.hover(|style| style.bg(rgb(HOVER))))
+                    sidebar_row_style(div().id(SharedString::from(format!("drive-block-{}", place.path.display())))
+                        .mx_2().group("drive-block"), active, true)
                         .child(row.when(!active, |row| row.group_hover("drive-block", |style| style.text_color(rgb(TEXT)))))
                         .child(div().id(("drive-space", index)).h(px(30.)).line_height(px(16.)).pl(px(32.)).pr_2().pb_1p5().flex().flex_col().gap_1().cursor_pointer()
                             .child(div().h(px(4.)).w_full().rounded_full().bg(rgb(BORDER))
@@ -1281,11 +1287,10 @@ impl Explorer {
             let open_name = name.clone();
             let delete_name = name.clone();
             body = body.child(
-                div().id(("workspace", index)).group("workspace").mx_2().h(px(28.)).px_2().flex().items_center()
-                    .gap_2().rounded(px(ui::CONTROL_RADIUS)).cursor_pointer().text_color(rgb(TEXT_MUTED))
-                    .when(self.browser.project_group(name).is_some(),|row|row.bg(rgb(ACCENT_SOFT)).text_color(rgb(TEXT)))
-                    .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                    .child(icon("fm/layers.svg", TEXT_MUTED))
+                sidebar_row_style(div().id(SharedString::from(format!("workspace-{name}")))
+                    .group("workspace").mx_2().h(px(28.)).px_2().flex().items_center().gap_2(),
+                    self.browser.project_group(name).is_some(), true)
+                    .child(icon("fm/sidebar-project.svg", if self.browser.project_group(name).is_some() { ACCENT } else { TEXT_MUTED }))
                     .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                     .child(div().id(("workspace-delete", index)).size(px(20.)).rounded_sm().flex()
                         .items_center().justify_center().invisible().group_hover("workspace", |style| style.visible())
@@ -1303,7 +1308,7 @@ impl Explorer {
         side = side
             .child(self.sidebar_action("save-workspace", "fm/plus.svg", "Создать проект…",
                 cx.listener(|this, _, window, cx| this.begin_save_workspace(window, cx))))
-            .child(self.sidebar_action("operation-review", "fm/history.svg", "Журнал операций",
+            .child(self.sidebar_action("operation-review", "fm/sidebar-history.svg", "Журнал операций",
                 cx.listener(|this, _, _, cx| this.toggle_operation_review(cx))));
         // Full window height like Atlas; its header also drags the window.
         div().w(px(SIDEBAR_WIDTH)).flex_none().h_full().flex().flex_col().bg(rgb(PANEL))
@@ -1330,9 +1335,7 @@ impl Explorer {
         label: &'static str,
         click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> impl IntoElement {
-        div().id(id).mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2().rounded(px(ui::CONTROL_RADIUS))
-            .cursor_pointer().text_color(rgb(TEXT_MUTED))
-            .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+        sidebar_row_style(div().id(id).mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(), false, true)
             .child(icon(icon_path, TEXT_MUTED))
             .child(div().flex_1().min_w_0().truncate().child(label))
             .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
@@ -1352,7 +1355,7 @@ impl Explorer {
             zone = zone.child(
                 div().flex().items_center().gap_2().text_color(rgb(TEXT_MUTED))
                     .text_size(px(ui::SECONDARY_TEXT))
-                    .child(icon("fm/inbox.svg", TEXT_MUTED))
+                    .child(icon("fm/sidebar-inbox.svg", TEXT_MUTED))
                     .child(div().flex_1().min_w_0().truncate().child("Файлы для переноса"))
             );
             return zone.tooltip(|window, cx| Tooltip::new("Перетащите сюда файлы, затем откройте папку назначения. Файлы не изменятся до команды копирования или переноса.").build(window, cx));

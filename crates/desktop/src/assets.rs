@@ -6,6 +6,20 @@ use std::borrow::Cow;
 use gpui::{AssetSource, Result, SharedString};
 
 const ICONS: &[(&str, &[u8])] = &[
+    ("fm/sidebar-home.svg", include_bytes!("../assets/fm/sidebar-home.svg")),
+    ("fm/sidebar-monitor.svg", include_bytes!("../assets/fm/sidebar-monitor.svg")),
+    ("fm/sidebar-document.svg", include_bytes!("../assets/fm/sidebar-document.svg")),
+    ("fm/sidebar-download.svg", include_bytes!("../assets/fm/sidebar-download.svg")),
+    ("fm/sidebar-picture.svg", include_bytes!("../assets/fm/sidebar-picture.svg")),
+    ("fm/sidebar-music.svg", include_bytes!("../assets/fm/sidebar-music.svg")),
+    ("fm/sidebar-video.svg", include_bytes!("../assets/fm/sidebar-video.svg")),
+    ("fm/sidebar-drive.svg", include_bytes!("../assets/fm/sidebar-drive.svg")),
+    ("fm/sidebar-usb.svg", include_bytes!("../assets/fm/sidebar-usb.svg")),
+    ("fm/sidebar-server.svg", include_bytes!("../assets/fm/sidebar-server.svg")),
+    ("fm/sidebar-folder.svg", include_bytes!("../assets/fm/sidebar-folder.svg")),
+    ("fm/sidebar-history.svg", include_bytes!("../assets/fm/sidebar-history.svg")),
+    ("fm/sidebar-project.svg", include_bytes!("../assets/fm/sidebar-project.svg")),
+    ("fm/sidebar-inbox.svg", include_bytes!("../assets/fm/sidebar-inbox.svg")),
     ("fm/star.svg", include_bytes!("../assets/fm/star.svg")),
     ("fm/star-fill.svg", include_bytes!("../assets/fm/star-fill.svg")),
     ("fm/tag.svg", include_bytes!("../assets/fm/tag.svg")),
@@ -91,6 +105,15 @@ impl AssetSource for Assets {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn all_sidebar_duotone_icons_are_embedded() {
+        for name in ["home", "monitor", "document", "download", "picture", "music", "video", "drive", "usb", "server", "folder", "history", "project", "inbox"] {
+            let data = Assets.load(&format!("fm/sidebar-{name}.svg")).unwrap().unwrap();
+            let svg = std::str::from_utf8(&data).unwrap();
+            assert!(svg.contains("opacity=\".26\"") && svg.contains("viewBox=\"0 0 24 24\""));
+        }
+    }
+
     #[test]
     fn tab_list_chevron_is_embedded() {
         assert!(Assets.load("fm/chevron-down.svg").unwrap().is_some());

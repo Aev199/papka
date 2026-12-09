@@ -48,6 +48,11 @@ impl Tween {
         }
 
         if self.target_hovered != hovered || self.to != requested {
+            // The pointer can reverse between frames. Evaluate the old curve
+            // at the event's time rather than reusing the previous frame.
+            let t = (now.saturating_duration_since(self.started).as_secs_f32()
+                / crate::motion_policy::diagnostic_span(HOVER_TIME).as_secs_f32()).clamp(0., 1.);
+            self.current = self.from + (self.to - self.from) * crate::motion::smoothstep(t);
             self.from = self.current;
             self.to = requested;
             self.target_hovered = hovered;
@@ -113,6 +118,16 @@ mod tests {
         let (landed, moving) = tween.sample(false, reverse + HOVER_TIME, true);
         assert_eq!(landed, 0.);
         assert!(!moving);
+    }
+
+    #[test]
+    fn reversing_between_frames_uses_the_actual_interpolated_value() {
+        let start = Instant::now();
+        let mut tween = Tween::new();
+        tween.sample(true, start, true);
+        let (value, moving) = tween.sample(false, start + HOVER_TIME / 2, true);
+        assert!((value - 0.5).abs() < 0.001 && moving);
+        assert_eq!(tween.sample(false, start + HOVER_TIME * 2, true), (0., false));
     }
 
     #[test]

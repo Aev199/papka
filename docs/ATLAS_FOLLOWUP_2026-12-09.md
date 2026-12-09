@@ -50,3 +50,7 @@ Review safeguards: menu paste/terminal actions refuse to target an unrelated fol
 ## Per-tab views (additional requested feature)
 
 List/Columns/Thumbnails are now tab-owned, with nullable SQLite view_mode columns for both live and project-return tabs; old group settings are inherited, including the previous session's thumbnail_panes flag. Requested modes are stored immediately, and a fade is scoped to a stable runtime tab ID so rapid switching cannot overwrite another tab. New tabs inherit the current tab's mode; moved/split/pinned/reopened tabs retain their own. Tests cover movement/reopening and SQLite/project-return roundtrip. CI 48255274352 failed due to missing ElementExt import; corrected in this batch. Windows validation still required.
+
+## Stage 4 — sidebar and animation polish
+
+Added 14 original duotone SVG sidebar icons, using the current theme tint and a translucent fill, not changing file type or toolbar icons. Shared row presentation covers places, drives, favourites, recents, project entries and actions; row keys use paths/project names rather than order indices. Current favourites and recents get an active marker. Retarget hover interpolation at the actual timestamp even without an intervening render. Sidebar disclosure animates absolute visible height, so asynchronous changes in row count or drive information do not multiply the old animation fraction by a new height. Tests cover between-frame reversal, resized disclosure and asset embedding. Manual Windows verification of SVG tint/opacity and drag hit-testing remains needed.
