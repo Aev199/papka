@@ -1446,6 +1446,13 @@ impl Explorer {
             let reveal_key = format!("{group_id}-{:?}-{:?}-{}", path, folders.last(), pane_width as u32);
             let widths = crate::layout::column_widths(pane_width, folders.len(), self.column_width_for(side));
             let logical_width = widths.iter().sum::<f32>().max(pane_width);
+            if let Some((saved_path, offset)) = self.history_column_offset.remove(&side) {
+                if saved_path == path {
+                    scroll.set_offset(gpui::point(px(offset.clamp(-(logical_width-pane_width).max(0.), 0.)), px(0.)));
+                    self.column_reveal_keys.insert(side, reveal_key.clone());
+                    self.motion.column_reveals.remove(&side);
+                }
+            }
             let now=std::time::Instant::now();
             let tab=self.browser.group(side).map_or(0,|g|g.active_tab);
             let animate=crate::theme::animations() && self.column_resize.is_none() && self.marquee.is_none()
@@ -3675,6 +3682,7 @@ impl Render for Explorer {
             self.load_visible_directories(cx);
             self.request_icons(window.scale_factor(), cx);
         }
+        self.restore_navigation_view();
         self.load_selected_details(cx);
         self.prepare_inspector_preview(window,cx);
         self.load_feed(cx);

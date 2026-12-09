@@ -460,6 +460,7 @@ struct Explorer {
     /// Sideways scroll of each pane's details table.
     list_scroll_handles: HashMap<GroupId, gpui::ScrollHandle>,
     column_reveal_keys: HashMap<GroupId, String>,
+    history_column_offset: HashMap<GroupId, (PathBuf, f32)>,
     /// Shared width of Miller columns, changed by dragging any column edge.
     column_width: f32,
     column_resize: Option<ColumnResize>,
@@ -739,6 +740,7 @@ impl Explorer {
             column_scroll_handles: Default::default(),
             list_scroll_handles: Default::default(),
             column_reveal_keys: HashMap::new(),
+            history_column_offset: HashMap::new(),
             column_width: workspaces.as_ref().and_then(|store| store.value(COLUMN_WIDTH).ok().flatten())
                 .and_then(|text| text.parse::<f32>().ok()).filter(|width| width.is_finite())
                 .map_or(crate::layout::COLUMN_DEFAULT, |width| width.clamp(crate::layout::COLUMN_MIN, crate::layout::COLUMN_MAX)),
@@ -885,6 +887,7 @@ impl Explorer {
     fn add_tab(&mut self, cx: &mut Context<Self>) {
         // The new tab is shown: a project card over the pane gives way.
         self.leave_project_card(self.browser.active, cx);
+        self.remember_navigation_view();
         let path = self.browser.active().active().path.clone();
         match self.browser.new_tab(self.browser.active, path) {
             Ok(_) => self.motion.tab_opened(self.browser.active, self.browser.active_group().active_tab),
@@ -957,11 +960,13 @@ impl Explorer {
 
     fn open_in_new_tab(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
         self.leave_project_card(self.browser.active, cx);
+        self.remember_navigation_view();
         match self.browser.new_tab(self.browser.active, path) {
             Ok(_) => self.motion.tab_opened(self.browser.active, self.browser.active_group().active_tab),
             Err(error) => self.status = format!("Не удалось открыть вкладку: {error}"),
         }
-        self.selected = None;
+        self.selected = None; self.marked.clear(); self.anchor = None;
+        self.select_first_when_loaded = false;
         self.close_search();
         cx.notify();
     }
@@ -2350,13 +2355,17 @@ impl Explorer {
             cx.notify();
             return;
         }
-        if let Some(group)=self.address_editing {self.browser.focus(group);}
+        if let Some(group)=self.address_editing {self.focus_group(group, cx);}
+        self.remember_navigation_view();
+        self.history_column_offset.remove(&self.active_side());
         let tab = self.browser.active_mut();
         // Navigating in the currently focused pane retains the other pane
         // and its independent history, as in a conventional file manager.
         self.status = match tab.navigate(&candidate) {
             Ok(()) => {
-                self.selected = None;
+                self.selected = None; self.marked.clear(); self.anchor = None;
+                self.select_first_when_loaded = false;
+                self.clear_filter = !self.filter.is_empty();
                 self.selected_history_event = None;
                 self.confirm_recycle = None;
                 format!("Открыта папка {}", candidate.display())

@@ -308,6 +308,76 @@ impl Explorer {
         self.scroll_handles.entry((side,folder.to_path_buf())).or_default().clone()
     }
 
+    fn navigation_mode(&self, side: GroupId) -> u8 {
+        if self.miller(side) { 1 } else if self.thumbs_view(side) { 2 } else { 0 }
+    }
+
+    /// Capture only the active visit, never selection belonging to another
+    /// panel or to the recursive search. Limit retained large selections:
+    /// do not silently restore a partial batch of files.
+    pub(crate) fn remember_navigation_view(&mut self) {
+        let side = self.active_side();
+        let folder = self.pane_path(side);
+        if self.browser.active_pane().pending_view().is_some() { return; }
+        let belongs = |path: &Path| path.parent() == Some(folder.as_path());
+        let selected = self.selected.clone().filter(|p| belongs(p));
+        let marked: Vec<_> = self.marked.iter().filter(|p| belongs(p)).cloned().collect();
+        let (selected, marked, anchor) = if self.search.active || marked.len() > 4096 {
+            (None, Vec::new(), None)
+        } else {
+            (selected, marked, self.anchor.clone().filter(|p| belongs(p)))
+        };
+        let scroll = self.pane_columns(side).into_iter().take(32).filter_map(|path| {
+            let handle = self.scroll_handles.get(&(side, path.clone()))?;
+            let y = f32::from(handle.0.borrow().base_handle.offset().y);
+            y.is_finite().then_some((path, y))
+        }).collect();
+        let column_offset = self.column_scroll_handles.get(&side).map(|h| f32::from(h.offset().x));
+        let mode = self.navigation_mode(side);
+        self.browser.active_pane_mut().remember_view(browser::NavigationView { selected, marked, anchor, scroll, column_offset, mode });
+    }
+
+    /// Apply a history/tab snapshot once its current listing is available.
+    /// Restore by path rather than old row index; filters and deletion win.
+    pub(crate) fn restore_navigation_view(&mut self) {
+        if self.search.active || self.clear_filter { return; }
+        if self.browser.active_pane().pending_view().is_none() { return; }
+        let side = self.active_side();
+        let folder = self.pane_path(side);
+        let Some((listing, order)) = self.folder_view(side, &folder) else {
+            if self.dirs.errors.contains_key(&folder) { self.browser.active_pane_mut().discard_pending_view(); }
+            return;
+        };
+        let Some(view) = self.browser.active_pane_mut().take_pending_view() else { return };
+        let visible: std::collections::HashSet<&Path> = order.iter().map(|&i| listing.entries[i].path.as_path()).collect();
+        self.marked = view.marked.into_iter().filter(|p| visible.contains(p.as_path())).collect();
+        self.selected = view.selected.filter(|p| visible.contains(p.as_path()))
+            .or_else(|| self.marked.last().cloned());
+        self.anchor = view.anchor.filter(|p| visible.contains(p.as_path())).or_else(|| self.selected.clone());
+        self.select_first_when_loaded = false;
+        if view.mode == self.navigation_mode(side) {
+            for (path, y) in view.scroll {
+                if !y.is_finite() { continue; }
+                let handle = self.scroll_handle(side, &path);
+                let mut state = handle.0.borrow_mut();
+                state.deferred_scroll_to_item = None;
+                let base = state.base_handle.clone();
+                drop(state);
+                let offset = base.offset();
+                self.smooth.cancel(&format!("list-{}-{}", side.0, path.display()).into());
+                base.set_offset(gpui::point(offset.x, px(y.min(0.))));
+            }
+            if self.miller(side) {
+                if let Some(x) = view.column_offset.filter(|x| x.is_finite()) {
+                    self.history_column_offset.insert(side, (folder.clone(), x.min(0.)));
+                    self.motion.column_reveals.remove(&side);
+                }
+            }
+        } else {
+            self.reveal_selected();
+        }
+    }
+
     /// Makes `side` the focused pane and points it at `folder`, keeping the
     /// selection on `select` (or clearing it).
     pub(crate) fn navigate_side(
@@ -320,6 +390,8 @@ impl Explorer {
         self.leave_project_card(side, cx);
         self.marquee=None;
         self.focus_group(side,cx);
+        if self.pane_path(side) != folder { self.remember_navigation_view(); }
+        self.history_column_offset.remove(&side);
         let tab = self.browser.active_mut();
         if tab.active().path != folder {
             if let Err(error) = tab.navigate(folder) {
@@ -330,6 +402,7 @@ impl Explorer {
             self.close_search();
             self.clear_filter = !self.filter.is_empty();
         }
+        self.browser.active_pane_mut().discard_pending_view();
         self.anchor = select.clone();
         self.selected = select;
         self.marked.clear();
@@ -372,6 +445,7 @@ impl Explorer {
         modifiers: gpui::Modifiers,
         cx: &mut Context<Self>,
     ) {
+        self.browser.active_pane_mut().discard_pending_view();
         self.motion.cancel_plate();
         let same_folder = self.anchor.as_deref().and_then(Path::parent) == Some(folder)
             && side == self.active_side();
@@ -490,6 +564,7 @@ impl Explorer {
     }
 
     fn move_selection(&mut self, delta: isize, edge: Option<bool>, cx: &mut Context<Self>) {
+        self.browser.active_pane_mut().discard_pending_view();
         let side = self.active_side();
         let folder = self.pane_path(side);
         let Some((listing, indices)) = self.folder_view(self.browser.active, &folder) else { return };
@@ -563,21 +638,30 @@ impl Explorer {
     pub(crate) fn go_back(&mut self, forward: bool, cx: &mut Context<Self>) {
         let side = self.active_side();
         let before = self.pane_path(side);
+        self.remember_navigation_view();
+        self.history_column_offset.remove(&side);
         let pane = self.browser.active_mut().active_mut();
         let moved = if forward { pane.forward() } else { pane.back() };
         if moved {
             self.selected = None; self.marked.clear(); self.anchor = None;
+            self.marquee = None;
+            self.select_first_when_loaded = false;
+            self.selected_history_event = None;
+            self.confirm_recycle = None;
+            self.context_menu = None;
+            self.clear_filter = !self.filter.is_empty();
             // Back out to a parent: the subfolder it came from is selected
             // and lit, as after «Наверх».
             let now = self.pane_path(side);
             let came_from = before.strip_prefix(&now).ok().filter(|_| before != now)
                 .and_then(|rest| rest.components().next()).map(|first| now.join(first));
-            if let Some(child) = came_from {
+            if let Some(child) = came_from.filter(|_| self.browser.active_pane().pending_view().is_none()) {
                 self.light_left_folder(side, &child);
                 self.anchor = Some(child.clone());
                 self.selected = Some(child);
                 self.reveal_selected();
             }
+            self.browser.active_mut().title = browser::display_name(&now);
             self.close_search();
             cx.notify();
         }
@@ -592,8 +676,12 @@ impl Explorer {
         self.motion.cancel_plate();
         self.leave_project_card(self.browser.active, cx);
         self.marquee=None;
-        if index < self.browser.active_group().tabs.len() {
+        if index < self.browser.active_group().tabs.len() && index != self.browser.active_group().active_tab {
+            self.remember_navigation_view();
+            self.history_column_offset.remove(&self.active_side());
             self.browser.active_group_mut().active_tab = index;
+            self.browser.active_pane_mut().request_saved_view();
+            self.clear_filter = !self.filter.is_empty();
             self.select_first_when_loaded=false;
             self.address_editing=None;
             self.selected = None; self.marked.clear(); self.anchor = None;
@@ -941,6 +1029,7 @@ impl Explorer {
     /// While the filter narrows the list, the selection stays on a visible
     /// name: the first match when the old one was filtered out.
     pub(crate) fn select_first_match(&mut self, cx: &mut Context<Self>) {
+        self.browser.active_pane_mut().discard_pending_view();
         if self.filter.is_empty() { return; }
         let folder = self.pane_path(self.active_side());
         let Some((listing, indices)) = self.folder_view(self.browser.active, &folder) else { return };
@@ -1062,7 +1151,10 @@ impl Explorer {
     pub(crate) fn focus_group(&mut self, id: GroupId, cx: &mut Context<Self>) {
         if self.browser.active != id && self.browser.group(id).is_some() {
             self.motion.cancel_plate();
+            self.remember_navigation_view();
+            self.history_column_offset.remove(&self.active_side());
             self.browser.focus(id);
+            self.browser.active_pane_mut().request_saved_view();
             self.select_first_when_loaded=false;
             self.address_editing=None;
             self.selected=None; self.marked.clear(); self.anchor=None; self.marquee=None;
@@ -1079,6 +1171,7 @@ impl Explorer {
         self.pane_list_widths.retain(|id,_|ids.contains(id));
         self.pane_column_widths.retain(|id,_|ids.contains(id));
         self.column_scroll_handles.retain(|id,_|ids.contains(id));
+        self.history_column_offset.retain(|id,_|ids.contains(id));
         self.thumbs.groups.retain(|id| ids.contains(id));
         self.motion.grids.retain(|id,_| ids.contains(id));
         self.motion.rows.retain(|(id,_),_| ids.contains(id));

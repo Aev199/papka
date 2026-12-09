@@ -7,28 +7,86 @@ use std::time::SystemTime;
 use crate::path_utils::normalize_extended_path;
 use crate::sort::natural_cmp;
 
+/// A visit's presentation, independent of row indices and directory listing
+/// snapshots. Kept in memory only (never in the persisted workspace).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NavigationView {
+    pub selected: Option<PathBuf>,
+    pub marked: Vec<PathBuf>,
+    pub anchor: Option<PathBuf>,
+    pub scroll: Vec<(PathBuf, f32)>,
+    pub column_offset: Option<f32>,
+    /// 0 list, 1 columns, 2 thumbnails.
+    pub mode: u8,
+}
+
+#[derive(Clone, Debug)]
+struct Visit {
+    path: PathBuf,
+    view: Option<NavigationView>,
+}
+
+const HISTORY_LIMIT: usize = 64;
+
+fn push_visit(stack: &mut Vec<Visit>, visit: Visit) {
+    if stack.len() >= HISTORY_LIMIT { stack.remove(0); }
+    stack.push(visit);
+}
+
 /// A pane owns its navigation history. Switching tabs does not affect other tabs.
 #[derive(Clone, Debug)]
 pub struct Pane {
     pub path: PathBuf,
-    back: Vec<PathBuf>,
-    forward: Vec<PathBuf>,
+    back: Vec<Visit>,
+    forward: Vec<Visit>,
+    view: Option<NavigationView>,
+    restore_pending: bool,
 }
 
 impl Pane {
-    pub(crate) fn restored(path: PathBuf) -> Self { Self { path, back: Vec::new(), forward: Vec::new() } }
+    pub(crate) fn restored(path: PathBuf) -> Self { Self { path, back: Vec::new(), forward: Vec::new(), view: None, restore_pending: false } }
     pub fn new(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = canonical_directory(path)?;
-        Ok(Self { path, back: Vec::new(), forward: Vec::new() })
+        Ok(Self::restored(path))
     }
 
     pub fn navigate(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
         let next = canonical_directory(path)?;
         if next != self.path {
-            self.back.push(std::mem::replace(&mut self.path, next));
+            let visit = self.depart(next);
+            push_visit(&mut self.back, visit);
             self.forward.clear();
         }
         Ok(())
+    }
+
+    /// Capture the outgoing visit before changing the directory. Rapid Back/
+    /// Forward before a listing loads must preserve its original snapshot.
+    pub fn remember_view(&mut self, view: NavigationView) {
+        if !self.restore_pending { self.view = Some(view); }
+    }
+
+    pub fn pending_view(&self) -> Option<&NavigationView> {
+        if self.restore_pending { self.view.as_ref() } else { None }
+    }
+
+    pub fn take_pending_view(&mut self) -> Option<NavigationView> {
+        if !self.restore_pending { return None; }
+        self.restore_pending = false;
+        self.view.take()
+    }
+
+    pub fn discard_pending_view(&mut self) {
+        if self.restore_pending { self.view = None; self.restore_pending = false; }
+    }
+
+    pub fn request_saved_view(&mut self) {
+        self.restore_pending = self.view.is_some();
+    }
+
+    fn depart(&mut self, next: PathBuf) -> Visit {
+        self.restore_pending = false;
+        Visit { path: std::mem::replace(&mut self.path, next), view: self.view.take() }
     }
 
     pub fn up(&mut self) -> io::Result<()> {
@@ -43,20 +101,26 @@ impl Pane {
         // Navigation history can outlive removable drives, renamed folders
         // and deleted paths. Skip invalid entries without losing the
         // currently accessible location or mixing pane histories.
-        while let Some(path) = self.back.pop() {
-            let Ok(folder) = canonical_directory(&path) else { continue };
+        while let Some(visit) = self.back.pop() {
+            let Ok(folder) = canonical_directory(&visit.path) else { continue };
             if folder == self.path { continue; }
-            self.forward.push(std::mem::replace(&mut self.path, folder));
+            let old = self.depart(folder);
+            push_visit(&mut self.forward, old);
+            self.view = visit.view;
+            self.request_saved_view();
             return true;
         }
         false
     }
 
     pub fn forward(&mut self) -> bool {
-        while let Some(path) = self.forward.pop() {
-            let Ok(folder) = canonical_directory(&path) else { continue };
+        while let Some(visit) = self.forward.pop() {
+            let Ok(folder) = canonical_directory(&visit.path) else { continue };
             if folder == self.path { continue; }
-            self.back.push(std::mem::replace(&mut self.path, folder));
+            let old = self.depart(folder);
+            push_visit(&mut self.back, old);
+            self.view = visit.view;
+            self.request_saved_view();
             return true;
         }
         false
@@ -268,6 +332,53 @@ mod tests {
         assert!(pane.back());
         assert!(!pane.forward(), "Unavailable forward location is discarded");
         assert_eq!(pane.path, crate::path_utils::normalize_extended_path(&fs::canonicalize(temp.path()).unwrap()));
+    }
+
+    #[test]
+    fn history_keeps_distinct_visits_and_skips_missing_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let mut pane = Pane::new(&a).unwrap();
+        let first = NavigationView { selected: Some(pane.path.join("first")), ..Default::default() };
+        pane.remember_view(first.clone());
+        pane.navigate(&b).unwrap();
+        pane.remember_view(NavigationView { selected: Some(pane.path.join("missing")), ..Default::default() });
+        pane.navigate(&a).unwrap();
+        let second = NavigationView { selected: Some(pane.path.join("second")), ..Default::default() };
+        pane.remember_view(second.clone());
+        fs::remove_dir(&b).unwrap();
+        // A -> B -> A: missing B is skipped; same-path visits are skipped too.
+        assert!(!pane.back());
+        assert!(!pane.can_go_back());
+        let c = temp.path().join("c");
+        fs::create_dir(&c).unwrap();
+        pane.navigate(&c).unwrap();
+        assert!(pane.back());
+        assert_eq!(pane.pending_view(), Some(&second));
+        pane.remember_view(first.clone()); // loading must not overwrite history
+        assert!(pane.forward());
+        assert!(pane.back());
+        assert_eq!(pane.take_pending_view(), Some(second));
+        assert!(pane.pending_view().is_none());
+    }
+
+    #[test]
+    fn history_snapshots_are_not_shared_between_tabs() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        fs::create_dir(&a).unwrap();
+        let mut first = Pane::new(temp.path()).unwrap();
+        let mut other = Pane::new(temp.path()).unwrap();
+        first.remember_view(NavigationView { selected: Some(first.path.join("one")), ..Default::default() });
+        first.navigate(&a).unwrap();
+        other.navigate(&a).unwrap();
+        assert!(first.back());
+        assert!(other.back());
+        assert!(first.pending_view().is_some());
+        assert!(other.pending_view().is_none());
     }
 
     #[test]

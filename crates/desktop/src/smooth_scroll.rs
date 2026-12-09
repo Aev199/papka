@@ -53,6 +53,10 @@ struct Glide {
 pub(crate) struct SmoothScroll(Rc<RefCell<HashMap<SharedString, Glide>>>);
 
 impl SmoothScroll {
+    pub(crate) fn cancel(&self, key: &SharedString) {
+        self.0.borrow_mut().remove(key);
+    }
+
     /// Moves the area one frame further; false once its glide is over.
     fn advance(&self, key: &SharedString, handle: &ScrollHandle) -> bool {
         let mut glides = self.0.borrow_mut();
