@@ -17,6 +17,7 @@ pub mod find;
 pub mod file_icon;
 pub mod shell_verb;
 pub mod shell_items;
+pub mod shell_new;
 pub mod passport;
 pub mod project_card;
 pub mod inbox;

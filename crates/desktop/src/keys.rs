@@ -815,21 +815,29 @@ impl Explorer {
     }
 
     pub(crate) fn begin_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.begin_new_item(false, window, cx);
+        self.begin_new_item(false, None, window, cx);
     }
 
     /// Ctrl+N: an empty text file, named in the same dialog as a folder.
     pub(crate) fn begin_new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.begin_new_item(true, window, cx);
+        self.begin_new_item(true, None, window, cx);
     }
 
-    fn begin_new_item(&mut self, file: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn begin_new_document(&mut self, template: filemanager_core::shell_new::NewType, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_new_item(true, Some(template), window, cx);
+    }
+
+    fn begin_new_item(&mut self, file: bool, template: Option<filemanager_core::shell_new::NewType>, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         let folder = self.pane_path(self.active_side());
         if self.refuse_in_archive(&folder, cx) { return; }
         self.creating_folder = true;
         self.creating_file = file;
-        let name = filemanager_core::path_utils::free_name(&folder, if file { "Новый текстовый документ.txt" } else { "Новая папка" });
+        self.creation_parent = Some(folder.clone());
+        let suggested = template.as_ref().map(|t| t.suggested_name()).unwrap_or_else(||
+            if file { "Новый текстовый документ.txt".into() } else { "Новая папка".into() });
+        self.creation_template = template;
+        let name = filemanager_core::path_utils::free_name(&folder, &suggested);
         // As Explorer: the suggested name is selected (a file's without its
         // extension), typing replaces it.
         let stem = name.rfind('.').filter(|dot| file && *dot > 0);
@@ -999,6 +1007,8 @@ impl Explorer {
         self.bulk_rename_errors = Arc::default();
         self.bulk_rename_generation = self.bulk_rename_generation.wrapping_add(1);
         self.creating_folder = false;
+        self.creation_parent = None;
+        self.creation_template = None;
         self.saving_workspace = false;
         self.address_editing = None;
         self.context_menu = None;

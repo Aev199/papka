@@ -4,7 +4,6 @@ use std::fs::{self};
 use std::io;
 #[cfg(not(windows))]
 use std::io::Read;
-#[cfg(any(not(windows), test))]
 use std::io::Write;
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering}};
 use std::sync::Mutex;
@@ -150,6 +149,7 @@ pub struct Plan {
     /// The queued command is only valid for the source observed at preflight.
     stamp: SourceStamp,
     replacement: Option<crate::replacement::Guard>,
+    new_file_data: Option<Arc<[u8]>>,
 }
 
 /// Best-effort protection against a file being replaced or edited after
@@ -365,6 +365,13 @@ impl Plan {
         Self::prepare_inner(action, source, destination, false)
     }
 
+    pub fn prepare_new_document(parent: &Path, destination: &Path, data: Arc<[u8]>) -> io::Result<Self> {
+        if data.len() > crate::shell_new::MAX_TEMPLATE_BYTES { return Err(invalid("Template too large")); }
+        let mut plan = Self::prepare(Action::CreateFile, parent, Some(destination))?;
+        plan.new_file_data = Some(data);
+        Ok(plan)
+    }
+
     pub fn prepare_replace(action: Action, source: &Path, destination: &Path) -> io::Result<Self> {
         if !matches!(action, Action::Copy | Action::Move) { return Err(invalid("Only Copy/Move can replace files")); }
         let mut plan = Self::prepare_inner(action, source, Some(destination), true)?;
@@ -411,7 +418,7 @@ impl Plan {
             }
         };
         let stamp = SourceStamp::read(&fs::symlink_metadata(&source)?);
-        Ok(Self { action, source, destination: dest, stamp, replacement: None })
+        Ok(Self { action, source, destination: dest, stamp, replacement: None, new_file_data: None })
     }
 
     /// Call only after an explicit user click / confirmation; prepare() performs no changes.
@@ -585,9 +592,20 @@ impl Plan {
             }
             Action::CreateFile => {
                 let dest = destination.as_ref().ok_or_else(|| invalid("Missing new file path"))?;
-                // create_new never replaces a file that appeared meanwhile.
-                fs::OpenOptions::new().write(true).create_new(true).open(dest)?;
-                created_snapshot = crate::undo_snapshot::Snapshot::capture(dest).ok();
+                if let Some(data) = &self.new_file_data {
+                    let parent = dest.parent().ok_or_else(|| invalid("Missing parent"))?;
+                    let mut staging = Builder::new().prefix(".filemanager-").suffix(".fm-partial").tempfile_in(parent)?;
+                    staging.write_all(data)?;
+                    staging.as_file_mut().sync_all()?;
+                    control.check()?;
+                    created_snapshot = crate::undo_snapshot::Snapshot::capture(staging.path()).ok();
+                    staging.persist_noclobber(dest).map_err(|error| error.error)?;
+                    created_snapshot = created_snapshot.and_then(|snapshot| snapshot.republished(dest).ok());
+                } else {
+                    // create_new never replaces a file that appeared meanwhile.
+                    fs::OpenOptions::new().write(true).create_new(true).open(dest)?;
+                    created_snapshot = crate::undo_snapshot::Snapshot::capture(dest).ok();
+                }
             }
         }
         let last_metadata = if let Some(ref dest) = destination { fs::metadata(dest).ok() } else { None };
@@ -1201,6 +1219,18 @@ mod tests {
         assert!(queue.run_all()[0].1.is_ok());
         assert!(new_folder.is_dir());
         assert!(Plan::prepare(Action::CreateFolder, temp.path(), Some(&new_folder)).is_err());
+    }
+
+    #[test]
+    fn new_document_keeps_template_bytes_and_never_replaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("new.docx");
+        let data: Arc<[u8]> = Arc::from([1, 2, 3, 255]);
+        let plan = Plan::prepare_new_document(temp.path(), &file, data.clone()).unwrap();
+        let receipt = plan.execute().unwrap();
+        assert_eq!(fs::read(&file).unwrap(), &*data);
+        assert!(receipt.can_undo());
+        assert!(Plan::prepare_new_document(temp.path(), &file, data).is_err());
     }
 
     #[test]

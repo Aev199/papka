@@ -3020,7 +3020,9 @@ impl Explorer {
             _ => crate::shell_actions::ShellActions::None,
         };
         let load = matches!(shell, crate::shell_actions::ShellActions::Loading(_));
+        let folder_menu = matches!(&target, MenuTarget::Folder(folder) if !filemanager_core::archive::is_inside(folder));
         self.context_menu = Some(ContextMenu { position, target, serial: self.menu_serial, shell, cascade: Default::default() });
+        if folder_menu { self.load_shell_new(cx); }
         if load { self.load_shell_actions(self.menu_serial, cx); }
         cx.notify();
     }
@@ -3045,6 +3047,20 @@ impl Explorer {
             .child(small_icon(icon_path, if !enabled { TEXT_DIM } else if danger { DANGER } else { TEXT_MUTED }))
             .child(div().flex_1().min_w_0().truncate().child(label))
             .child(div().flex_none().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).child(shortcut))
+    }
+
+    fn load_shell_new(&mut self, cx: &mut Context<Self>) {
+        if self.shell_new_loading || self.shell_new_types.is_some() { return; }
+        self.shell_new_loading = true;
+        let task = cx.background_spawn(async { filemanager_core::shell_new::discover() });
+        cx.spawn(async move |weak, cx| {
+            let types = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.shell_new_loading = false;
+                this.shell_new_types = Some(std::sync::Arc::new(types));
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn cascade_trigger(menu: &ContextMenu, kind: CascadeKind, id: &'static str, glyph: &'static str,
@@ -3093,8 +3109,12 @@ impl Explorer {
         match (&menu.target, kind) {
             (MenuTarget::Folder(folder), CascadeKind::Create) => {
                 let enabled = !filemanager_core::archive::is_inside(folder);
-                vec![("fm/folder-plus.svg", "Новая папка".into(), enabled),
-                    ("fm/file-plus.svg", "Текстовый документ".into(), enabled)]
+                let mut rows = vec![("fm/folder-plus.svg", "Новая папка".into(), enabled),
+                    ("fm/file-plus.svg", "Текстовый документ".into(), enabled)];
+                if let Some(types) = &self.shell_new_types {
+                    rows.extend(types.iter().map(|ty| ("fm/file-plus.svg", format!("{} ({})", ty.label, ty.extension), enabled)));
+                } else if self.shell_new_loading { rows.push(("fm/loader.svg", "Читаем типы Windows…".into(), false)); }
+                rows
             }
             (MenuTarget::Folder(_), CascadeKind::Staged) => vec![
                 ("fm/copy.svg", "Копировать сюда".into(), !self.zone.items().is_empty()),
@@ -3122,7 +3142,13 @@ impl Explorer {
             (MenuTarget::Folder(folder), CascadeKind::Create) => {
                 self.enter_folder(&folder, cx);
                 if self.pane_path(self.active_side()) != folder { return; }
-                if index == 0 { self.begin_new_folder(window, cx); } else { self.begin_new_file(window, cx); }
+                match index {
+                    0 => self.begin_new_folder(window, cx),
+                    1 => self.begin_new_file(window, cx),
+                    index => if let Some(template) = self.shell_new_types.as_ref().and_then(|types| types.get(index-2)).cloned() {
+                        self.begin_new_document(template, window, cx);
+                    },
+                }
             }
             (MenuTarget::Folder(folder), CascadeKind::Staged) => {
                 self.enter_folder(&folder, cx);
@@ -3816,7 +3842,7 @@ impl Explorer {
     fn dialog_content(&self)->Option<crate::popup_motion::Prompt> {
         use crate::popup_motion::Prompt::*;
         if let Some(error)=&self.close_error {Some(CloseError(error.clone()))}
-        else if self.creating_folder {Some(NewItem{file:self.creating_file,path:self.pane_path(self.active_side()).display().to_string()})}
+        else if self.creating_folder {Some(NewItem{file:self.creating_file,path:self.creation_parent.clone().unwrap_or_else(||self.pane_path(self.active_side())).display().to_string()})}
         else if self.saving_workspace {Some(Project{count:self.browser.active_group().tabs.len(),error:self.project_error.clone()})}
         else {self.confirm_recycle.as_ref().map(|plans|Delete{
             what:match plans.as_slice(){[(path,_) ]=>format!("«{}»",browser::display_name(path)),many=>format!("Элементов: {} («{}» и другие)",many.len(),many.first().map(|(p,_)|browser::display_name(p)).unwrap_or_default())},

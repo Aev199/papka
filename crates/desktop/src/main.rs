@@ -499,6 +499,10 @@ struct Explorer {
     creating_folder: bool,
     /// The new-item dialog makes a file rather than a folder.
     creating_file: bool,
+    creation_parent: Option<PathBuf>,
+    creation_template: Option<filemanager_core::shell_new::NewType>,
+    shell_new_types: Option<Arc<Vec<filemanager_core::shell_new::NewType>>>,
+    shell_new_loading: bool,
     /// «Шаблоны версий» while open; the saved rules below.
     version_editing: Option<version_rules::Editing>,
     version_input: Entity<InputState>,
@@ -764,6 +768,10 @@ impl Explorer {
             renaming: false,
             creating_folder: false,
             creating_file: false,
+            creation_parent: None,
+            creation_template: None,
+            shell_new_types: None,
+            shell_new_loading: false,
             version_editing: None,
             version_input,
             version_templates: String::new(),
@@ -1651,17 +1659,10 @@ impl Explorer {
             cx.notify();
             return;
         }
-        let parent = self.browser.active().active().path.clone();
+        let parent = self.creation_parent.clone().unwrap_or_else(|| self.pane_path(self.active_side()));
         let destination = parent.join(name.trim());
+        let template = self.creation_template.clone();
         let action = if file { Action::CreateFile } else { Action::CreateFolder };
-        let plan = match Plan::prepare(action, &parent, Some(&destination)) {
-            Ok(plan) => plan,
-            Err(error) => {
-                self.status = format!("Не удалось создать {what}: {error}");
-                cx.notify();
-                return;
-            }
-        };
         self.transfers.busy = true;
         let Some(audit) = self.operation_journal.as_ref().cloned() else {
             self.transfers.busy = false;
@@ -1671,6 +1672,9 @@ impl Explorer {
             return;
         };
         let task = cx.background_spawn(async move {
+            let plan = if let Some(template) = template {
+                Plan::prepare_new_document(&parent, &destination, template.bytes()?)?
+            } else { Plan::prepare(action, &parent, Some(&destination))? };
             let mut queue = OperationQueue::default();
             queue.submit(plan);
             queue.run_all_audited(&CopyControl::default(), &audit).remove(0).1
@@ -1683,6 +1687,8 @@ impl Explorer {
                 match result {
                     Ok(receipt) => {
                         this.creating_folder = false;
+                        this.creation_parent = None;
+                        this.creation_template = None;
                         if let Some(ref dest) = receipt.destination {
                             this.refresh_parent_of(dest, cx);
                         }
@@ -1692,7 +1698,12 @@ impl Explorer {
                             let label = format!("создание {} «{}»", if file { "файла" } else { "папки" }, browser::display_name(&dest));
                             this.push_undo(vec![receipt.clone()], label);
                         }
-                        this.selected = normalized(receipt.destination);
+                        let selected = normalized(receipt.destination);
+                        if selected.as_ref().and_then(|p| p.parent()) == Some(this.pane_path(this.active_side()).as_path()) {
+                            this.selected = selected;
+                            this.marked.clear();
+                            this.anchor = this.selected.clone();
+                        }
                     }
                     Err(error) => this.status = format!("Не удалось создать {what}: {error}"),
                 }
