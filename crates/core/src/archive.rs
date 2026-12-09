@@ -326,6 +326,10 @@ fn extract_unguarded(archive: &Path, selected: &[String], target: &Path,
     };
     // Estimate decoding work: ZIP can skip unselected entries; solid 7z cannot.
     let metadata = items(archive)?;
+    if whole.is_some() && metadata.iter().any(|item| item.name.is_empty()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            "Архив содержит недопустимые имена. Извлеките безопасные файлы выборочно."));
+    }
     if metadata.len() > MAX_ENTRIES { return Err(limit_error()); }
     let solid = is_7z(archive);
     let mut total = 0u64;
@@ -409,7 +413,8 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    fn sample_zip(path: &Path) {
+    fn sample_zip(path: &Path) { sample_zip_with_invalid(path, true); }
+    fn sample_zip_with_invalid(path: &Path, invalid: bool) {
         let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
         let options = zip::write::SimpleFileOptions::default();
         zip.start_file("Чертежи/Лист 1.dwg", options).unwrap();
@@ -418,8 +423,10 @@ mod tests {
         zip.write_all(b"pdf").unwrap();
         zip.start_file("Записка.docx", options).unwrap();
         zip.write_all(b"docx!").unwrap();
-        zip.start_file("../escape.txt", options).unwrap();
-        zip.write_all(b"no").unwrap();
+        if invalid {
+            zip.start_file("../escape.txt", options).unwrap();
+            zip.write_all(b"no").unwrap();
+        }
         zip.finish().unwrap();
     }
 
@@ -558,10 +565,19 @@ mod tests {
     }
 
     #[test]
-    fn whole_archive_is_published_as_one_numbered_folder() {
+    fn whole_archive_with_unsafe_name_is_not_silently_published() {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("test.zip");
         sample_zip(&archive);
+        assert_eq!(extract_archive_to_folder(&archive, dir.path(), &CopyControl::default()).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn whole_archive_is_published_as_one_numbered_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("test.zip");
+        sample_zip_with_invalid(&archive, false);
         fs::create_dir(dir.path().join("test")).unwrap();
         let output = extract_archive_to_folder(&archive, dir.path(), &CopyControl::default()).unwrap();
         assert_eq!(output, dir.path().join("test (2)"));
