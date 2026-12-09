@@ -2280,7 +2280,8 @@ impl Explorer {
             if force { self.network.deferred_refresh.insert(folder); }
             return;
         }
-        let force = force || self.network.deferred_refresh.remove(&folder);
+        let deferred = self.network.deferred_refresh.remove(&folder);
+        let force = force || deferred;
         if force { self.forget_thumbs(&folder); }
         let Some(request) = self.dirs.begin(&folder, force) else { return };
         if network { self.network.listing_reads += 1; }
@@ -2315,7 +2316,7 @@ impl Explorer {
                     // Prefer the visible active directory before ancestor
                     // previews. Keep forced invalidations for hidden cached
                     // paths, but do not start stale preview reads.
-                    this.load_visible_directories(cx);
+                    if !this.search.active { this.load_visible_directories(cx); }
                     cx.notify();
                 }
             });

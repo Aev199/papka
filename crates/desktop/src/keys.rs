@@ -371,7 +371,7 @@ impl Explorer {
         let folder = self.pane_path(side);
         // A cached listing can predate changes while the folder was hidden.
         // Do not restore an actionable selection before the refresh returns.
-        if self.dirs.is_loading(&folder) { return; }
+        if self.dirs.is_loading(&folder) || self.network.deferred_refresh.contains(&folder) { return; }
         let Some((listing, order)) = self.folder_view(side, &folder) else {
             if self.dirs.errors.contains_key(&folder) { self.browser.active_pane_mut().discard_pending_view(); }
             return;
@@ -441,9 +441,10 @@ impl Explorer {
         self.confirm_recycle = None;
         self.context_menu = None;
         self.reveal_selected();
-        if changed && filemanager_core::path_utils::is_network_path(folder) {
+        let current = self.pane_path(side);
+        if changed && filemanager_core::path_utils::is_network_path(&current) {
             // Retry a previously offline destination on explicit entry.
-            self.load_directory(folder.to_path_buf(), true, cx);
+            self.load_directory(current, true, cx);
         }
         cx.notify();
     }

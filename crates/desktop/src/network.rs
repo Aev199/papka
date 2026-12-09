@@ -116,7 +116,9 @@ impl Explorer {
                         this.clear_filter=!this.filter.is_empty();
                         this.selected_history_event=None;this.confirm_recycle=None;this.context_menu=None;
                         this.close_search();
-                        this.status=format!("Открыта папка {}",this.pane_path(group).display());
+                        let folder=this.pane_path(group);
+                        this.load_directory(folder.clone(),true,cx);
+                        this.status=format!("Открыта папка {}",folder.display());
                     }
                     Err(error)=>this.status=format!("Не удалось открыть сетевую папку: {error}"),
                 }

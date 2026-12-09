@@ -217,8 +217,8 @@ impl Workspace {
     }
     pub fn tab_count(&self) -> usize { self.groups.iter().map(|g|g.tabs.len()).sum() }
     pub fn new_tab(&mut self, id: GroupId, path: impl AsRef<Path>) -> io::Result<()> {
-        let tab = Tab::new_location(path)?;
         if self.tab_count() >= MAX_TABS { return Err(invalid("Не больше ста вкладок")); }
+        let tab = Tab::new_location(path)?;
         let g = self.group_mut(id).ok_or_else(|| invalid("Панель закрыта"))?;
         let tab = tab.with_view(g.tabs[g.active_tab].view);
         g.active_tab += 1; g.tabs.insert(g.active_tab, tab); self.focus(id); self.check(); Ok(())
