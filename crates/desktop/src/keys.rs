@@ -1038,6 +1038,9 @@ impl Explorer {
     /// Search the subfolders for the filter's words; results replace the panes.
     pub(crate) fn start_full_search(&mut self, cx: &mut Context<Self>) {
         if self.search.query.trim().is_empty() { return; }
+        if !self.search.active {
+            self.search.clear_results();
+        }
         self.search.active = true;
         self.search.root = None;
         // The panes are hidden behind the results: their selection
@@ -1066,13 +1069,14 @@ impl Explorer {
     }
 
     fn move_search_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.search.current_rows() { return; }
         let count = self.search.hits.len();
         if count == 0 { return; }
         let next = match self.search.selected {
             Some(current) => (current as isize + delta).clamp(0, count as isize - 1) as usize,
             None => if delta < 0 { count - 1 } else { 0 },
         };
-        self.search.selected = Some(next);
+        self.search.select_row(next);
         self.search.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
         cx.notify();
     }

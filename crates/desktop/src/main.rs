@@ -880,8 +880,7 @@ impl Explorer {
         self.search.active = false;
         self.search.busy = false;
         self.search.root = None;
-        self.search.hits.clear();
-        self.search.selected = None;
+        self.search.clear_results();
     }
 
     fn add_tab(&mut self, cx: &mut Context<Self>) {

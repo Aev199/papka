@@ -18,3 +18,7 @@ ZIP/7z decoded output is staged on the destination volume. A whole archive publi
 In-memory snapshots travel with each tab's history entry, not a path-keyed global history. Store active-folder selection/anchor/marks, vertical offsets of visible columns and horizontal Miller offset, restore only against visible listing paths. History bounded to 64 entries per direction; selections over 4096 are not restored rather than partially restored. Offsets are best-effort after layout, only for matching view modes. Primary tab switch and pane focus capture/restore, new tabs start empty. Further review: all alternate tab/project routes, asynchronous scroll layout and search palette stability. No release request.
 
 Capture/restore now also covers tab close, reorder/move, split, pane close, and switching a project in/out of a pane. Workspace debug fingerprint deliberately omits presentation snapshots to avoid autosave churn. Scroll restoration and focus/selection behavior need Windows GUI verification. Search stability remains open.
+
+### Search stability
+
+Previous recursive-search rows stay visually present (dimmed) until a new batch or definitive empty result. Actions verify both generation and path; keyboard navigation is disabled for old rows. A matching selection can return by path as fresh batches arrive. At most two outstanding search walks per window; the latest generation waits for a free slot, canceled network I/O may still be blocked by the OS. Stop also cancels scheduled restarts. Manual Windows GUI verification remains necessary.

@@ -2359,7 +2359,7 @@ impl Explorer {
                 .child(format!("«{}» в папке «{}»", self.search.query.trim(), browser::display_name(&root))))
             .child(if busy {
                 text_button("search-stop", "Остановить", ButtonKind::Ghost)
-                    .on_click(cx.listener(|this, _, _, cx| { this.stop_search(); cx.notify(); }))
+                    .on_click(cx.listener(|this, _, _, cx| { this.cancel_search(); cx.notify(); }))
             } else {
                 text_button("search-again", "Искать снова", ButtonKind::Ghost)
                     .on_click(cx.listener(|this, _, _, cx| this.run_search(cx)))
@@ -2406,7 +2406,9 @@ impl Explorer {
             let root = this.search.root.clone().unwrap_or_default();
             range.map(|index| {
                 let hit = &this.search.hits[index];
-                let selected = this.search.selected == Some(index);
+                let generation = this.search.displayed_generation;
+                let current = this.search.current_rows();
+                let selected = current && this.search.selected == Some(index);
                 let folder = hit.path.parent().map(|parent| parent.strip_prefix(&root).unwrap_or(parent).display().to_string())
                     .filter(|relative| !relative.is_empty()).unwrap_or_else(|| "·".into());
                 let (icon_path, tint) = if hit.is_dir { ("fm/folder-fill.svg", FOLDER) }
@@ -2415,7 +2417,8 @@ impl Explorer {
                 let dim = if selected { SELECTION_TEXT } else { TEXT_DIM };
                 let reveal = hit.path.clone();
                 div().id(("search-hit", index)).group("hit").w_full().h(px(row_height())).px_2().flex().items_center().gap_2()
-                    .rounded(px(ui::CONTROL_RADIUS)).cursor_pointer().text_color(rgb(text))
+                    .rounded(px(ui::CONTROL_RADIUS)).opacity(if current {1.} else {0.45}).text_color(rgb(text))
+                    .when(current, |row| row.cursor_pointer())
                     .when(selected, |row| row.bg(rgb(SELECTED)))
                     .when(!selected, |row| row.hover(|style| style.bg(rgb(HOVER))))
                     .child(match this.system_icon(&hit.path).filter(|_| !hit.is_dir) {
@@ -2438,19 +2441,22 @@ impl Explorer {
                         .tooltip(|window, cx| Tooltip::new("Показать в папке").build(window, cx))
                         .on_click(cx.listener({ let reveal = reveal.clone(); move |this, _, _, cx| {
                             cx.stop_propagation();
+                            if !this.search.accepts_row(generation, index, &reveal) { return; }
                             this.reveal_search_hit(reveal.clone(), false, cx);
                         }})))
-                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    .on_click(cx.listener({ let reveal = reveal.clone(); move |this, event: &ClickEvent, _, cx| {
+                        if !this.search.accepts_row(generation, index, &reveal) { return; }
                         if this.is_double_click(event, &reveal) {
                             this.open_search_hit(index, cx);
                         } else {
-                            this.search.selected = Some(index);
+                            this.search.select_row(index);
                             this.status = format!("Выбрано: {}", reveal.display());
                             cx.notify();
                         }
-                    }))
+                    }}))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| {
-                        this.search.selected = Some(index);
+                        if !this.search.accepts_row(generation, index, &reveal) { return; }
+                        this.search.select_row(index);
                         cx.notify();
                     }))
             }).collect::<Vec<_>>()
