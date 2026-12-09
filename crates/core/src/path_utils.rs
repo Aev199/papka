@@ -84,13 +84,19 @@ pub fn network_path(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The portable test executable must never migrate or write the normal profile.
+/// This is a build-time property, not a user-supplied environment variable.
+pub const TEST_PROFILE: bool = option_env!("PAPKA_TEST_BUILD").is_some();
+
 /// The program's folder in the user profile, `%LOCALAPPDATA%\Papka`.
 pub fn app_data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
         .unwrap_or_else(std::env::temp_dir);
-    app_data_dir_in(&base)
+    if TEST_PROFILE { test_data_dir_in(&base) } else { app_data_dir_in(&base) }
 }
+
+fn test_data_dir_in(base: &Path) -> PathBuf { base.join("Papka-Test") }
 
 /// Settings saved under the earlier name `Filemanager` move to `Papka` on
 /// first use. While an older copy keeps that folder open, it stays in use.
@@ -296,6 +302,20 @@ pub(crate) fn same_place(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn test_profile_never_migrates_normal_or_legacy_settings() {
+        let base = tempfile::tempdir().unwrap();
+        for folder in ["Papka", "Filemanager"] {
+            fs::create_dir(base.path().join(folder)).unwrap();
+            fs::write(base.path().join(folder).join("workspaces.sqlite3"), folder).unwrap();
+        }
+        assert_eq!(test_data_dir_in(base.path()), base.path().join("Papka-Test"));
+        assert!(!test_data_dir_in(base.path()).exists());
+        for folder in ["Papka", "Filemanager"] {
+            assert_eq!(fs::read_to_string(base.path().join(folder).join("workspaces.sqlite3")).unwrap(), folder);
+        }
+    }
+
     #[test]
     fn settings_move_from_the_old_name() {
         let base = tempfile::tempdir().unwrap();

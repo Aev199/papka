@@ -76,26 +76,29 @@ fn current_exe() -> std::io::Result<PathBuf> {
 /// Only stamped Windows builds update themselves: a dev build is always "older".
 pub(crate) fn can_self_update() -> bool {
     cfg!(windows) && option_env!("PAPKA_VERSION").is_some()
+        && !filemanager_core::path_utils::TEST_PROFILE
 }
 
 impl Updates {
     pub(crate) fn load(store: Option<&filemanager_core::workspace::WorkspaceStore>) -> Updates {
         let value = |key| store.and_then(|store| store.value(key).ok().flatten());
         // Leftover from an install that stopped half way.
-        if let Ok(exe) = current_exe() {
-            let stem = exe.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
-            let _ = std::fs::remove_file(exe.with_file_name(format!("{stem}.new.exe")));
+        if !filemanager_core::path_utils::TEST_PROFILE {
+            if let Ok(exe) = current_exe() {
+                let stem = exe.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+                let _ = std::fs::remove_file(exe.with_file_name(format!("{stem}.new.exe")));
+            }
         }
         Updates {
             channel: value(CHANNEL_KEY).map_or(Channel::Stable, |key| Channel::from_key(&key)),
-            auto: value(AUTO_KEY).is_none_or(|flag| flag != "0"),
+            auto: !filemanager_core::path_utils::TEST_PROFILE && value(AUTO_KEY).is_none_or(|flag| flag != "0"),
             skipped: value(SKIPPED_KEY),
             ..Updates::default()
         }
     }
 
     pub(crate) fn previous_exists() -> bool {
-        current_exe().is_ok_and(|exe| update::previous_path(&exe).exists())
+        !filemanager_core::path_utils::TEST_PROFILE && current_exe().is_ok_and(|exe| update::previous_path(&exe).exists())
     }
 }
 
@@ -133,6 +136,10 @@ impl Explorer {
     /// Looks in Downloads (a file the browser fetched) and — when
     /// `online` — on GitHub itself.
     fn check_updates_from(&mut self, manual: bool, online: bool, cx: &mut Context<Self>) {
+        if filemanager_core::path_utils::TEST_PROFILE {
+            if manual { self.updates.note = Some("Самообновление отключено в тестовой сборке".into()); cx.notify(); }
+            return;
+        }
         match &self.updates.phase {
             Phase::Checking | Phase::Downloading { .. } => return,
             // Installed (or rolled back) but not restarted yet: this process
@@ -282,6 +289,7 @@ impl Explorer {
     }
 
     pub(crate) fn download_update(&mut self, cx: &mut Context<Self>) {
+        if filemanager_core::path_utils::TEST_PROFILE { return; }
         let found = match &self.updates.phase {
             Phase::Available(found) => found.clone(),
             Phase::Failed(_) => match self.updates.offered.clone() { Some(found) => found, None => return },
@@ -355,6 +363,7 @@ impl Explorer {
     }
 
     pub(crate) fn rollback_update(&mut self, cx: &mut Context<Self>) {
+        if filemanager_core::path_utils::TEST_PROFILE { return; }
         match current_exe().and_then(|exe| update::rollback(&exe)) {
             Ok(()) => {
                 self.updates.phase = Phase::RolledBack;
@@ -372,6 +381,7 @@ impl Explorer {
             // progress or an installed update is left alone.
             self.updates.phase = Phase::Idle;
         }
+        let auto = auto && !filemanager_core::path_utils::TEST_PROFILE;
         self.updates.auto = auto;
         self.updates.channel = channel;
         self.remember(AUTO_KEY, if auto { "1" } else { "0" });

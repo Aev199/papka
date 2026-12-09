@@ -3,15 +3,17 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/app/icon.ico");
     println!("cargo:rerun-if-env-changed=PAPKA_VERSION");
+    println!("cargo:rerun-if-env-changed=PAPKA_TEST_BUILD");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    let test = std::env::var_os("PAPKA_TEST_BUILD").is_some();
     let mut resource = winresource::WindowsResource::new();
     resource
         .set_icon("assets/app/icon.ico")
-        .set("ProductName", "Papka")
-        .set("FileDescription", "Papka — файловый менеджер")
-        .set("OriginalFilename", "Papka.exe")
+        .set("ProductName", if test { "Papka Test" } else { "Papka" })
+        .set("FileDescription", if test { "Papka — тестовая сборка" } else { "Papka — файловый менеджер" })
+        .set("OriginalFilename", if test { "Papka-Test.exe" } else { "Papka.exe" })
         .set_language(0x0419);
     // The CI build number goes into the file's properties: a Papka.exe
     // downloaded in a browser is recognised as a newer version by it.

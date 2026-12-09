@@ -966,7 +966,8 @@ impl Explorer {
                 .child(div().flex().items_center().gap_2()
                     .child(img("app/icon.png").size(px(28.)))
                     .child(div().text_size(px(ui::DIALOG_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(TEXT))
-                        .child(format!("Papka {}", crate::updates::VERSION)))
+                        .child(format!("Papka {}{}", crate::updates::VERSION,
+                            if filemanager_core::path_utils::TEST_PROFILE { " · тест" } else { "" })))
                     .when(!crate::updates::COMMIT.is_empty(), |row| row.child(div().text_color(rgb(TEXT_DIM)).child(crate::updates::COMMIT))))
                 .child(div().child("Файловый менеджер для проектных папок: колонки и списки, \
                     панели с вкладками, проекты, журнал изменений файлов без хранения их содержимого."))
@@ -977,6 +978,8 @@ impl Explorer {
                         .child("Евдокимов Александр")
                         .on_click(|_,_,cx| cx.open_url("https://t.me/aevd19"))))
                 .child(div().text_color(rgb(TEXT_DIM)).child(format!("Настройки и журналы: {data}")))
+                .when(filemanager_core::path_utils::TEST_PROFILE, |panel| panel.child(div().text_color(rgb(TEXT_MUTED))
+                    .child("Изолированный профиль. Самообновление отключено. Файловые операции выполняются с реальными файлами.")))
                 .child(div().pt_1().flex().flex_wrap().gap_1()
                     .child(text_button("about-tour", "Основные приёмы", ButtonKind::Ghost)
                         .on_click(cx.listener(|this,_,_,cx| {this.about_open=false;this.open_tour(cx);})))

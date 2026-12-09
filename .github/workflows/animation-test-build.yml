@@ -14,6 +14,8 @@ jobs:
     name: Build portable Windows test executable
     runs-on: windows-latest
     timeout-minutes: 40
+    env:
+      PAPKA_TEST_BUILD: '1'
     defaults:
       run:
         shell: pwsh
@@ -39,10 +41,11 @@ jobs:
       - name: Package executable and SHA256
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/release/filemanager-desktop.exe" "dist/Papka.exe"
-          $sha = (Get-FileHash "dist/Papka.exe" -Algorithm SHA256).Hash
-          Set-Content -Path "dist/SHA256.txt" -Value "$sha  Papka.exe"
-          Set-Content -Path "dist/BUILD.txt" -Value "Animation test build; commit $(git rev-parse HEAD); not an update-channel release."
+          Copy-Item "target/x86_64-pc-windows-msvc/release/filemanager-desktop.exe" "dist/Papka-Test.exe"
+          $sha = (Get-FileHash "dist/Papka-Test.exe" -Algorithm SHA256).Hash
+          Set-Content -Path "dist/SHA256.txt" -Value "$sha  Papka-Test.exe"
+          Copy-Item "docs/SMOKE_TEST.md" "dist/SMOKE_TEST.md"
+          Set-Content -Path "dist/BUILD.txt" -Value "Isolated test build; commit $(git rev-parse HEAD); not an update-channel release. Profile: %LOCALAPPDATA%\Papka-Test. Auto-update disabled."
       - uses: actions/upload-artifact@v4
         with:
           name: Papka-animation-test-win64-${{ github.run_number }}
