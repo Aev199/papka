@@ -214,6 +214,15 @@ pub(crate) fn small_icon(path: &'static str, color: u32) -> gpui::Svg {
     svg().path(path).flex_none().size(px(ui::SMALL_ICON_SIZE)).text_color(rgb(color))
 }
 
+fn loading_indicator(glyph: gpui::Svg, id: &'static str, period: Duration) -> AnyElement {
+    if !crate::theme::animations() {
+        return glyph.into_any_element();
+    }
+    glyph.with_animation(id, Animation::new(period).repeat(), |svg, delta| {
+        svg.with_transformation(gpui::Transformation::rotate(gpui::percentage(delta)))
+    }).into_any_element()
+}
+
 /// The one quiet "you are here" sign, as in Windows 11: a short accent bar
 /// on the left of the current row (place, command, setting). The row must
 /// be `relative()`.
@@ -1897,8 +1906,10 @@ impl Explorer {
                 return column.child(
                     div().flex_1().flex().flex_col().items_center().justify_center().gap_2()
                         .text_color(rgb(TEXT_DIM)).text_size(px(ui::SECONDARY_TEXT))
-                        .child(icon("fm/folder-fill.svg", BORDER_STRONG))
-                        .child(if listing.entries.is_empty() {
+                        .child(if listing.truncated { icon("fm/alert.svg", WARNING) } else { icon("fm/folder-fill.svg", BORDER_STRONG) })
+                        .child(if listing.truncated {
+                            "Не удалось показать содержимое. Папка прочитана не полностью".to_string()
+                        } else if listing.entries.is_empty() {
                             "Папка пуста".to_string()
                         } else if let Some(kind) = self.kinds.get(side) {
                             format!("Нет файлов «{}» — фильтр «Тип» внизу", kind.name())
@@ -2071,11 +2082,7 @@ impl Explorer {
         } else {
             column = column.child(
                 div().p_4().flex().items_center().gap_2().text_color(rgb(TEXT_DIM)).text_size(px(ui::SECONDARY_TEXT))
-                    .child(icon("fm/loader.svg", TEXT_DIM).with_animation(
-                        "loading-spinner",
-                        Animation::new(Duration::from_millis(900)).repeat(),
-                        |svg, delta| svg.with_transformation(gpui::Transformation::rotate(gpui::percentage(delta))),
-                    ))
+                    .child(loading_indicator(icon("fm/loader.svg", TEXT_DIM), "loading-spinner", Duration::from_millis(900)))
                     .child("Загрузка…")
             );
         }
@@ -2492,9 +2499,7 @@ impl Explorer {
             .child(div().id("search-help").ml_1().child(small_icon("fm/help.svg", TEXT_DIM))
                 .tooltip(|window, cx| Tooltip::new(SYNTAX_HINT).build(window, cx)));
         let summary = div().flex().items_center().gap_2().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM))
-            .when(busy, |row| row.child(small_icon("fm/loader.svg", ACCENT)
-                .with_animation("search-spin", Animation::new(Duration::from_secs(1)).repeat(),
-                    |icon, delta| icon.with_transformation(gpui::Transformation::rotate(gpui::percentage(delta))))))
+            .when(busy, |row| row.child(loading_indicator(small_icon("fm/loader.svg", ACCENT), "search-spin", Duration::from_secs(1))))
             .child(self.search_summary());
         let header = div().flex_none().px_3().py_2().flex().flex_col().gap_2().border_b_1().border_color(rgb(BORDER))
             .child(title).child(filters).child(summary);
