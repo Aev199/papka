@@ -147,8 +147,8 @@ fn spatial_ghost(ghost: crate::spatial_motion::Ghost,selected:bool) -> Div {
     let tile=r.size.y>48.;
     let item=div().absolute().left(px(r.origin.x)).top(px(r.origin.y))
         .w(px(r.size.x)).h(px(r.size.y)).opacity(ghost.alpha).overflow_hidden()
-        .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(if selected{if tile{ACCENT_SOFT}else{SELECTED}}else{SURFACE}))
-        .text_color(rgb(if selected&&!tile{SELECTION_TEXT}else{TEXT})).px_2().flex().items_center().gap_1();
+        .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(if selected{ACCENT_SOFT}else{SURFACE}))
+        .text_color(rgb(TEXT)).px_2().flex().items_center().gap_1();
     if tile {
         item.flex_col().justify_center().child(svg().path(glyph).size(px((r.size.y*0.35).clamp(16.,48.))).text_color(rgb(tint)))
             .child(div().w_full().text_center().truncate().text_size(px(ui::SECONDARY_TEXT)).child(name))
@@ -337,10 +337,20 @@ fn entry_icon(entry: &Entry) -> (&'static str, u32) {
 impl Explorer {
     // ---------------------------------------------------------------- tabs
 
+    fn pane_tab_titles(&self, group: GroupId) -> Vec<String> {
+        let current = self.browser.group(group).unwrap();
+        let mut paths: Vec<_> = current.tabs.iter().map(|tab| tab.pane.path.clone()).collect();
+        paths.extend(self.browser.groups.iter().filter(|peer| peer.id != group)
+            .map(|peer| peer.tabs[peer.active_tab].pane.path.clone()));
+        let mut titles = tab_titles(&paths);
+        titles.truncate(current.tabs.len());
+        titles
+    }
+
     fn tab_strip(&mut self, group: GroupId, cx: &mut Context<Self>) -> AnyElement {
         let tabs = self.browser.group(group).unwrap().tabs.clone();
         let active_index = self.browser.group(group).unwrap().active_tab;
-        let titles = tab_titles(&tabs.iter().map(|t|t.pane.path.clone()).collect::<Vec<_>>());
+        let titles = self.pane_tab_titles(group);
         let scroll = self.tab_scroll.entry(group).or_default().clone();
         let reveal = (active_index,tabs.len());
         if self.tab_reveal.get(&group) != Some(&reveal) {
@@ -416,7 +426,7 @@ impl Explorer {
                 // A new tab widens into its place.
                 .when_some(opening,|tab,open|tab.min_w(px(96.*open)).max_w(px(200.*open)).overflow_hidden().opacity(open))
                 .when(active,|row|row.bg(rgb(SURFACE)).text_color(rgb(if focused {TEXT} else {TEXT_MUTED})))
-                .when(active && focused && line.is_none(),|row|row.child(div().absolute().bottom_0().left(px(10.)).right(px(10.)).h(px(2.))
+                .when(active && focused && line.is_none(),|row|row.child(div().absolute().top_0().left(px(10.)).right(px(10.)).h(px(2.))
                     .rounded(px(1.)).bg(rgb(ACCENT))))
                 .when(!active,|row|row.text_color(rgb(TEXT_MUTED)).hover(|style|style.bg(rgb(HOVER)).text_color(rgb(TEXT))))
                 .tooltip(move |window,cx|Tooltip::new(tip.clone()).build(window,cx))
@@ -454,7 +464,7 @@ impl Explorer {
                 .rounded_t(px(4.)).bg(crate::theme::accent_alpha(0x18)).border_1().border_color(rgb(ACCENT)));
         }
         if let Some((x, width)) = line {
-            strip = strip.relative().child(div().absolute().bottom_0().left(px(x)).w(px(width)).h(px(2.)).rounded(px(1.)).bg(rgb(ACCENT)));
+            strip = strip.relative().child(div().absolute().top_0().left(px(x)).w(px(width)).h(px(2.)).rounded(px(1.)).bg(rgb(ACCENT)));
         }
         // A project lives in this pane: its name leads the tab strip.
         let project = self.browser.group(group).and_then(|g|g.project.as_ref()).map(|p|p.name.clone());
@@ -1071,7 +1081,7 @@ impl Explorer {
                 // rest of the bar belongs to the bar and opens the path input.
                 div().id(("crumb", index)).relative().overflow_hidden()
                     .children(item_overlays(None, self.spring_fill(&crate::spring::SpringTarget::Folder(side, target.clone()))))
-                    .when(last,|crumb|crumb.min_w_0())
+                    .when(last,|crumb|crumb.min_w_0().font_weight(gpui::FontWeight::SEMIBOLD))
                     .when(!last,|crumb|crumb.flex_none()).max_w(px(220.)).truncate().px_1p5().py_0p5()
                     .rounded_sm().cursor_pointer()
                     .text_color(rgb(if last { TEXT } else { TEXT_MUTED }))
@@ -1162,7 +1172,7 @@ impl Explorer {
         let focused = side == self.browser.active || self.browser.leaves().len() < 2;
         div().w_full().h(px(ui::NAV_BAR_HEIGHT)).flex_none().flex().items_center().gap_1().px_2()
             .bg(rgb(SURFACE)).border_b_1().border_color(rgb(BORDER))
-            .when(!focused, |row| row.opacity(0.6))
+            .when(!focused, |row| row.bg(rgb(PANEL)))
             .child(icon_button("back", "fm/arrow-left.svg", "Назад (Alt+←)", false, can_back)
                 .on_click(cx.listener(move |this, _, _, cx| {this.focus_group(side,cx);this.go_back(false,cx);})))
             .child(icon_button("forward", "fm/arrow-right.svg", "Вперёд (Alt+→)", false, can_forward)
@@ -1666,9 +1676,9 @@ impl Explorer {
                                 else{file_icon(row.path.extension().and_then(|v|v.to_str()))};
                             div().absolute().left_0().right_0().top(px(row.top)).h(px(row.height))
                                 .px_2().flex().items_center().gap_2().overflow_hidden()
-                                .when(row.selected,|item|item.bg(rgb(SELECTED)))
-                                .text_color(rgb(if row.selected{SELECTION_TEXT}else{TEXT}))
-                                .child(icon(glyph,if row.selected{SELECTION_TEXT}else{tint}))
+                                .when(row.selected,|item|item.bg(rgb(ACCENT_SOFT)))
+                                .text_color(rgb(TEXT))
+                                .child(icon(glyph,tint))
                                 .child(div().min_w_0().truncate().text_size(px(ui::BODY_TEXT)).child(row.name))
                         })))
                 }))
@@ -1793,8 +1803,8 @@ impl Explorer {
         let grips = (0..4).map(|index| {
             let x = LIST_LEFT + dividers[index] + LIST_GAP * index as f32 + LIST_GAP / 2.;
             div().id(("list-resize", index)).absolute().top_0().bottom_0().left(px(x - grip)).w(px(grip * 2.))
-                .cursor_col_resize().flex().justify_center()
-                .child(div().w(px(1.)).h_full().bg(rgb(BORDER)))
+                .cursor_col_resize().flex().items_center().justify_center()
+                .child(div().w(px(1.)).h(px(12.)).bg(rgb(BORDER)))
                 .hover(|style| style.bg(rgb(HOVER)))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
@@ -2110,11 +2120,12 @@ impl Explorer {
         let mut tile = div().id(SharedString::from(format!("tile-{}", path.display())))
             .w(px(morph.as_ref().map_or(tile_w,|m|m.size.x))).h(px(morph.as_ref().map_or(tile_h,|m|m.size.y))).flex_none().p_1().flex().flex_col().items_center().gap_1()
             .rounded(px(ui::CONTROL_RADIUS)).cursor_pointer().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(if entry.hidden { TEXT_MUTED } else { TEXT }))
-            .when(selected && plate.is_none(), |tile| tile.bg(rgb(if focused_pane { ACCENT_SOFT } else { HOVER })))
+            .when(selected && plate.is_none(), |tile| tile.bg(rgb(if focused_pane { ACCENT_SOFT } else { PRESSED })))
             .when(!selected && right_target, |tile| tile.bg(rgb(ACCENT_SOFT)))
             .when(!selected && !right_target, |tile| tile.hover(|style| style.bg(rgb(HOVER))))
             .relative().overflow_hidden()
             .when_some(plate_part,|tile,(x,y,w,h)|tile.child(div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).rounded(px(ui::CONTROL_RADIUS)).bg(rgb(ACCENT_SOFT))))
+            .when(selected && focused_pane, |tile| tile.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(rgb(ACCENT))))
             .on_prepaint(track_landing(self.manual_drag.landings.clone(),side,folder.to_path_buf(),path.clone()))
             .children(item_overlays(self.motion.flash_of(&path),
                 is_dir.then(|| self.spring_fill(&crate::spring::SpringTarget::Folder(side, path.clone()))).flatten()))
@@ -2222,27 +2233,26 @@ impl Explorer {
         });
         let selected_bg = selected && plate.is_none();
         let ink = plate.map_or(if selected { 1. } else { 0. }, |(at, _)| crate::motion::plate_ink(at, position));
-        let ink_color = |normal| crate::palette::mix(themed(normal), themed(SELECTION_TEXT), ink);
         let (icon_path, tint) = entry_icon(entry);
         let stack = self.stack_role(side, folder, &path).or_else(||self.motion.rows.get(&(side,folder.to_path_buf())).and_then(|m|m.roles.get(&path).cloned()));
         let bg = if selected_bg && focused_pane {
-            Some(SELECTED)
+            Some(ACCENT_SOFT)
         } else if selected_bg {
-            Some(INACTIVE_SELECTED)
+            Some(PRESSED)
         } else if on_trail {
-            Some(TRAIL)
+            Some(HOVER)
         } else {
             None
         };
         let base = if striped { STRIPE } else { SURFACE };
         let right_target = is_dir && self.right_drag.as_ref().and_then(|drag| drag.target.as_ref()) == Some(&path);
         let bg = if right_target && !selected { Some(ACCENT_SOFT) } else { bg };
-        let text = ink_color(if entry.hidden { TEXT_MUTED } else { TEXT });
-        let metadata_text = ink_color(TEXT_MUTED);
-        let tint = ink_color(tint);
+        let text = themed(if entry.hidden { TEXT_MUTED } else { TEXT });
+        let metadata_text = themed(TEXT_MUTED);
+        let tint = themed(tint);
         let mut row = div().id(SharedString::from(format!("row-{}", path.display())))
             .w_full().h(px(morph.as_ref().map_or(row_height(),|m|m.size.y))).pl(px(6.)).pr_2().flex().items_center().gap_2()
-            .border_l_2().border_color(rgb(bg.unwrap_or(base)))
+            .border_l_2().border_color(rgb(if selected_bg && focused_pane { ACCENT } else if on_trail && !selected_bg { ACTIVE_PANE } else { bg.unwrap_or(base) }))
             .text_size(px(ui::BODY_TEXT)).text_color(rgb(text)).cursor_pointer()
             .when_some(bg, |this, bg| this.bg(rgb(bg)))
             .when(bg.is_none() && striped, |this| this.bg(rgb(STRIPE)))
@@ -2250,7 +2260,7 @@ impl Explorer {
             .relative()
             .on_prepaint(track_landing(self.manual_drag.landings.clone(),side,folder.to_path_buf(),path.clone()))
             .when_some(plate_part, |row, (top, height)| row.child(div().absolute().left_0().w_full()
-                .top(px(top * row_height())).h(px(height * row_height())).bg(rgb(SELECTED))))
+                .top(px(top * row_height())).h(px(height * row_height())).border_l_2().border_color(rgb(ACCENT)).bg(rgb(ACCENT_SOFT))))
             .children(item_overlays(self.motion.flash_of(&path),
                 is_dir.then(|| self.spring_fill(&crate::spring::SpringTarget::Folder(side, path.clone()))).flatten()))
             .when_some(self.manual_drag.strength(side,folder,&path), |item,(committed,strength)| {
@@ -2282,7 +2292,7 @@ impl Explorer {
                             // A halo in the row's colour keeps the star apart from the folder.
                             .child(svg().absolute().inset_0().path("fm/star-fill.svg").size(px(12.)).text_color(rgb(behind)))
                             .child(svg().absolute().top(px(2.)).left(px(2.)).path(if favorite { "fm/star-fill.svg" } else { "fm/star.svg" }).size(px(8.))
-                                .text_color(gpui::rgb(if favorite { themed(FAVORITE) } else { ink_color(TEXT_MUTED) })))
+                                .text_color(gpui::rgb(if favorite { themed(FAVORITE) } else { themed(TEXT_MUTED) })))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.toggle_favorite(&target, cx); })))
                         .into_any_element()
@@ -2305,7 +2315,7 @@ impl Explorer {
                 .child(Input::new(&self.rename_input).xsmall().h(px(20.)).w_full().text_size(px(ui::BODY_TEXT))))
         } else {
             let badge = |text: String| div().flex_none().px_1p5().rounded_sm().text_size(px(ui::CAPTION_TEXT))
-                .bg(rgb(crate::palette::mix(themed(ACCENT_SOFT), themed(SELECTED_BORDER), ink))).text_color(rgb(ink_color(TEXT_MUTED)))
+                .bg(rgb(crate::palette::mix(themed(ACCENT_SOFT), themed(BORDER), ink))).text_color(rgb(themed(TEXT_MUTED)))
                 .child(text);
             let mut label = div().min_w_0().truncate()
                 .on_prepaint(track_shared_label(self.motion.spatial.get(&side).filter(|_|folder==self.pane_path(side)).cloned(),path.clone()))
@@ -2334,8 +2344,8 @@ impl Explorer {
                         .tooltip(move |window, cx| Tooltip::new(if expanded { "Скрыть прежние версии" } else { "Показать прежние версии" }).build(window, cx))
                         .child(badge(format!("{label} +{others}")))
                         .child(match self.motion.rows.get(&(side,folder.to_path_buf())).and_then(|m|m.openness(&key,std::time::Instant::now())) {
-                            Some(open)=>small_icon("fm/chevron-right.svg",ink_color(TEXT_DIM)).with_transformation(gpui::Transformation::rotate(gpui::radians(open*std::f32::consts::FRAC_PI_2))).into_any_element(),
-                            None=>crate::disclosure_motion::chevron(SharedString::from(format!("stack-turn-{}",path.display())).into(),expanded,small_icon("fm/chevron-right.svg",ink_color(TEXT_DIM))).into_any_element(),
+                            Some(open)=>small_icon("fm/chevron-right.svg",themed(TEXT_DIM)).with_transformation(gpui::Transformation::rotate(gpui::radians(open*std::f32::consts::FRAC_PI_2))).into_any_element(),
+                            None=>crate::disclosure_motion::chevron(SharedString::from(format!("stack-turn-{}",path.display())).into(),expanded,small_icon("fm/chevron-right.svg",themed(TEXT_DIM))).into_any_element(),
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2355,7 +2365,7 @@ impl Explorer {
                     if list_mode {
                         name.child(div().flex_none().flex().items_center().gap_1()
                             .text_size(px(ui::CAPTION_TEXT))
-                            .text_color(gpui::rgb(crate::palette::mix(color, themed(SELECTION_TEXT), ink)))
+                            .text_color(gpui::rgb(crate::palette::mix(color, themed(TEXT), ink)))
                             .child(dot).child(label.name()))
                     } else {
                         name.child(dot)
@@ -2378,7 +2388,7 @@ impl Explorer {
                     .child(div().min_w_0().truncate()
                         .child(if is_dir { self.folder_size_label(&entry.path) } else { format_size(entry.size) })));
         } else if is_dir {
-            row = row.child(small_icon("fm/chevron-right.svg", ink_color(TEXT_DIM)));
+            row = row.child(small_icon("fm/chevron-right.svg", themed(TEXT_DIM)));
         }
         }
         if is_dir {
@@ -3043,18 +3053,29 @@ impl Explorer {
                 div().id("status-message").flex_1().min_w_0().truncate().text_color(rgb(TEXT_DIM))
                     .child(status.clone()).tooltip(move|window,cx|Tooltip::new(status.clone()).build(window,cx))
             });
-        if self.transfers.copying {
+        let transfer_status = (self.transfers.copying && self.transfers.live.is_some()).then(|| {
+            let caption = if self.transfers.all_paused() {
+                "Передача на паузе".to_string()
+            } else if let Some(fraction) = self.transfers.fraction {
+                format!("Передача · {:.0}%", (fraction.clamp(0., 1.) * 100.).floor())
+            } else {
+                "Подготовка передачи…".to_string()
+            };
+            div().id("transfer-status").flex_none().px_2().rounded_sm()
+                .cursor_pointer().text_color(rgb(ACCENT)).hover(|style| style.bg(rgb(HOVER)))
+                .relative().child(if compact { "Передачи".to_string() } else { caption.clone() })
+                .when_some(self.motion.bar().filter(|_| self.transfers.fraction.is_some()), |chip, progress| {
+                    chip.child(div().absolute().bottom_0().left_0().h(px(2.)).w(gpui::relative(progress.clamp(0., 1.))).bg(rgb(ACCENT)))
+                })
+                .tooltip(move |window, cx| Tooltip::new(format!("{caption} · Показать или свернуть")).build(window, cx))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.transfers.panel_hidden = !this.transfers.panel_hidden;
+                    cx.notify();
+                }))
+        });
+        if self.transfers.copying && (self.transfers.live.is_none() || self.transfers.running.len() > 1 && self.transfers.panel_hidden) {
             let paused = self.transfers.all_paused();
-            // A capsule like Finder's: fills as the copy goes, dims on pause.
-            if let Some(fraction) = self.transfers.fraction {
-                bar = bar.child(div().flex_none().flex().items_center().gap_2()
-                    .child(div().w(px(if compact {64.}else{140.})).h(px(6.)).rounded_full().bg(rgb(BORDER)).overflow_hidden()
-                        .child(div().h_full().rounded_full().bg(rgb(if paused { TEXT_DIM } else { ACCENT }))
-                            .w(gpui::relative(self.motion.bar().unwrap_or(fraction.clamp(0.0, 1.0) as f32)))))
-                    .child(div().w(px(32.)).text_color(rgb(TEXT_MUTED)).child(format!("{}%", (fraction * 100.0).floor() as u32))));
-            }
-            // With the transfer panel open its own buttons do this.
-            if self.transfers.panel_hidden || self.transfers.live.is_none() { bar = bar.child(
+            bar = bar.child(
                 div().id("pause-copy").px_2().rounded_sm().cursor_pointer().text_color(rgb(TEXT))
                     .hover(|style| style.bg(rgb(HOVER)))
                     .child(if self.transfers.running.len()>1 {if paused {"Продолжить все"}else{"Пауза всех"}}else{if paused {"Продолжить"}else{"Пауза"}})
@@ -3064,8 +3085,8 @@ impl Explorer {
                     .hover(|style| style.bg(rgb(HOVER)))
                     .child(if self.transfers.running.len()>1 {"Отменить все"}else{"Отменить передачу"})
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_copy(cx)))
-            ); }
-        } else if self.transfers.retry_count() > 0 && !self.transfers.panel_visible() {
+            );
+        } else if !self.transfers.copying && self.transfers.retry_count() > 0 && !self.transfers.panel_visible() {
             bar = bar.child(
                 div().id("retry-copy").px_2().rounded_sm().cursor_pointer().text_color(rgb(ACCENT))
                     .hover(|style| style.bg(rgb(HOVER)))
@@ -3074,7 +3095,7 @@ impl Explorer {
                     .on_click(cx.listener(|this, _, _, cx| this.retry_failed(cx)))
             );
         }
-        if self.transfers.panel_hidden && (self.transfers.live.is_some() || self.transfers.report.is_some()) {
+        if !self.transfers.copying && self.transfers.panel_hidden && (self.transfers.live.is_some() || self.transfers.report.is_some()) {
             bar = bar.child(div().id("transfer-unfold").px_2().rounded_sm().cursor_pointer().text_color(rgb(ACCENT))
                 .hover(|style| style.bg(rgb(HOVER)))
                 .child("Окно переноса")
@@ -3097,7 +3118,7 @@ impl Explorer {
         }
         // Commands stay pinned; only the information lane can overflow.
         div().w_full().h(px(ui::STATUS_BAR_HEIGHT)).flex_none().px_1().flex().items_center().gap_1()
-            .bg(rgb(WINDOW)).border_t_1().border_color(rgb(BORDER)).child(bar)
+            .bg(rgb(WINDOW)).border_t_1().border_color(rgb(BORDER)).child(bar).children(transfer_status)
             .child(div().flex_none().flex().items_center().gap_0p5()
             .child(bar_button("bar-new-folder", "fm/folder-plus.svg", "Новая папка (Ctrl+Shift+N)", false)
                 .on_click(cx.listener(|this, _, window, cx| this.begin_new_folder(window, cx))))
@@ -3108,6 +3129,7 @@ impl Explorer {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_hidden_files(cx);
                 })))
+            .child(div().flex_none().mx_1().w(px(1.)).h(px(12.)).bg(rgb(BORDER)))
             .child(bar_button("bar-list", "fm/list.svg", "Список (Ctrl+1)", !self.miller(self.active_side()) && !self.thumbs_view(self.active_side()))
                 .on_click(cx.listener(|this, _, _, cx| this.set_view(false, false, cx))))
             .child(bar_button("bar-columns", "fm/columns.svg", "Колонки (Ctrl+2)", self.miller(self.active_side()))
@@ -3867,7 +3889,7 @@ impl Explorer {
                 let group=*group;
                 list=list.w(px(440.)).max_h(px(420.)).overflow_y_scroll();
                 if let Some(g)=self.browser.group(group) {
-                    let titles=tab_titles(&g.tabs.iter().map(|t|t.pane.path.clone()).collect::<Vec<_>>());
+                    let titles=self.pane_tab_titles(group);
                     for (index,tab) in g.tabs.iter().enumerate() {
                         list=list.child(div().id(("all-tab",index)).px_3().py_2().cursor_pointer().rounded_sm()
                             .hover(|style|style.bg(rgb(HOVER)))

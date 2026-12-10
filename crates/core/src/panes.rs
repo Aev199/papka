@@ -407,12 +407,20 @@ impl Workspace {
 
 pub fn tab_titles(paths: &[PathBuf]) -> Vec<String> {
     let names: Vec<_> = paths.iter().map(|p| display_name(p)).collect();
-    names.iter().enumerate().map(|(i,name)| {
-        // Only different folders with one name need the parent; two tabs
-        // of the same folder would just repeat it.
-        if names.iter().zip(paths).any(|(other, path)| other == name && path != &paths[i]) {
-            if let Some(parent) = paths[i].parent() { return format!("{name} · {}",display_name(parent)); }
-        } name.clone()
+    names.iter().enumerate().map(|(i, name)| {
+        let peers: Vec<_> = paths.iter().zip(&names)
+            .filter(|(path, other)| *other == name && *path != &paths[i])
+            .map(|(path, _)| path).collect();
+        if peers.is_empty() { return name.clone(); }
+        for (depth, ancestor) in paths[i].ancestors().enumerate().skip(1) {
+            let context = display_name(ancestor);
+            if !context.is_empty() && peers.iter().all(|peer| {
+                peer.ancestors().nth(depth).is_none_or(|other| display_name(other) != context)
+            }) {
+                return format!("{context} · {name}");
+            }
+        }
+        paths[i].display().to_string()
     }).collect()
 }
 
