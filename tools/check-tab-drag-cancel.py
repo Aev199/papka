@@ -11,7 +11,17 @@ prelude = "self.dock_hover=None;" + body.split("self.dock_hover=None;", 1)[1]
 with tempfile.TemporaryDirectory(prefix="filemanager-drag-cancel-") as folder:
     path = Path(folder)
     (path / "test.rs").write_text("""
-struct State { dock_hover: Option<()>, selection: usize }
+#[derive(Default)]
+struct Reorder { active: bool }
+impl Reorder { fn clear(&mut self) { self.active = false; } }
+#[derive(Default)]
+struct Motion { tab_reorder: Reorder }
+#[derive(Default)]
+struct Manual { pointer: Option<()>, transfer_modifier: bool }
+struct State {
+    dock_hover: Option<()>, selection: usize, motion: Motion, manual_drag: Manual,
+    file_drag: bool, spring: Option<()>,
+}
 struct Window;
 struct Context { active_drag: bool, notified: bool }
 impl Context {
@@ -27,11 +37,18 @@ impl State {
 }
 fn main() {
     for hover in [None, Some(())] {
-        let mut state = State { dock_hover: hover, selection: 7 };
+        let mut state = State {
+            dock_hover: hover, selection: 7, file_drag: true, spring: Some(()),
+            motion: Motion { tab_reorder: Reorder { active: true } },
+            manual_drag: Manual { pointer: Some(()), transfer_modifier: true },
+        };
         let mut cx = Context { active_drag: true, notified: false };
         state.escape(&mut Window, &mut cx);
         assert!(!cx.active_drag, "Escape must stop drag before mouse release can drop");
         assert!(state.dock_hover.is_none());
+        assert!(!state.motion.tab_reorder.active && !state.file_drag);
+        assert!(state.manual_drag.pointer.is_none() && !state.manual_drag.transfer_modifier);
+        assert!(state.spring.is_none());
         assert_eq!(state.selection, 7);
         assert!(cx.notified);
     }

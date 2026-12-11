@@ -95,6 +95,8 @@ pub(crate) struct Motion {
     opened_tab: Option<(GroupId, usize, Instant)>,
     /// A closed tab's place: its pane, position and width.
     closed_tab: Option<(GroupId, usize, f32, Instant)>,
+    /// Keep the next close button under the pointer until it leaves the strip.
+    pub(crate) close_slot: Option<(GroupId, usize, u64, f32)>,
     /// Tab widths drawn last, per pane: a closed tab narrows from its own.
     /// How many tabs each pane's strip had when last drawn: the layout the
     /// strip's scroll handle keeps is of those.
@@ -196,6 +198,7 @@ impl Motion {
     }
 
     pub(crate) fn tab_opened(&mut self, group: GroupId, index: usize) {
+        self.close_slot = None;
         if !crate::theme::animations() { return; }
         self.opened_tab = Some((group, index, Instant::now()));
         self.closed_tab = None;
@@ -204,7 +207,7 @@ impl Motion {
     /// The tab at `index` of `group`, `width` wide, was closed.
     pub(crate) fn tab_closed(&mut self, group: GroupId, index: usize, width: f32) {
         if !crate::theme::animations() { return; }
-        self.closed_tab = Some((group, index, width, Instant::now()));
+        self.closed_tab = self.close_slot.is_none().then(|| (group, index, width, Instant::now()));
         self.opened_tab = None;
     }
 
@@ -395,6 +398,19 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_close_holds_the_slot_but_keyboard_close_can_animate() {
+        let mut motion = Motion::default();
+        let id = GroupId(2);
+        motion.close_slot = Some((id, 1, 15, 144.));
+        motion.tab_closed(id, 1, 144.);
+        assert!(motion.tab_gap(id).is_none());
+        motion.tab_opened(id, 1);
+        assert!(motion.close_slot.is_none());
+        motion.tab_closed(id, 1, 144.);
+        if crate::theme::animations() { assert!(motion.closed_tab.is_some()); }
+    }
 
     #[test]
     fn a_flash_fades_out_and_ends() {

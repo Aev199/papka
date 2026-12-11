@@ -764,6 +764,12 @@ impl Explorer {
     }
 
     pub(crate) fn close_tab_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.close_tab_impl(index, false, cx);
+    }
+
+    pub(crate) fn close_tab_impl(&mut self, index: usize, pointer: bool, cx: &mut Context<Self>) {
+        let tabs = &self.browser.active_group().tabs;
+        if index >= tabs.len() || (tabs.len() == 1 && self.browser.groups.len() == 1) { return; }
         if self.browser.active_group().tabs.get(index).is_some_and(|tab|tab.pinned) {
             self.status = "Закреплённая вкладка не закрывается — сначала открепите её".into();
             self.context_menu = None;
@@ -799,6 +805,9 @@ impl Explorer {
             cx.notify();return;
         }
         let width = self.tab_scroll.get(&group).and_then(|scroll| scroll.bounds_for_item(index)).map_or(120., |tab| f32::from(tab.size.width));
+        self.motion.close_slot = self.browser.active_group().tabs.get(index + 1)
+            .filter(|next| pointer && !next.pinned && (96.0..=200.0).contains(&width))
+            .map(|next| (group, index, next.id(), width));
         self.motion.tab_closed(group, index, width);
         self.remember_navigation_view();
         self.browser.close_tab(self.browser.active, index);

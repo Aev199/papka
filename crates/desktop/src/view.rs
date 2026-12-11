@@ -359,9 +359,14 @@ impl Explorer {
         let active_index = self.browser.group(group).unwrap().active_tab;
         let titles = self.pane_tab_titles(group);
         let scroll = self.tab_scroll.entry(group).or_default().clone();
+        let keep = self.motion.close_slot.filter(|(owner, _, _, _)| *owner == group);
+        let hold = keep.filter(|(_, index, id, _)| tabs.get(*index).is_some_and(|tab| tab.id() == *id)
+            && self.motion.tab_reorder.target.is_none());
+        if keep.is_some() && hold.is_none() { self.motion.close_slot = None; }
         let reveal = (active_index,tabs.len());
         if self.tab_reveal.get(&group) != Some(&reveal) {
-            scroll.scroll_to_item(active_index); self.tab_reveal.insert(group,reveal);
+            if hold.is_none() { scroll.scroll_to_item(active_index); }
+            self.tab_reveal.insert(group,reveal);
         }
         let wheel = scroll.clone();
         let gap = self.motion.tab_gap(group);
@@ -385,6 +390,13 @@ impl Explorer {
             .id(SharedString::from(format!("tabs-{}",group.0)))
             .flex_1().min_w_0().h_full().flex().items_end().gap_1().px_1()
             .overflow_x_scroll().track_scroll(&scroll)
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if !*hovered && this.motion.close_slot.is_some_and(|(id, _, _, _)| id == group) {
+                    this.motion.close_slot = None;
+                    this.tab_reveal.remove(&group);
+                    cx.notify();
+                }
+            }))
             .on_scroll_wheel(move |event,window,cx| {
                 let delta=event.delta.pixel_delta(px(32.));
                 let x=(wheel.offset().x+delta.x+delta.y).min(px(0.)).max(-wheel.max_offset().x);
@@ -428,6 +440,8 @@ impl Explorer {
             let dragged=preview.is_some_and(|t|t.from==group && t.index==index);
             let tab_element=div().id(("tab",index)).group("tab").relative().flex_none().h(px(32.))
                 .min_w(px(96.)).max_w(px(200.)).pl_2().pr_1().flex().items_center().gap_2()
+                .when_some(hold.filter(|(_, slot, _, _)| *slot == index), |tab, (_, _, _, width)|
+                    tab.min_w(px(width)).max_w(px(width)))
                 .rounded_t(px(4.)).cursor_pointer().left(px(offset))
                 .when(dragged,|tab|tab.opacity(0.3))
                 // Held under dragged files it fills up until it opens.
@@ -447,14 +461,14 @@ impl Explorer {
                     .flex().items_center().justify_center().invisible().group_hover("tab",|style|style.visible())
                     .when(active,|row|row.visible()).hover(|style|style.bg(rgb(PRESSED)))
                     .child(small_icon("fm/x.svg",TEXT_MUTED))
-                    .on_click(cx.listener(move |this,_,_,cx| {cx.stop_propagation();this.focus_group(group,cx);this.close_tab_at(index,cx);}))))
+                    .on_click(cx.listener(move |this,_,_,cx| {cx.stop_propagation();this.focus_group(group,cx);this.close_tab_impl(index,true,cx);}))))
                 .on_click(cx.listener(move |this,_,_,cx| {cx.stop_propagation();this.switch_group_tab(group,index,cx);} ))
                 .when(index!=active_index,|tab|tab.on_mouse_move(cx.listener(move |this,_,_,cx| this.spring_hover(crate::spring::SpringTarget::Tab(group,index),cx))))
                 // A tab only opens under dragged files; releasing there does nothing.
                 .on_mouse_move(cx.listener(|this,_,_,cx| this.drag_over(crate::DropAt::Nothing,cx)))
                 .on_drag(TabDrag {group,index,title:titles[index].clone()},|drag: &TabDrag,position,_,cx|
                     cx.new(|_|FileDragPreview::new(drag.title.clone(),position,None)))
-                .on_mouse_down(MouseButton::Middle,cx.listener(move |this,_,_,cx| {cx.stop_propagation();this.focus_group(group,cx);this.close_tab_at(index,cx);} ))
+                .on_mouse_down(MouseButton::Middle,cx.listener(move |this,_,_,cx| {cx.stop_propagation();this.focus_group(group,cx);this.close_tab_impl(index,true,cx);} ))
                 .on_mouse_down(MouseButton::Left,cx.listener(|_,_,_,cx|cx.stop_propagation()))
                 .on_mouse_down(MouseButton::Right,cx.listener(move |this,event: &MouseDownEvent,_,cx| {
                     this.focus_group(group,cx);
@@ -1085,7 +1099,7 @@ impl Explorer {
                 this.address_editing = Some(side);
                 this.focus_address(window, cx);
             }));
-        if start > 0 && chain.len() - start > 1 {
+        if crate::layout::show_ancestors(available, chain.len(), start) {
             let hidden = chain[..start].to_vec();
             crumbs = crumbs.child(div().id("hidden-ancestors").flex_none().w(px(18.)).h(px(24.))
                 .flex().items_center().justify_center().rounded_sm().cursor_pointer()
@@ -1773,9 +1787,11 @@ impl Explorer {
                 let zone=this.dock_hover.take().filter(|(id,_)|*id==side).map(|(_,zone)|zone).unwrap_or(Center);
                 // Its own pane's centre: the tab is already there.
                 if zone==Center && drag.group==side {cx.notify();return;}
-                if zone==Center || this.browser.groups.len()>=filemanager_core::panes::MAX_GROUPS {
-                    this.move_tab_to(drag,side,usize::MAX,cx);
-                    if zone!=Center {this.status="Не больше четырёх панелей".into();}
+                if zone == Center {
+                    this.move_tab_to(drag, side, usize::MAX, cx);
+                } else if this.browser.groups.len() >= filemanager_core::panes::MAX_GROUPS {
+                    this.motion.tab_reorder.reset();
+                    this.status = "Уже открыты четыре панели. Для переноса отпустите вкладку в центре панели.".into();
                 } else {
                     let edge=match zone {Left=>Edge::Left,Right=>Edge::Right,Top=>Edge::Top,Bottom=>Edge::Bottom,Center=>unreachable!()};
                     this.split_group(side,edge,Some((drag.group,drag.index)),window,cx);
