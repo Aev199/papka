@@ -219,9 +219,6 @@ fn run(state: Arc<State>) {
                         // The first read becomes the baseline on the next poll.
                         polled.insert(root.clone(), None);
                         next_poll = Instant::now();
-                        let mut changes = crate::guard::lock(&state.changes);
-                        changes.ready.insert(root.clone());
-                        changes.directories.insert(root);
                     }
                     continue;
                 }
@@ -345,7 +342,14 @@ fn poll(state: &State, config: &Configuration, polled: &mut HashMap<PathBuf, Opt
         // An offline or locked share is simply tried again next time.
         let Some(snapshot) = poll_snapshot(&root) else { continue };
         let previous = polled.insert(root.clone(), Some(snapshot)).flatten();
-        let Some(previous) = previous else { continue };
+        let Some(previous) = previous else {
+            // The registration is usable only after a successful baseline.
+            // Request a fresh listing now to close the scan-to-watch gap.
+            let mut changes = crate::guard::lock(&state.changes);
+            changes.ready.insert(root.clone());
+            changes.directories.insert(root);
+            continue;
+        };
         let changed = poll_changes(&previous, polled[&root].as_ref().unwrap());
         if changed.is_empty() {
             continue;
@@ -375,6 +379,33 @@ fn poll(state: &State, config: &Configuration, polled: &mut HashMap<PathBuf, Opt
 #[cfg(test)]
 mod tests {
     #[test]
+    fn unavailable_share_becomes_ready_only_after_a_successful_baseline() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("offline");
+        let state = State::default();
+        let config = Configuration::default();
+        let mut polled = HashMap::from([(root.clone(), None)]);
+        poll(&state, &config, &mut polled);
+        assert!(crate::guard::lock(&state.changes).ready.is_empty());
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("existing"), b"old").unwrap();
+        poll(&state, &config, &mut polled);
+        {
+            let mut changes = crate::guard::lock(&state.changes);
+            assert!(changes.ready.remove(&root));
+            assert!(changes.directories.remove(&root));
+            assert!(changes.paths.is_empty());
+        }
+        let added = root.join("new");
+        fs::write(&added, b"new").unwrap();
+        poll(&state, &config, &mut polled);
+        let changes = crate::guard::lock(&state.changes);
+        assert!(changes.ready.is_empty());
+        assert!(changes.paths.contains(&added));
+        assert!(changes.directories.contains(&root));
+    }
+
+    #[test]
     fn network_folders_are_polled_without_a_subscription() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("fm-poll-test");
@@ -382,8 +413,6 @@ mod tests {
         let journal = Arc::new(Journal::open(temp.path().join("journal.sqlite3")).unwrap());
         let watch = DirectoryWatch::start(vec![root.clone()], Some(journal.clone())).unwrap();
         until(&watch, |change| change.ready.contains(&root));
-        // Let the first read become the baseline.
-        std::thread::sleep(Duration::from_millis(300));
         let file = root.join("Отчёт_v_1_2.docx");
         fs::write(&file, b"saved on the server").unwrap();
         let change = until(&watch, |change| change.paths.contains(&file));
