@@ -374,6 +374,22 @@ impl Workspace {
         g.tabs = project.previous; g.active_tab = project.previous_active.min(g.tabs.len() - 1); g.miller = project.previous_miller;
         self.check(); Some(snapshot)
     }
+    /// Give every leaf the same area, including asymmetric three-pane trees.
+    pub fn balance_panes(&mut self) {
+        fn balance(node: &mut Node) -> usize {
+            match node {
+                Node::Leaf(_) => 1,
+                Node::Split { first, second, ratio, .. } => {
+                    let left = balance(first);
+                    let total = left + balance(second);
+                    *ratio = left as f32 / total as f32;
+                    total
+                }
+            }
+        }
+        balance(&mut self.root);
+    }
+
     pub fn set_ratio(&mut self, path: &[bool], ratio: f32) {
         if !ratio.is_finite() { return; } let mut node = &mut self.root;
         for second_child in path { match node { Node::Split { first,second,.. } => node = if *second_child { second } else { first }, _ => return } }

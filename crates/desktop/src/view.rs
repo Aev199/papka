@@ -638,6 +638,12 @@ impl Explorer {
                     .hover(|v|v.bg(rgb(BORDER_STRONG)))
                     .on_mouse_down(MouseButton::Left,cx.listener(move|this,event:&MouseDownEvent,_,cx|{
                         cx.stop_propagation();if this.interface_modal(){return;}
+                        if event.click_count == 2 {
+                            this.motion.layout.drag = None;
+                            this.browser.set_ratio(&d.path, 0.5);
+                            cx.notify();
+                            return;
+                        }
                         let Some(bounds)=this.motion.layout.bounds else{return};
                         let span=if horizontal {bounds.size.width/px(1.)*r.w}else{bounds.size.height/px(1.)*r.h};
                         this.motion.layout.drag=Some(crate::layout_motion::Drag::Split{path:d.path.clone(),axis:d.axis,
@@ -1032,7 +1038,7 @@ impl Explorer {
                 .on_mouse_down(MouseButton::Left,|_,window,_| {if cfg!(any(target_os="linux",target_os="macos")) {window.start_window_move();}})
             )
             .children(self.update_badge(cx))
-            .child(icon_button("workspace-layout", "fm/split.svg", "Панели и раскладка", false, true)
+            .child(icon_button("workspace-layout", "fm/split.svg", "Панели и раскладка", self.expanded_pane.is_some(), true)
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| {
                     this.open_menu(event.position, MenuTarget::WorkspaceLayout, cx);
                 })))
@@ -3643,6 +3649,24 @@ impl Explorer {
                             this.split_group(this.browser.active, edge, None, window, cx);
                         }));
                 }
+                let expanded = self.expanded_pane.is_some();
+                let zoom = if expanded { "Вернуть раскладку" } else { "Развернуть активную панель" };
+                let available = multiple && self.motion.layout.closing.is_none() && !self.search.active;
+                list = list.child(Self::menu_item("layout-expand", "fm/panel-right.svg", zoom, "", false, available)
+                    .menu_action(menu, "layout-expand", available, None, cx, |this, _, window, cx| {
+                        this.context_menu = None;
+                        this.expanded_pane = this.expanded_pane.is_none().then_some(this.browser.active);
+                        this.pane_bounds.clear();
+                        this.dock_hover = None;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }))
+                    .child(Self::menu_item("layout-balance", "fm/grid.svg", "Выровнять панели", "", false, available && !expanded)
+                    .menu_action(menu, "layout-balance", available && !expanded, None, cx, |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.browser.balance_panes();
+                        cx.notify();
+                    }));
                 list = list.child(Self::menu_item("layout-close", "fm/x.svg", "Закрыть активную панель", "Ctrl+Shift+W", false, multiple)
                     .menu_action(menu, "layout-close", multiple, None, cx, |this, _, window, cx| {
                         this.context_menu = None;
@@ -4288,7 +4312,15 @@ impl Render for Explorer {
             && self.bulk_rename_errors.is_empty() && !self.about_open
             && !self.updates.dialog && self.version_editing.is_none();
         self.name_tips.begin(tips_enabled, self.active_side(), self.browser.active_tab().id(), self.selected.as_deref());
-        let body=if self.search.active {self.search_results(cx).into_any_element()} else {
+        // Expansion is transient. Never serialize a one-leaf tree over a real workspace.
+        if self.expanded_pane != Some(self.browser.active) || self.browser.groups.len() < 2
+            || self.motion.layout.closing.is_some() {
+            self.expanded_pane = None;
+        }
+        let body=if self.search.active {self.search_results(cx).into_any_element()} else if let Some(id) = self.expanded_pane {
+            self.pane_bounds.retain(|group, _| *group == id);
+            self.layout_view(&Node::Leaf(id), viewport, true, cx)
+        } else {
             self.layout_view(&self.browser.root.clone(),viewport,instant,cx)
         };
         let mut panels=div().id("workspace-panels").size_full().flex().min_w_0().min_h_0()

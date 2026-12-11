@@ -81,6 +81,7 @@ impl Explorer {
         self.smooth.clear();
         self.pane_measured_widths.clear();self.column_scroll_handles.clear();self.list_scroll_handles.clear();self.column_reveal_keys.clear();self.history_column_offset.clear();
         self.browser.active_pane_mut().request_saved_view();
+        self.expanded_pane = None;
         self.pane_bounds.clear();self.tab_scroll.clear();self.tab_reveal.clear();
         self.scroll_handles.clear();self.folder_views.clear();self.column_resize=None;self.dock_hover=None;
         self.marquee=None;self.anchor=None;self.address_editing=None;self.select_first_when_loaded=false;

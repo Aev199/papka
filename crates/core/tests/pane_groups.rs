@@ -134,3 +134,20 @@ fn splitting_at_limit_preserves_layout_focus_and_tabs() {
     assert!(w.split(w.active, Edge::Right, None).is_err());
     assert_eq!(before, (w.root.encode(), w.active, w.tab_count()));
 }
+
+#[test]
+fn balancing_three_panes_keeps_focus_and_equalizes_area() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = Workspace::new(dir.path()).unwrap();
+    let right = w.split(w.active, Edge::Right, None).unwrap();
+    let bottom = w.split(right, Edge::Bottom, None).unwrap();
+    w.set_ratio(&[true], 0.2);
+    let ids = w.leaves();
+    w.balance_panes();
+    assert_eq!(w.active, bottom);
+    assert_eq!(w.leaves(), ids);
+    let Node::Split { ratio, second, .. } = w.root else { panic!() };
+    assert!((ratio - 1.0/3.0).abs() < 1e-6);
+    let Node::Split { ratio, .. } = *second else { panic!() };
+    assert_eq!(ratio, 0.5);
+}

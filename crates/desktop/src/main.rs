@@ -328,10 +328,10 @@ enum MenuTarget {
     Recent(PathBuf),
     /// The status bar's «Тип»: the kinds of files in the active pane.
     Kinds,
-    /// A › of the path bar: the subfolders of the folder before it, the
-    /// next part of the path (if any) marked, to jump to one in the pane.
     Ancestors(GroupId, Vec<PathBuf>),
     WorkspaceLayout,
+    /// A › of the path bar: the subfolders of the folder before it, the
+    /// next part of the path (if any) marked, to jump to one in the pane.
     Children(GroupId, PathBuf, Option<PathBuf>),
 }
 
@@ -496,6 +496,7 @@ struct Explorer {
     tab_scroll: HashMap<GroupId, gpui::ScrollHandle>,
     tab_reveal: HashMap<GroupId, (usize, usize)>,
     dock_hover: Option<(GroupId, layout::DockZone)>,
+    expanded_pane: Option<GroupId>,
     pane_bounds: HashMap<GroupId, Bounds<Pixels>>,
     /// After entering a folder from the keyboard, select its first entry
     /// once the listing arrives.
@@ -773,6 +774,7 @@ impl Explorer {
             tab_scroll: HashMap::new(),
             tab_reveal: HashMap::new(),
             dock_hover: None,
+            expanded_pane: None,
             pane_bounds: HashMap::new(),
             select_first_when_loaded: false,
             rename_input, folder_input,
