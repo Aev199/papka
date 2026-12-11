@@ -330,6 +330,8 @@ enum MenuTarget {
     Kinds,
     /// A › of the path bar: the subfolders of the folder before it, the
     /// next part of the path (if any) marked, to jump to one in the pane.
+    Ancestors(GroupId, Vec<PathBuf>),
+    WorkspaceLayout,
     Children(GroupId, PathBuf, Option<PathBuf>),
 }
 

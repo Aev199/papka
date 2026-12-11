@@ -1032,6 +1032,10 @@ impl Explorer {
                 .on_mouse_down(MouseButton::Left,|_,window,_| {if cfg!(any(target_os="linux",target_os="macos")) {window.start_window_move();}})
             )
             .children(self.update_badge(cx))
+            .child(icon_button("workspace-layout", "fm/split.svg", "Панели и раскладка", false, true)
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.open_menu(event.position, MenuTarget::WorkspaceLayout, cx);
+                })))
             .child(icon_button("open-settings","fm/settings.svg","Настройки (Ctrl+,)",self.settings.is_some(),true)
                 .on_click(cx.listener(|this,_,window,cx| {this.about_open=false;this.open_settings(window,cx);})))
             .child(icon_button("about","fm/help.svg","О программе",self.about_open,true)
@@ -1071,7 +1075,18 @@ impl Explorer {
                 this.focus_address(window, cx);
             }));
         if start > 0 && chain.len() - start > 1 {
-            crumbs = crumbs.child(div().flex_none().w(px(18.)).text_color(rgb(TEXT_DIM)).child("…"));
+            let hidden = chain[..start].to_vec();
+            crumbs = crumbs.child(div().id("hidden-ancestors").flex_none().w(px(18.)).h(px(24.))
+                .flex().items_center().justify_center().rounded_sm().cursor_pointer()
+                .text_color(rgb(TEXT_MUTED)).hover(|style| style.bg(rgb(PRESSED)))
+                .tooltip(|window, cx| Tooltip::new("Показать скрытую часть пути").build(window, cx))
+                .child("…")
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.focus_group(side, cx);
+                    this.open_menu(event.position, MenuTarget::Ancestors(side, hidden.clone()), cx);
+                }))
+                .on_click(|_, _, cx| cx.stop_propagation()));
         }
         for (index, folder) in chain.iter().enumerate().skip(start) {
             if index > start {
@@ -3003,7 +3018,17 @@ impl Explorer {
         let current = self.pane_path(self.active_side());
         let count = if card { None } else { self.folder_view(self.browser.active, &current).map(|(_, indices)| indices.len()) };
         let marked = self.marked.len();
-        let selection = if card { None } else if marked > 1 { Some(format!("Выбрано: {marked}")) } else { self.selected.clone().and_then(|selected| {
+        let multi = marked > 1 && !card && !self.search.active;
+        let selection = if card { None } else if multi {
+            let mut label = match count {
+                Some(n) if n >= marked => format!("Выбрано {marked} из {n}"),
+                _ => format!("Выбрано {marked}"),
+            };
+            if let Some(bytes) = self.dirs.cache.get(&current).and_then(|listing| self.marked.file_bytes(listing)) {
+                label.push_str(&format!(" · {}", format_size(bytes)));
+            }
+            Some(label)
+        } else if marked > 1 { Some(format!("Выбрано: {marked}")) } else { self.selected.clone().and_then(|selected| {
             let folder = selected.parent()?.to_path_buf();
             let (listing, _) = self.folder_view(self.browser.active, &folder)?;
             crate::keys::entry_at(&listing, &selected).map(|entry| {
@@ -3045,9 +3070,9 @@ impl Explorer {
                     }).build(window, cx) })
                     .child(Input::new(&self.search_input).h(px(24.)).text_size(px(ui::SECONDARY_TEXT))
                         .prefix(small_icon("fm/search.svg", TEXT_DIM)).cleanable(true))))
-            .when_some(count, |this, count| this.child(div().flex_none().child(items_label(count))))
+            .when_some(count.filter(|_| !multi), |this, count| this.child(div().flex_none().child(items_label(count))))
             .when_some(selection, |this, text| this.child(div().id("status-selection").min_w_0()
-                .max_w(px(if compact {140.}else{360.})).truncate().child(text.clone())
+                .max_w(px(if multi {260.} else if compact {140.}else{360.})).truncate().child(text.clone())
                 .tooltip(move|window,cx|Tooltip::new(text.clone()).build(window,cx))))
             // «Тип»: only drawings, PDF, … in this pane, in one click.
             .when(!card, |this| this.child({
@@ -3156,8 +3181,6 @@ impl Explorer {
             .child(div().flex_none().flex().items_center().gap_0p5()
             .child(bar_button("bar-new-folder", "fm/folder-plus.svg", "Новая папка (Ctrl+Shift+N)", false)
                 .on_click(cx.listener(|this, _, window, cx| this.begin_new_folder(window, cx))))
-            .child(bar_button("bar-split", "fm/split.svg", "Разделить окно (Ctrl+\\)", false)
-                .on_click(cx.listener(|this, _, window, cx| this.split_active(window, cx))))
             .child(bar_button("bar-hidden", if self.show_hidden { "fm/eye.svg" } else { "fm/eye-off.svg" },
                 "Скрытые файлы и папки (Ctrl+H, Ctrl+.)", self.show_hidden)
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -3606,6 +3629,44 @@ impl Explorer {
             }));
         let staged = self.zone.items().len();
         match &menu.target {
+            MenuTarget::WorkspaceLayout => {
+                let can_split = self.browser.groups.len() < filemanager_core::panes::MAX_GROUPS
+                    && self.browser.tab_count() < filemanager_core::panes::MAX_TABS;
+                let multiple = self.browser.groups.len() > 1;
+                for (key, title, shortcut, edge) in [
+                    ("layout-right", "Разделить вправо", "Ctrl+Shift+S", Edge::Right),
+                    ("layout-down", "Разделить вниз", "Ctrl+Alt+S", Edge::Bottom),
+                ] {
+                    list = list.child(Self::menu_item(key, "fm/split.svg", title, shortcut, false, can_split)
+                        .menu_action(menu, key, can_split, None, cx, move |this, _, window, cx| {
+                            this.context_menu = None;
+                            this.split_group(this.browser.active, edge, None, window, cx);
+                        }));
+                }
+                list = list.child(Self::menu_item("layout-close", "fm/x.svg", "Закрыть активную панель", "Ctrl+Shift+W", false, multiple)
+                    .menu_action(menu, "layout-close", multiple, None, cx, |this, _, window, cx| {
+                        this.context_menu = None;
+                        this.close_active_group(cx);
+                        window.focus(&this.focus_handle, cx);
+                    }));
+            }
+            MenuTarget::Ancestors(group, paths) => {
+                let side = *group;
+                for (index, path) in paths.iter().enumerate().rev() {
+                    let target = path.clone();
+                    let full = path.display().to_string();
+                    list = list.child(Self::menu_item(("ancestor", index), "fm/folder-fill.svg",
+                            browser::display_name(path), "", false, true)
+                        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                        .menu_action(menu, format!("ancestor-{index}"), true, None, cx, move |this, ctrl, window, cx| {
+                            this.context_menu = None;
+                            this.focus_group(side, cx);
+                            if ctrl { this.open_in_new_tab(&target, cx); }
+                            else { this.navigate_side(side, &target, None, cx); }
+                            window.focus(&this.focus_handle, cx);
+                        }));
+                }
+            }
             MenuTarget::Children(side, parent, next) => {
                 list = self.crumb_children(menu, *side, parent, next.as_deref(), list, cx);
             }

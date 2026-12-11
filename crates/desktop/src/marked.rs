@@ -6,36 +6,62 @@
 
 use std::collections::HashSet;
 use std::ops::Deref;
+use std::sync::{Arc, Weak};
+use filemanager_core::browser::Listing;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Marked {
     list: Vec<PathBuf>,
     set: HashSet<PathBuf>,
+    total: Option<(Weak<Listing>, Option<u64>)>,
 }
 
 impl Marked {
     pub(crate) fn contains(&self, path: &Path) -> bool { self.set.contains(path) }
 
+    /// Reuse only the exact directory snapshot. A folder or a missing entry
+    /// makes the sum unknown. Never perform filesystem work from the status bar.
+    pub(crate) fn file_bytes(&mut self, listing: &Arc<Listing>) -> Option<u64> {
+        if let Some((snapshot, bytes)) = &self.total {
+            if snapshot.ptr_eq(&Arc::downgrade(listing)) { return *bytes; }
+        }
+        let mut found = 0;
+        let mut bytes = 0u64;
+        for entry in &listing.entries {
+            if !self.contains(&entry.path) { continue; }
+            if entry.is_directory { break; }
+            bytes = bytes.checked_add(entry.size)?;
+            found += 1;
+            if found == self.len() { break; }
+        }
+        let result = (found == self.len()).then_some(bytes);
+        self.total = Some((Arc::downgrade(listing), result));
+        result
+    }
+
     pub(crate) fn clear(&mut self) {
+        self.total = None;
         self.list.clear();
         self.set.clear();
     }
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Path) -> bool) {
         self.list.retain(|path| keep(path));
+        if self.list.len() != self.set.len() { self.total = None; }
         self.set = self.list.iter().cloned().collect();
     }
 
     /// Adds the paths not marked yet, at the end.
     pub(crate) fn extend(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         for path in paths {
-            if self.set.insert(path.clone()) { self.list.push(path); }
+            if self.set.insert(path.clone()) { self.total = None; self.list.push(path); }
         }
     }
 
     /// Marks `path` if it is not, unmarks it otherwise.
     pub(crate) fn toggle(&mut self, path: &Path) {
+        self.total = None;
         if self.set.remove(path) {
             self.list.retain(|p| p.as_os_str() != path.as_os_str());
         } else {
@@ -151,4 +177,26 @@ mod tests {
         m.collapse_to_head(&mut selected,&mut anchor,&[PathBuf::from("child")].into(),Path::new("head"));
         assert!(m.is_empty());assert_eq!(selected,Some(PathBuf::from("head")));
     }
+}
+
+#[test]
+fn selected_bytes_follow_marks_and_snapshot_without_guessing_folder_sizes() {
+    let snapshot = |size| Arc::new(Listing {
+        truncated: false,
+        entries: [("a", size, false), ("b", 3, false), ("dir", 0, true)].into_iter()
+            .map(|(name, size, is_directory)| filemanager_core::browser::Entry {
+                path: name.into(), name: name.into(), size, is_directory,
+                is_symlink: false, hidden: false, modified: None,
+            }).collect(),
+    });
+    let first = snapshot(2);
+    let mut marks = Marked::from(vec![PathBuf::from("a"), PathBuf::from("b")]);
+    assert_eq!(marks.file_bytes(&first), Some(5));
+    assert_eq!(marks.file_bytes(&snapshot(7)), Some(10));
+    marks.toggle(Path::new("dir"));
+    assert_eq!(marks.file_bytes(&first), None);
+    marks.retain(|p| p == Path::new("a"));
+    assert_eq!(marks.file_bytes(&first), Some(2));
+    marks.extend([PathBuf::from("missing")]);
+    assert_eq!(marks.file_bytes(&first), None);
 }
