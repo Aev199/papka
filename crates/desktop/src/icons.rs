@@ -23,11 +23,12 @@ pub(crate) struct Icons {
     scanned: HashMap<PathBuf, usize>,
     /// 32 px icons for high-DPI screens.
     large: bool,
+    generic: Option<(bool, Option<Vec<u8>>)>,
 }
 
 impl Icons {
     pub(crate) fn new(enabled: bool) -> Icons {
-        Icons { enabled, map: HashMap::new(), queue: VecDeque::new(), running: false, scanned: HashMap::new(), large: false }
+        Icons { enabled, map: HashMap::new(), queue: VecDeque::new(), running: false, scanned: HashMap::new(), large: false, generic: None }
     }
 }
 
@@ -75,16 +76,26 @@ impl Explorer {
         self.icons.running = true;
         let batch: Vec<(String, PathBuf)> = self.icons.queue.drain(..).collect();
         let large = self.icons.large;
+        let cached = self.icons.generic.as_ref().filter(|(size, _)| *size == large)
+            .map(|(_, png)| png.clone());
         let task = cx.background_spawn(async move {
-            batch.into_iter()
-                .map(|(key, path)| (key, file_icon::shell_icon_png(&path, large).ok()))
-                .collect::<Vec<_>>()
+            // Compare at the same DPI, once per batch in the worker. Preserve
+            // real associations and never replace an executable's own icon.
+            let generic = cached.unwrap_or_else(|| file_icon::shell_icon_png(
+                Path::new("x.papka-unassociated-8df6cb21"), large).ok());
+            let fetched = batch.into_iter().map(|(key, path)| {
+                let png = file_icon::shell_icon_png(&path, large).ok()
+                    .filter(|bytes| file_icon::has_own_icon(&path) || Some(bytes) != generic.as_ref());
+                (key, png)
+            }).collect::<Vec<_>>();
+            (generic, fetched)
         });
         cx.spawn(async move |this, cx| {
-            let fetched = task.await;
+            let (generic, fetched) = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.icons.running = false;
                 if this.icons.large == large {
+                    this.icons.generic = Some((large, generic));
                     for (key, png) in fetched {
                         let image = png.map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png)));
                         this.icons.map.insert(key, image);

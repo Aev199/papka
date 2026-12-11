@@ -1944,6 +1944,17 @@ impl Explorer {
             }
             if indices.is_empty() {
                 if folder==self.pane_path(side){self.motion.spatial.remove(&side);}
+                let current = folder == self.pane_path(side);
+                let quick = current && side == self.active_side() && !self.filter.is_empty();
+                let filtered = self.kinds.get(side).is_some() || self.label_filter(side).is_some() || quick;
+                let action = if listing.truncated { Some("Повторить") }
+                    else if !current { None }
+                    else if listing.entries.is_empty() {
+                        (!filemanager_core::archive::is_inside(&folder)).then_some("Создать папку")
+                    } else if filtered { Some("Сбросить фильтры") }
+                    else { (!self.show_hidden).then_some("Показать скрытые") };
+                let retry = listing.truncated;
+                let empty = listing.entries.is_empty();
                 return column.child(
                     div().flex_1().flex().flex_col().items_center().justify_center().gap_2()
                         .text_color(rgb(TEXT_DIM)).text_size(px(ui::SECONDARY_TEXT))
@@ -1953,14 +1964,41 @@ impl Explorer {
                         } else if listing.entries.is_empty() {
                             "Папка пуста".to_string()
                         } else if let Some(kind) = self.kinds.get(side) {
-                            format!("Нет файлов «{}» — фильтр «Тип» внизу", kind.name())
+                            format!("Нет файлов «{}»", kind.name())
                         } else if let Some(label) = self.label_filter(side) {
                             format!("Нет файлов с меткой «{}»", label.name())
                         } else if side == self.active_side() && !self.filter.is_empty() && folder == self.pane_path(side) {
-                            format!("Нет имён, содержащих «{}». Enter — искать во вложенных папках", self.filter)
+                            format!("Нет имён, содержащих «{}»", self.filter)
                         } else {
                             "Только скрытые файлы".to_string()
                         })
+                        .when_some(action, |body, label| body.child(text_button("empty-action", label, ButtonKind::Ghost)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if retry {
+                                    this.load_directory(folder.clone(), true, cx);
+                                    return;
+                                }
+                                if this.pane_path(side) != folder { return; }
+                                this.focus_group(side, cx);
+                                window.focus(&this.focus_handle, cx);
+                                if empty {
+                                    this.begin_new_folder(window, cx);
+                                } else if filtered {
+                                    if this.kinds.get(side).is_some() { this.set_kind_filter(None, cx); }
+                                    if this.label_filter(side).is_some() { this.set_label_filter(None, cx); }
+                                    if quick {
+                                        this.filter.clear();
+                                        this.filter_open = false;
+                                        this.search.query.clear();
+                                        this.search_input.update(cx, |input, cx| input.set_value("", window, cx));
+                                    }
+                                    this.status.clear();
+                                    cx.notify();
+                                } else if !this.show_hidden {
+                                    this.toggle_hidden_files(cx);
+                                }
+                            }))))
                 ).into_any_element();
             }
             // Only the current folder is shared by all three presentation modes.

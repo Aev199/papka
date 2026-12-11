@@ -3,12 +3,21 @@ pub use crate::palette::*;
 
 /// Icon and tint for a file by extension.
 pub fn file_icon(extension: Option<&str>) -> (&'static str, u32) {
-    match extension.unwrap_or("") {
+    let extension = extension.unwrap_or("");
+    let lower;
+    let extension = if extension.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower = extension.to_ascii_lowercase();
+        lower.as_str()
+    } else { extension };
+    match extension {
+        "dwg" | "dxf" | "dwt" | "dws" => ("fm/kind-cad.svg", KIND_CODE),
+        "rvt" | "rfa" | "ifc" | "nwd" | "nwc" => ("fm/kind-model.svg", KIND_IMAGE),
+        "p2dx" | "p3d" | "mgb" | "mgt" | "lir" => ("fm/kind-analysis.svg", KIND_MEDIA),
         "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "svg" | "ico"
         | "heic" => ("fm/image.svg", KIND_IMAGE),
         "pdf" => ("fm/file-text.svg", KIND_PDF),
         "doc" | "docx" | "rtf" | "odt" | "txt" | "md" => ("fm/file-text.svg", KIND_DOCUMENT),
-        "xls" | "xlsx" | "xlsm" | "csv" | "ods" => ("fm/file-text.svg", KIND_SHEET),
+        "xls" | "xlsx" | "xlsm" | "csv" | "ods" => ("fm/kind-sheet.svg", KIND_SHEET),
         "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" => ("fm/archive.svg", KIND_ARCHIVE),
         "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" => ("fm/film.svg", KIND_MEDIA),
         "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" => ("fm/music.svg", KIND_MEDIA),
@@ -92,3 +101,11 @@ pub fn accent_alpha(alpha: u8) -> gpui::Rgba {
 /// Keys of the saved schemes in the settings database.
 pub const ACCENT_DARK_KEY: &str = "accent_dark";
 pub const ACCENT_LIGHT_KEY: &str = "accent_light";
+
+#[test]
+fn engineering_glyphs_match_drag_and_listing_extensions() {
+    for ext in ["dwg", "xlsx", "ifc", "p2dx", "p3d", "mgb", "lir"] {
+        assert_ne!(file_icon(Some(ext)), file_icon(None));
+        assert_eq!(file_icon(Some(ext)), file_icon(Some(&ext.to_uppercase())));
+    }
+}
