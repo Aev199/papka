@@ -347,6 +347,13 @@ impl Explorer {
         titles
     }
 
+    // The active tab and its path form one surface in either colour scheme.
+    fn pane_header(&self, group: GroupId) -> gpui::Rgba {
+        if self.browser.groups.len() == 1 { return rgb(SURFACE); }
+        if group != self.browser.active { return rgb(PANEL); }
+        gpui::rgb(crate::palette::mix(themed(SURFACE), themed(ACCENT_SOFT), 0.38))
+    }
+
     fn tab_strip(&mut self, group: GroupId, cx: &mut Context<Self>) -> AnyElement {
         let tabs = &self.browser.group(group).unwrap().tabs;
         let active_index = self.browser.group(group).unwrap().active_tab;
@@ -425,7 +432,7 @@ impl Explorer {
                 .children(item_overlays(None, self.spring_fill(&crate::spring::SpringTarget::Tab(group, index))))
                 // A new tab widens into its place.
                 .when_some(opening,|tab,open|tab.min_w(px(96.*open)).max_w(px(200.*open)).overflow_hidden().opacity(open))
-                .when(active,|row|row.bg(rgb(SURFACE)).text_color(rgb(if focused {TEXT} else {TEXT_MUTED})))
+                .when(active,|row|row.bg(self.pane_header(group)).text_color(rgb(if focused {TEXT} else {TEXT_MUTED})))
                 .when(active && focused && line.is_none(),|row|row.child(div().absolute().top_0().left(px(10.)).right(px(10.)).h(px(2.))
                     .rounded(px(1.)).bg(rgb(ACCENT))))
                 .when(!active,|row|row.text_color(rgb(TEXT_MUTED)).hover(|style|style.bg(rgb(HOVER)).text_color(rgb(TEXT))))
@@ -1164,11 +1171,8 @@ impl Explorer {
         let can_back = pane.can_go_back();
         let can_forward = pane.can_go_forward();
         let can_up = pane.path.parent().is_some();
-        // The pane that is not being worked in steps back a little.
-        let focused = side == self.browser.active || self.browser.leaves().len() < 2;
         div().w_full().h(px(ui::NAV_BAR_HEIGHT)).flex_none().flex().items_center().gap_1().px_2()
-            .bg(rgb(SURFACE)).border_b_1().border_color(rgb(BORDER))
-            .when(!focused, |row| row.bg(rgb(PANEL)))
+            .bg(self.pane_header(side)).border_b_1().border_color(rgb(BORDER))
             .child(icon_button("back", "fm/arrow-left.svg", "Назад (Alt+←)", false, can_back)
                 .on_click(cx.listener(move |this, _, _, cx| {this.focus_group(side,cx);this.go_back(false,cx);})))
             .child(icon_button("forward", "fm/arrow-right.svg", "Вперёд (Alt+→)", false, can_forward)
@@ -1187,7 +1191,7 @@ impl Explorer {
 
     /// A place in the sidebar. `framed`: with its own highlight; a drive
     /// with its free space gets one from the block holding both.
-    fn place_row(&self, id: (&'static str, usize), place: &Place, active: bool, framed: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn place_row(&self, id: (&'static str, usize), place: &Place, active: bool, ancestor: bool, framed: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let path = place.path.clone();
         let middle=path.clone();
         let spring=path.clone();
@@ -1196,7 +1200,7 @@ impl Explorer {
             .overflow_hidden().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2()
             .when(framed, |this| this.mx_2()), active, framed)
             .children(item_overlays(None, fill))
-            .child(icon(place_icon(place.kind), if active { ACCENT } else { TEXT_MUTED }))
+            .child(icon(place_icon(place.kind), if active || ancestor { ACCENT } else { TEXT_MUTED }))
             .child(div().flex_1().min_w_0().truncate().child(place.label.clone()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let side = this.active_side();
@@ -1240,9 +1244,10 @@ impl Explorer {
         let mut body = div().flex_none().flex().flex_col();
         // Places are edited like favourites: right click hides, dragging reorders.
         for (index, place) in self.places.iter().enumerate() {
-            let active = active_place.as_ref() == Some(&place.path);
+            let active = filemanager_core::path_utils::same_path(&current, &place.path);
+            let ancestor = !active && active_place.as_ref() == Some(&place.path);
             let drag_name = place.label.clone();
-            body = body.child(self.place_row(("place", index), place, active, true, cx)
+            body = body.child(self.place_row(("place", index), place, active, ancestor, true, cx)
                 .on_mouse_down(MouseButton::Right,cx.listener(move |this,event: &MouseDownEvent,_,cx|this.open_menu(event.position,MenuTarget::Place(Some(index)),cx)))
                 .on_drag(PlaceDrag {index},move |_: &PlaceDrag,position,_,cx|cx.new(|_|FileDragPreview::new(drag_name.clone(),position,None)))
                 .drag_over::<PlaceDrag>(|style,_,_,_|style.border_t_1().border_color(rgb(ACCENT)))
@@ -1300,10 +1305,11 @@ impl Explorer {
         let height = self.drives.iter().map(|p| if self.drive_space.contains_key(&p.path) {58.} else {28.}).sum::<f32>();
         let mut body = div().flex_none().flex().flex_col();
         for (index, place) in self.drives.iter().enumerate() {
-            let active = active_place.as_ref() == Some(&place.path);
+            let active = filemanager_core::path_utils::same_path(&current, &place.path);
+            let ancestor = !active && active_place.as_ref() == Some(&place.path);
             // The free space belongs to the drive: one highlighted block.
             let space = self.drive_space.get(&place.path).copied();
-            let row = self.place_row(("drive", index), place, active, space.is_none(), cx);
+            let row = self.place_row(("drive", index), place, active, ancestor, space.is_none(), cx);
             body = body.child(match space {
                 Some((free, total)) => {
                     let used = 1. - free as f32 / total.max(1) as f32;
@@ -1313,7 +1319,7 @@ impl Explorer {
                         .mx_2().group("drive-block"), active, true)
                         .child(row.when(!active, |row| row.group_hover("drive-block", |style| style.text_color(rgb(TEXT)))))
                         .child(div().id(("drive-space", index)).h(px(30.)).line_height(px(16.)).pl(px(32.)).pr_2().pb_1p5().flex().flex_col().gap_1().cursor_pointer()
-                            .child(div().h(px(4.)).w_full().rounded_full().bg(rgb(BORDER))
+                            .child(div().h(px(3.)).w_full().rounded_full().bg(rgb(BORDER))
                                 .child(div().h_full().rounded_full().bg(rgb(color)).w(gpui::relative(used.clamp(0., 1.)))))
                             .child(div().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
                                 .child(format!("свободно {} из {}", format_size(free), format_size(total))))
