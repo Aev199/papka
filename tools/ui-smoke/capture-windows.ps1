@@ -45,7 +45,22 @@ try {
         [Windows.Forms.SendKeys]::SendWait($keys)
         Start-Sleep -Milliseconds 450
     }
-    function Save-Frame([string]$name) {
+    function Save-Frame([string]$name, [int]$expectedPanes) {
+        # Papka writes the live split tree to its test profile every two seconds.
+        $db = Join-Path $sample 'Papka-Test/workspaces.sqlite3'
+        $query = @'
+import pathlib, sqlite3, sys
+db = pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
+with sqlite3.connect(db, uri=True) as conn:
+    print(conn.execute("SELECT COUNT(*) FROM workspace_groups WHERE workspace_name='Default'").fetchone()[0])
+'@
+        $until = (Get-Date).AddSeconds(20)
+        do {
+            Start-Sleep -Milliseconds 500
+            $panes = python -c $query $db
+        } until ($panes -eq $expectedPanes -or (Get-Date) -gt $until)
+        if ($panes -ne $expectedPanes) { throw "Expected $expectedPanes panes, session contains $panes" }
+
         Start-Sleep -Seconds 1
         Assert-Focus
         $rect = [PapkaWindow+Rect]::new()
@@ -59,13 +74,15 @@ try {
             $bitmap.Save((Join-Path $out "$name.png"),[Drawing.Imaging.ImageFormat]::Png)
         } finally { $graphics.Dispose(); $bitmap.Dispose() }
     }
+    Start-Sleep -Seconds 2
+    Send-Key '{ESC}'
     Send-Key '^1'
     Send-Key '{DOWN}'
-    Save-Frame '01-single'
+    Save-Frame '01-single' 1
     Send-Key '^+s'
-    Save-Frame '02-split'
+    Save-Frame '02-split' 2
     Send-Key '^%s'
     Send-Key '%+{LEFT}'
     Send-Key '^%s'
-    Save-Frame '03-four'
+    Save-Frame '03-four' 4
 } finally { if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }; $app.Dispose() }

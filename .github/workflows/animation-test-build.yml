@@ -3,7 +3,7 @@ name: Papka animation test build
 on:
   push:
     branches: [feat/native-gpui-foundation, feat/ui-motion-2, ui/project-workspace, review/beta110-ui-polish]
-    paths: ['.github/workflows/animation-test-build.yml', '.github/ui-motion-test-request.txt']
+    paths: ['.github/workflows/animation-test-build.yml', '.github/ui-motion-test-request.txt', 'tools/ui-smoke/capture-windows.ps1']
   workflow_dispatch:
 
 permissions:
