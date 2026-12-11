@@ -1153,7 +1153,8 @@ impl Explorer {
                         this.focus_group(side, cx);
                         this.open_menu(event.position, MenuTarget::PathSegment(side, path.clone()), cx);
                     }}))
-                    .drag_over::<FileDragInfo>(|style, _, _| style.bg(rgb(ACCENT_SOFT)))
+                    .drag_over::<FileDragInfo>(|style, _, _, _| style.bg(rgb(ACCENT_SOFT)))
+                    .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(ACCENT_SOFT)))
                     .on_drop(cx.listener({ let path = target.clone(); move |this, data: &FileDragInfo, window, cx| {
                         cx.stop_propagation();
                         this.drop_files(&data.paths, path.clone(), window.modifiers(), cx);
