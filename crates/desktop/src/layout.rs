@@ -115,6 +115,42 @@ pub fn parse_list_widths(text: &str) -> Option<[f32; 4]> {
 pub fn fit_list_column(content: f32, padding: f32) -> f32 {
     if content.is_finite() { (content + padding).ceil().clamp(LIST_MIN, LIST_MAX) } else { LIST_DEFAULT[0] }
 }
+/// Fit the tail of the path inside the breadcrumb control. All dimensions
+/// are logical pixels. Each visible name owns a trailing folder-menu button.
+pub fn breadcrumb_layout(width: f32, depth: usize) -> (usize, f32, f32) {
+    if depth == 0 { return (0, 0., 0.); }
+    let width = width.max(0.);
+    let mut count = depth.min(6);
+    while count > 1 {
+        let prefix = if count < depth { 20. } else { 0. };
+        if width >= prefix + 24. * count as f32 + 64. + 44. * (count - 1) as f32 { break; }
+        count -= 1;
+    }
+    let start = depth - count;
+    let prefix = if start > 0 && count > 1 { 20. } else { 0. };
+    let names = (width - prefix - 24. * count as f32).max(0.);
+    let current = if count == 1 { names } else { (names * 0.45).max(64.) }.min(220.);
+    let ancestor = if count > 1 { ((names - current) / (count - 1) as f32).min(220.) } else { 0. };
+    (start, ancestor, current)
+}
+
+#[cfg(test)]
+mod breadcrumb_tests {
+    use super::breadcrumb_layout;
+    #[test]
+    fn tight_paths_keep_the_leaf_then_its_parent_within_the_available_width() {
+        assert_eq!(breadcrumb_layout(80., 12), (11, 0., 56.));
+        for width in 180..1000 {
+            let width = width as f32;
+            let (start, parent, leaf) = breadcrumb_layout(width, 12);
+            let count = 12 - start;
+            assert!(count >= 2 && parent >= 0. && leaf >= 64.);
+            assert!(20. + 24. * count as f32 + parent * (count - 1) as f32 + leaf <= width + 0.01);
+        }
+        assert_eq!(breadcrumb_layout(400., 1), (0, 0., 220.));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1052,9 +1052,9 @@ impl Explorer {
         }
         let path = self.pane_path(side);
         let chain = browser::ancestors_from_root(&path);
-        // Long paths keep the root and the last folders, like Explorer.
-        let skip = if self.pane_width_for(side)<400. && chain.len()>2 {chain.len()-1}
-            else if chain.len()>6 {chain.len()-4} else {0};
+        // Four fixed navigation buttons, row padding, spacer, gaps and crumb padding.
+        let available = self.pane_width_for(side) - 4. * ui::TOOLBAR_BUTTON_SIZE - 56.;
+        let (start, ancestor_width, current_width) = crate::layout::breadcrumb_layout(available, chain.len());
         let mut crumbs = div().id("breadcrumbs").flex_1().min_w_0().h(px(30.)).px_1()
             .flex().items_center().gap_0p5().overflow_hidden().rounded(px(ui::CONTROL_RADIUS))
             .hover(|style| style.bg(rgb(HOVER))).cursor_text()
@@ -1063,15 +1063,11 @@ impl Explorer {
                 this.address_editing = Some(side);
                 this.focus_address(window, cx);
             }));
-        for (index, folder) in chain.iter().enumerate() {
-            if index > 0 && index < skip {
-                if index == 1 {
-                    crumbs = crumbs.child(small_icon("fm/chevron-right.svg", TEXT_DIM))
-                        .child(div().px_1().text_color(rgb(TEXT_DIM)).child("…"));
-                }
-                continue;
-            }
-            if index > 0 {
+        if start > 0 && chain.len() - start > 1 {
+            crumbs = crumbs.child(div().flex_none().w(px(18.)).text_color(rgb(TEXT_DIM)).child("…"));
+        }
+        for (index, folder) in chain.iter().enumerate().skip(start) {
+            if index > start {
                 crumbs = crumbs.child(self.crumb_chevron(side, index, chain[index - 1].clone(), Some(folder.clone()), cx));
             }
             let last = index + 1 == chain.len();
@@ -1082,7 +1078,7 @@ impl Explorer {
                 div().id(("crumb", index)).relative().overflow_hidden()
                     .children(item_overlays(None, self.spring_fill(&crate::spring::SpringTarget::Folder(side, target.clone()))))
                     .when(last,|crumb|crumb.min_w_0().font_weight(gpui::FontWeight::SEMIBOLD))
-                    .when(!last,|crumb|crumb.flex_none()).max_w(px(220.)).truncate().px_1p5().py_0p5()
+                    .min_w_0().max_w(px(if last { current_width } else { ancestor_width })).truncate().px_1p5().py_0p5()
                     .rounded_sm().cursor_pointer()
                     .text_color(rgb(if last { TEXT } else { TEXT_MUTED }))
                     .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))

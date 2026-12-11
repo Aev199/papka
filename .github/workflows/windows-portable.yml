@@ -104,6 +104,17 @@ jobs:
           Set-Content -Path "dist/SHA256.txt" -Value "$sha  Papka.exe"
           Compress-Archive -Path "dist/Papka.exe", "dist/SHA256.txt" -DestinationPath "Papka-win64.zip" -Force
 
+      - name: Verify release executable in one, two and four panes
+        if: github.event_name == 'push'
+        run: ./tools/ui-smoke/capture-windows.ps1 ./dist/Papka.exe -ProfileDirectory Papka
+      - name: Upload verified release layouts
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Papka-release-layouts
+          path: ui-captures/*.png
+          retention-days: 3
+
       # Runs only on manually dispatched CI, not on every commit.
       # Some hosted runners do not expose a visible desktop; do not fail
       # the binary build merely because screenshot capture is unavailable.

@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Executable)
+param([Parameter(Mandatory)][string]$Executable, [ValidateSet("Papka-Test", "Papka")][string]$ProfileDirectory = "Papka-Test")
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 Add-Type @'
@@ -47,7 +47,7 @@ try {
     }
     function Save-Frame([string]$name, [int]$expectedPanes) {
         # Papka writes the live split tree to its test profile every two seconds.
-        $db = Join-Path $sample 'Papka-Test/workspaces.sqlite3'
+        $db = Join-Path $sample "$ProfileDirectory/workspaces.sqlite3"
         $query = @'
 import pathlib, sqlite3, sys
 db = pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
