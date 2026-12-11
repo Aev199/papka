@@ -421,6 +421,8 @@ impl Explorer {
             let opening = self.motion.tab_opening(group, index);
             let active=index==active_index && !card_open;
             let closable=(tabs.len()>1 || self.browser.groups.len()>1) && !tab.pinned;
+            let loading = !self.dirs.cache.contains_key(&tab.pane.path)
+                && self.dirs.loading_ms(&tab.pane.path).is_some_and(|ms| ms >= 150);
             let tip=tab.pane.path.display().to_string();
             let offset=tab_offsets.get(index).copied().unwrap_or(0.);
             let dragged=preview.is_some_and(|t|t.from==group && t.index==index);
@@ -437,7 +439,8 @@ impl Explorer {
                     .rounded(px(1.)).bg(rgb(ACCENT))))
                 .when(!active,|row|row.text_color(rgb(TEXT_MUTED)).hover(|style|style.bg(rgb(HOVER)).text_color(rgb(TEXT))))
                 .tooltip(move |window,cx|Tooltip::new(tip.clone()).build(window,cx))
-                .child(small_icon("fm/folder-fill.svg",if active && focused {FOLDER} else {TEXT_DIM}))
+                .child(small_icon(if loading { "fm/loader.svg" } else { "fm/folder-fill.svg" },
+                    if loading { ACCENT } else if active && focused { FOLDER } else { TEXT_DIM }))
                 .when(tab.pinned,|row|row.child(div().text_color(rgb(ACCENT)).child("●")))
                 .child(div().flex_1().min_w_0().truncate().child(titles[index].clone()))
                 .when(closable,|row|row.child(div().id(("tab-close",index)).flex_none().size(px(20.)).rounded_sm()
@@ -2124,11 +2127,25 @@ impl Explorer {
                         })))
             );
         } else {
-            column = column.child(
-                div().p_4().flex().items_center().gap_2().text_color(rgb(TEXT_DIM)).text_size(px(ui::SECONDARY_TEXT))
+            let elapsed = self.dirs.loading_ms(&folder);
+            let queued = elapsed.is_none();
+            let slow = elapsed.is_some_and(|ms| ms >= 1500);
+            let back = (slow || queued) && self.pane_path(side) == folder &&
+                self.browser.group(side).is_some_and(|g| g.tabs[g.active_tab].pane.can_go_back());
+            if queued || elapsed.is_some_and(|ms| ms >= 500) {
+                column = column.child(div().p_3().flex().flex_col().items_center().gap_2()
+                    .text_color(rgb(TEXT_MUTED)).text_size(px(ui::SECONDARY_TEXT))
                     .child(loading_indicator(icon("fm/loader.svg", TEXT_DIM), "loading-spinner", Duration::from_millis(900)))
-                    .child("Загрузка…")
-            );
+                    .child(if queued { "Ожидание чтения…" } else if slow { "Чтение папки занимает больше времени" } else { "Загрузка…" })
+                    .when(back, |row| row.child(text_button("loading-back", "Вернуться назад", ButtonKind::Ghost)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            if this.pane_path(side) != folder { return; }
+                            this.focus_group(side, cx);
+                            this.go_back(false, cx);
+                            window.focus(&this.focus_handle, cx);
+                        })))));
+            }
         }
         column.into_any_element()
     }

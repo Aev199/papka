@@ -2302,6 +2302,22 @@ impl Explorer {
         if force { self.forget_thumbs(&folder); }
         let Some(request) = self.dirs.begin(&folder, force) else { return };
         if network { self.network.listing_reads += 1; }
+        // Wake only at presentation thresholds, even when motion is disabled.
+        // Each timer belongs to a specific scan, never to its replacement.
+        if !self.dirs.cache.contains_key(&folder) {
+            let waiting = folder.clone();
+            cx.spawn(async move |weak, cx| {
+                for delay in [150, 350, 1000] {
+                    cx.background_executor().timer(std::time::Duration::from_millis(delay)).await;
+                    let pending = weak.update(cx, |this, cx| {
+                        if !this.dirs.pending(&waiting, request) { return false; }
+                        cx.notify();
+                        true
+                    }).unwrap_or(false);
+                    if !pending { break; }
+                }
+            }).detach();
+        }
         let task_path = folder.clone();
         let task = cx.background_spawn(async move {
             // A zip or 7z archive, or a folder in one, reads as a folder.

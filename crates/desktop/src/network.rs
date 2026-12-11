@@ -93,7 +93,7 @@ impl Explorer {
         let from=self.pane_path(group);
         self.network.opening=true;
         self.network.open_pending=true;
-        self.status=format!("Подключение: {}",path.display());
+        self.status=format!("Esc — отменить подключение к {}",path.display());
         let task=cx.background_spawn(async move {DirectoryTarget::resolve(&path)});
         cx.spawn(async move |weak,cx| {
             let result=task.await;

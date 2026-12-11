@@ -1014,6 +1014,7 @@ impl Explorer {
         if self.network.cancel_open() {
             self.status = "Сетевой переход отменён".into();
             cx.notify();
+            return;
         }
         if self.version_editing.is_some() { self.close_version_rules(window, cx); return; }
         if self.close_error.take().is_some() {cx.notify();return;}

@@ -11,7 +11,7 @@ const SLOTS: usize = 16;
 pub(crate) struct DirectoryCache<L> {
     pub(crate) cache: HashMap<PathBuf, Arc<L>>,
     pub(crate) errors: HashMap<PathBuf, String>,
-    loading: HashMap<PathBuf, u64>,
+    loading: HashMap<PathBuf, (u64, std::time::Instant)>,
     /// Changed while being read: read once more when the scan returns.
     dirty: HashSet<PathBuf>,
     order: VecDeque<PathBuf>,
@@ -41,6 +41,14 @@ pub(crate) enum Finished {
 
 impl<L> DirectoryCache<L> {
     pub(crate) fn is_loading(&self, folder: &Path) -> bool { self.loading.contains_key(folder) }
+
+    pub(crate) fn pending(&self, folder: &Path, request: u64) -> bool {
+        self.loading.get(folder).is_some_and(|(id, _)| *id == request)
+    }
+
+    pub(crate) fn loading_ms(&self, folder: &Path) -> Option<u128> {
+        self.loading.get(folder).map(|(_, started)| started.elapsed().as_millis())
+    }
 
     pub(crate) fn invalidate_hidden(&mut self, folder: &Path) {
         self.cache.remove(folder);
@@ -78,14 +86,14 @@ impl<L> DirectoryCache<L> {
         // Keep the visible snapshot until its replacement is ready.
         self.errors.remove(folder);
         self.error_order.retain(|path| path != folder);
-        self.loading.insert(folder.to_path_buf(), self.request);
+        self.loading.insert(folder.to_path_buf(), (self.request, std::time::Instant::now()));
         Some(self.request)
     }
 
     /// Stores the result of scan `request`. Folders in `visible` are never
     /// evicted: dropping one would load it again at once, and so on forever.
     pub(crate) fn finish(&mut self, folder: &Path, request: u64, result: Result<L, String>, visible: &HashSet<PathBuf>) -> Finished {
-        if self.loading.get(folder) != Some(&request) { return Finished::Stale; }
+        if !self.pending(folder, request) { return Finished::Stale; }
         self.loading.remove(folder);
         if self.dirty.remove(folder) { return Finished::Reload; }
         match result {
@@ -186,9 +194,15 @@ mod tests {
         let mut dirs = DirectoryCache::<u32>::default();
         let a = Path::new("a");
         let first = dirs.begin(a, false).unwrap();
+        assert!(dirs.pending(a, first));
+        assert!(dirs.loading_ms(a).is_some());
         assert_eq!(dirs.finish(a, first + 1, Ok(9), &none()), Finished::Stale);
         assert!(dirs.is_loading(a));
         assert_eq!(dirs.finish(a, first, Ok(1), &none()), Finished::Stored);
+        assert_eq!(dirs.loading_ms(a), None);
+        let next = dirs.begin(a, true).unwrap();
+        assert!(dirs.pending(a, next));
+        assert!(!dirs.pending(a, first));
     }
 
     #[test]
