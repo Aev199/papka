@@ -1011,11 +1011,6 @@ impl Explorer {
     /// Escape never submits a filesystem change or silently cancels a copy.
     /// It only dismisses transient UI state and a pending Recycle approval.
     pub(crate) fn key_dismiss(&mut self, _: &DismissOverlay, window: &mut Window, cx: &mut Context<Self>) {
-        if self.network.cancel_open() {
-            self.status = "Сетевой переход отменён".into();
-            cx.notify();
-            return;
-        }
         if self.version_editing.is_some() { self.close_version_rules(window, cx); return; }
         if self.close_error.take().is_some() {cx.notify();return;}
         if self.dismiss_project_card(cx) {return;}
@@ -1058,6 +1053,13 @@ impl Explorer {
             || self.context_menu.is_some() || self.confirm_recycle.is_some() || self.bulk_rename.is_some() || !self.bulk_rename_errors.is_empty();
         if self.transfers.pending.is_some() {
             self.resolve_transfer(crate::ConflictChoice::Cancel, cx);
+            window.focus(&self.focus_handle, cx);
+            return;
+        }
+        if !had_popup && self.network.cancel_open() {
+            self.status = "Сетевой переход отменён".into();
+            cx.notify();
+            return;
         }
         self.renaming = false;
         self.bulk_rename = None;
@@ -1070,6 +1072,14 @@ impl Explorer {
         self.address_editing = None;
         self.context_menu = None;
         self.confirm_recycle = None;
+        // Dismissing a dialog must not also clear the file list underneath.
+        if had_popup {
+            self.status = "Отменено, файлы не изменены".into();
+            self.leave_filter_input(window, cx);
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
         self.filter_open = false;
         self.search_mode = false;
         if self.search.active || !self.filter.is_empty() || !self.search.query.is_empty() {
@@ -1078,8 +1088,8 @@ impl Explorer {
             self.search.query.clear();
             self.search_input.update(cx, |input, cx| input.set_value("", window, cx));
             self.status.clear();
-        } else if had_popup {
-            self.status = "Отменено, файлы не изменены".into();
+        } else if self.expanded_pane.take().is_some() {
+            self.pane_bounds.clear();
         }
         let handle = self.focus_handle.clone();
         window.focus(&handle, cx);

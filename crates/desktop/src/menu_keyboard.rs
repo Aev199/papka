@@ -54,6 +54,10 @@ impl Keyboard {
         let current = self.focused.as_ref().and_then(|key| rows.iter().position(|row| &row.key == key));
         rows.get(next_index(rows.len(), current, direction)?).cloned()
     }
+    pub fn edge(&self, last: bool) -> Option<Row> {
+        let rows = self.rows.borrow();
+        if last { rows.last() } else { rows.first() }.cloned()
+    }
     pub fn selected(&self) -> Option<Row> {
         let rows = self.rows.borrow();
         match &self.focused {

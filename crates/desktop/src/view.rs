@@ -3483,11 +3483,15 @@ impl Explorer {
                     }
                     cx.notify(); true
                 }
-                "up" | "down" => {
+                "up" | "down" | "home" | "end" => {
                     let count = rows.len();
                     if count > 0 {
-                        let next = (1..=count).map(|step| if key == "down" { (selected + step) % count }
-                            else { (selected + count - (step % count)) % count })
+                        let next = (1..=count).map(|step| match key {
+                            "home" => step - 1,
+                            "end" => count - step,
+                            "down" => (selected + step) % count,
+                            _ => (selected + count - (step % count)) % count,
+                        })
                             .find(|&index| rows[index].2).unwrap_or(selected);
                         if let Some(menu) = self.context_menu.as_mut() {
                             let open = if menu.cascade.nested.is_some() { menu.cascade.nested.as_mut() } else { menu.cascade.open.as_mut() };
@@ -3513,8 +3517,11 @@ impl Explorer {
         } else {
             match key {
                 "escape" => { self.context_menu = None; cx.notify(); true }
-                "up" | "down" => {
-                    let row = menu.keyboard.choose(if key == "up" { -1 } else { 1 });
+                "up" | "down" | "home" | "end" => {
+                    let row = match key {
+                        "home" | "end" => menu.keyboard.edge(key == "end"),
+                        _ => menu.keyboard.choose(if key == "up" { -1 } else { 1 }),
+                    };
                     if let Some(row) = row {
                         if let Some(menu) = self.context_menu.as_mut() {
                             menu.cascade.close();
