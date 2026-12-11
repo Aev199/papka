@@ -1253,8 +1253,15 @@ impl Explorer {
                 cx.listener(|this,_,_,cx|this.show_all_places(cx))));
         }
         side = side.child(crate::disclosure_motion::reveal("sidebar-body-Места".into(), open("Места"), height, body.into_any_element()));
-        side = side.child(self.section("Избранное", cx));
-        let height = 28. * (self.favorites.len() + usize::from(!self.favorites.contains(&current))) as f32;
+        side = side.child(self.section("Избранное", cx)
+            .when(!self.favorites.contains(&current), |header| header.child(
+                bar_button("favorite-add", "fm/plus.svg", "Добавить текущую папку в избранное", false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        let path = this.pane_path(this.active_side());
+                        this.toggle_favorite(&path, cx);
+                    })))));
+        let height = 28. * self.favorites.len() as f32;
         let mut body = div().flex_none().flex().flex_col();
         for (index,path) in self.favorites.iter().enumerate() {
             let target=path.clone();let tip=path.display().to_string();let name=browser::display_name(path);let drag_name=name.clone();
@@ -1268,10 +1275,6 @@ impl Explorer {
                 .on_drag(FavoriteDrag {index},move |_: &FavoriteDrag,position,_,cx|cx.new(|_|FileDragPreview::new(drag_name.clone(),position,None)))
                 .drag_over::<FavoriteDrag>(|style,_,_,_|style.border_t_1().border_color(rgb(ACCENT)))
                 .on_drop(cx.listener(move |this,data: &FavoriteDrag,_,cx|this.move_favorite(data.index,index,cx))));
-        }
-        if !self.favorites.contains(&current) {
-            body=body.child(self.sidebar_action("favorite-add","fm/plus.svg","Добавить папку",
-                cx.listener(|this,_,_,cx| {let path=this.pane_path(this.active_side());this.toggle_favorite(&path,cx);})));
         }
         side = side.child(crate::disclosure_motion::reveal("sidebar-body-Избранное".into(), open("Избранное"), height, body.into_any_element()));
         let recent = self.recent_rows();
@@ -1354,9 +1357,12 @@ impl Explorer {
             side=side.child(crate::disclosure_motion::reveal("sidebar-body-Сеть".into(),open("Сеть"),height,body.into_any_element()));
         }
         side = side.child(div().mt_3().child(self.drop_zone(cx)));
-        if !self.workspace_names.is_empty() {
-            side = side.child(self.section("Проекты", cx));
-        }
+        side = side.child(self.section("Проекты", cx).child(
+            bar_button("save-workspace", "fm/plus.svg", "Создать проект", false)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.begin_save_workspace(window, cx);
+                }))));
         let height = 28. * self.workspace_names.len() as f32;
         let mut body = div().flex_none().flex().flex_col();
         for (index, name) in self.workspace_names.iter().enumerate() {
@@ -1381,11 +1387,6 @@ impl Explorer {
             );
         }
         side = side.child(crate::disclosure_motion::reveal("sidebar-body-Проекты".into(), open("Проекты"), height, body.into_any_element()));
-        side = side
-            .child(self.sidebar_action("save-workspace", "fm/plus.svg", "Создать проект…",
-                cx.listener(|this, _, window, cx| this.begin_save_workspace(window, cx))))
-            .child(self.sidebar_action("operation-review", "fm/sidebar-history.svg", "Журнал операций",
-                cx.listener(|this, _, _, cx| this.toggle_operation_review(cx))));
         // Full window height like Atlas; its header also drags the window.
         div().w(px(SIDEBAR_WIDTH)).flex_none().h_full().flex().flex_col().bg(rgb(PANEL))
             .border_r_1().border_color(rgb(BORDER))
@@ -1401,6 +1402,8 @@ impl Explorer {
                         cx.notify();
                     }))))
             .child(side)
+            .child(self.sidebar_action("operation-review", "fm/sidebar-history.svg", "Журнал операций",
+                cx.listener(|this, _, _, cx| this.toggle_operation_review(cx))))
             .into_any_element()
     }
 
@@ -2127,7 +2130,7 @@ impl Explorer {
             .when(!selected && !right_target, |tile| tile.hover(|style| style.bg(rgb(HOVER))))
             .relative().overflow_hidden()
             .when_some(plate_part,|tile,(x,y,w,h)|tile.child(div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).rounded(px(ui::CONTROL_RADIUS)).bg(rgb(ACCENT_SOFT))))
-            .when(selected && focused_pane, |tile| tile.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(rgb(ACCENT))))
+            .when(focused_pane && self.selected.as_ref() == Some(&path), |tile| tile.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(rgb(ACCENT))))
             .on_prepaint(track_landing(self.manual_drag.landings.clone(),side,folder.to_path_buf(),path.clone()))
             .children(item_overlays(self.motion.flash_of(&path),
                 is_dir.then(|| self.spring_fill(&crate::spring::SpringTarget::Folder(side, path.clone()))).flatten()))
@@ -2260,7 +2263,7 @@ impl Explorer {
         let tint = themed(tint);
         let mut row = div().id(SharedString::from(format!("row-{}", path.display())))
             .w_full().h(px(morph.as_ref().map_or(row_height(),|m|m.size.y))).pl(px(6.)).pr_2().flex().items_center().gap_2()
-            .border_l_2().border_color(rgb(if selected_bg && focused_pane { ACCENT } else if on_trail && !selected_bg { ACTIVE_PANE } else { bg.unwrap_or(base) }))
+            .border_l_2().border_color(rgb(if focused_pane && self.selected.as_ref() == Some(&path) { ACCENT } else if on_trail && !selected_bg { ACTIVE_PANE } else { bg.unwrap_or(base) }))
             .text_size(px(ui::BODY_TEXT)).text_color(rgb(text)).cursor_pointer()
             .when_some(bg, |this, bg| this.bg(rgb(bg)))
             .when(bg.is_none() && striped, |this| this.bg(rgb(STRIPE)))

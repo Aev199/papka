@@ -561,6 +561,7 @@ struct Explorer {
     workspace_names: Vec<String>,
     workspace_input: Entity<InputState>,
     saving_workspace: bool,
+    clipboard_notice: u64,
     status: String,
     search_input: Entity<InputState>,
     address_input: Entity<InputState>,
@@ -801,6 +802,7 @@ impl Explorer {
             operation_alerts: Vec::new(),
             watcher: None, live_watch_started: false, live_watch_error: None,
             watched_root: None, history_paused: !history_recording, history_recording: Arc::new(std::sync::Mutex::new(history_recording)), unwatched_folders: Default::default(), confirm_recycle: None,
+            clipboard_notice: 0,
             status: prefs_error.unwrap_or_else(|| {
                 // The last run ended on an error: said once, with where the log is.
                 match filemanager_core::guard::take_pending(&filemanager_core::path_utils::app_data_dir()) {
@@ -1024,11 +1026,27 @@ impl Explorer {
             self.clipboard_from_archive(paths, cx);
             return;
         }
-        self.status = match clipboard::write_files(&paths, cut) {
+        let result = clipboard::write_files(&paths, cut);
+        let copied = result.is_ok() && !cut;
+        self.status = match result {
             Ok(()) if cut => format!("Вырезано: {} — вставьте в папке назначения (Ctrl+V)", paths.len()),
             Ok(()) => format!("Скопировано в буфер: {}", paths.len()),
             Err(error) => format!("Буфер обмена недоступен: {error}"),
         };
+        self.clipboard_notice = self.clipboard_notice.wrapping_add(1);
+        if copied {
+            let notice = self.clipboard_notice;
+            let message = self.status.clone();
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.clipboard_notice == notice && this.status == message {
+                        this.status.clear();
+                        cx.notify();
+                    }
+                });
+            }).detach();
+        }
         cx.notify();
     }
 
