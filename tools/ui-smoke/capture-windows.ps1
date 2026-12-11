@@ -17,7 +17,7 @@ public static class PapkaWindow {
 $out = (New-Item -Force -ItemType Directory ui-captures).FullName
 $sample = Join-Path $env:RUNNER_TEMP ('Papka-UI-' + [guid]::NewGuid())
 $folder = Join-Path $sample 'Грозный/РД/Чертежи'
-New-Item -ItemType Directory -Path "$folder/Архив" -Force | Out-Null
+New-Item -ItemType Directory -Path "$folder/Архив","$folder/focus-a","$folder/focus-b" -Force | Out-Null
 foreach ($name in 'План ограждения.dwg','Расчёт распорки.xlsx','Узел крепления.pdf') {
     New-Item -ItemType File -Path (Join-Path $folder $name) | Out-Null
 }
@@ -79,6 +79,41 @@ with sqlite3.connect(db, uri=True) as conn:
     Send-Key '^1'
     Send-Key '{DOWN}'
     Save-Frame '01-single' 1
+    function Assert-Folder([string]$expected) {
+        $db = Join-Path $sample "$ProfileDirectory/workspaces.sqlite3"
+        $check = @'
+import os, pathlib, sqlite3, sys, time
+uri = pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
+deadline = time.monotonic() + 15
+while True:
+    with sqlite3.connect(uri, uri=True) as db:
+        row = db.execute("SELECT left_path FROM workspace_tabs WHERE workspace_name='Default' AND position=0").fetchone()
+    if row and os.path.samefile(row[0], sys.argv[2]):
+        break
+    if time.monotonic() >= deadline:
+        sys.exit(f"Expected {sys.argv[2]}, received {row}")
+    time.sleep(0.4)
+'@
+        python -c $check $db $expected
+        if ($LASTEXITCODE -ne 0) { throw 'Quick filter navigation failed' }
+    }
+    # Backspace edits before the first arrow. The arrow keeps the two
+    # matching folders visible and Enter opens the second one.
+    Send-Key 'f'
+    Send-Key 'ocusx'
+    Send-Key '{BACKSPACE}'
+    Send-Key '{DOWN}'
+    Send-Key '{ENTER}'
+    Assert-Folder (Join-Path $folder 'focus-b')
+    Send-Key '{BACKSPACE}'
+    Assert-Folder $folder
+    Send-Key 'f'
+    Send-Key 'ocus'
+    Send-Key '{DOWN}'
+    Send-Key '{BACKSPACE}'
+    Assert-Folder (Split-Path $folder)
+    Send-Key '{ENTER}'
+    Assert-Folder $folder
     Send-Key '^+s'
     Save-Frame '02-split' 2
     Send-Key '^%s'

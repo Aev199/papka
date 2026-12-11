@@ -1072,20 +1072,49 @@ impl Explorer {
         cx.notify();
     }
 
-    pub(crate) fn key_select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) { if self.palette.is_some() { self.palette_move(1,cx); } else if self.settings.is_some() {self.settings_move(1,cx);} else if self.search.active { self.move_search_selection(1, cx); } else if !self.interface_modal() { self.move_rows(1, cx); } }
-    pub(crate) fn key_select_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) { if self.palette.is_some() { self.palette_move(-1,cx); } else if self.settings.is_some() {self.settings_move(-1,cx);} else if self.search.active { self.move_search_selection(-1, cx); } else if !self.interface_modal() { self.move_rows(-1, cx); } }
+    pub(crate) fn leave_filter_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_input.focus_handle(cx).is_focused(window) {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    fn navigate_rows(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.palette_move(step, cx);
+        } else if self.settings.is_some() {
+            self.settings_move(step, cx);
+        } else if self.search.active {
+            self.leave_filter_input(window, cx);
+            self.move_search_selection(step, cx);
+        } else if !self.interface_modal() {
+            self.leave_filter_input(window, cx);
+            self.move_rows(step, cx);
+        }
+    }
+
+    pub(crate) fn key_select_next(&mut self, _: &SelectNext, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate_rows(1, window, cx);
+    }
+
+    pub(crate) fn key_select_prev(&mut self, _: &SelectPrev, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate_rows(-1, window, cx);
+    }
 
     /// Enter in the quick filter: the selected match opens (a folder, a
     /// file); with nothing matching here, the subfolders are searched.
-    pub(crate) fn key_filter_enter(&mut self, _: &FilterEnter, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn key_filter_enter(&mut self, _: &FilterEnter, window: &mut Window, cx: &mut Context<Self>) {
         if self.search.active {
-            if let Some(index) = self.search.selected { self.open_search_hit(index, cx); }
+            if let Some(index) = self.search.selected {
+                self.leave_filter_input(window, cx);
+                self.open_search_hit(index, cx);
+            }
             return;
         }
         if self.search_mode { self.start_full_search(cx); return; }
         if self.selected_entry().is_none() { self.select_first_match(cx); }
         match self.selected_entry() {
             Some(entry) => {
+                self.leave_filter_input(window, cx);
                 let side = self.active_side();
                 self.open_entry(entry.path, entry.is_directory, side, cx);
             }

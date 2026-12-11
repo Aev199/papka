@@ -2208,8 +2208,9 @@ impl Explorer {
                     target: None, claimed: false, click_menu: MenuTarget::Entry(menu_path.clone()),
                 });
             }))
-            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if this.marquee.is_some() {cx.stop_propagation();return;}
+                this.leave_filter_input(window, cx);
                 if this.is_double_click(event, &path) {
                     this.open_entry(path.clone(), is_dir, side, cx);
                 } else {
@@ -2453,8 +2454,9 @@ impl Explorer {
                     target: None, claimed: false, click_menu: MenuTarget::Entry(menu_path.clone()),
                 });
             }))
-            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if this.marquee.is_some() {cx.stop_propagation();return;}
+                this.leave_filter_input(window, cx);
                 if this.is_double_click(event, &path) {
                     this.open_entry(path.clone(), is_dir, side, cx);
                 } else {
@@ -3009,7 +3011,7 @@ impl Explorer {
                     .tooltip({ let search = self.search_mode; move |window, cx| Tooltip::new(if search {
                         "Поиск в этой папке и во всех вложенных: Enter — найти, ↑ ↓ — выбор, Esc — закрыть."
                     } else {
-                        "Фильтр по имени в этой папке: ↑ ↓ — выбор, Enter — открыть, Shift+Enter — искать во вложенных папках, Esc — закрыть."
+                        "↑ ↓ — перейти к файлам, Enter — открыть, Shift+Enter — искать во вложенных папках, Esc — закрыть фильтр."
                     }).build(window, cx) })
                     .child(Input::new(&self.search_input).h(px(24.)).text_size(px(ui::SECONDARY_TEXT))
                         .prefix(small_icon("fm/search.svg", TEXT_DIM)).cleanable(true))))

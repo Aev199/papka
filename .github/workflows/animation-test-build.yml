@@ -29,7 +29,7 @@ jobs:
           } elseif ("${{ github.ref_name }}" -eq "ui/project-workspace") {
             "PAPKA_VERSION=0.1.109" >> $env:GITHUB_ENV
           } elseif ("${{ github.ref_name }}" -eq "feat/ui-motion-2") {
-            "PAPKA_VERSION=0.1.109" >> $env:GITHUB_ENV
+            "PAPKA_VERSION=0.1.111" >> $env:GITHUB_ENV
           } else {
             "PAPKA_VERSION=0.1.104" >> $env:GITHUB_ENV
           }
@@ -56,10 +56,10 @@ jobs:
           if-no-files-found: error
 
       - name: Capture Windows pane layouts
-        if: github.ref_name == 'review/beta110-ui-polish'
+        if: github.ref_name == 'review/beta110-ui-polish' || github.ref_name == 'feat/ui-motion-2'
         run: ./tools/ui-smoke/capture-windows.ps1 ./dist/Papka-Test.exe
       - uses: actions/upload-artifact@v4
-        if: always() && github.ref_name == 'review/beta110-ui-polish'
+        if: always() && (github.ref_name == 'review/beta110-ui-polish' || github.ref_name == 'feat/ui-motion-2')
         with:
           name: Papka-pane-layouts-${{ github.run_number }}
           path: ui-captures/*.png
