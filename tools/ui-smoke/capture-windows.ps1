@@ -154,4 +154,67 @@ while True:
     $afterModes = @(Copy-Selection)
     if ($afterModes.Count -ne 2) { throw 'File list did not regain keyboard focus after mode changes' }
     Save-Frame '07-marks' 4
+    function Assert-Selection([string[]]$expected, [string]$scenario) {
+        $actual = @(Copy-Selection)
+        if ($actual.Count -ne $expected.Count -or (Compare-Object $actual $expected)) {
+            throw "$scenario changed selection or file focus. Expected $expected, got $actual"
+        }
+    }
+    # Expansion must not overwrite the actual split tree in the saved workspace.
+    Send-Key '{F11}'
+    Start-Sleep -Seconds 3
+    Save-Frame '08-expanded' 4
+    Assert-Selection $afterModes 'Expand'
+    Send-Key '{F11}'
+    Send-Key '^+e'
+    Assert-Selection $afterModes 'Balance'
+    Send-Key '^+w'
+    Save-Frame '09-before-restore' 3
+    Send-Key '^+r'
+    Save-Frame '10-restored' 4
+    Assert-Selection $afterModes 'Restore'
+    Send-Key '^l'
+    Send-Key '{ESC}'
+    Assert-Selection $afterModes 'Address cancel'
+    Send-Key '^k'
+    Send-Key '{ESC}'
+    Assert-Selection $afterModes 'Command palette cancel'
+    # The isolated profile defaults to the dark theme and no automatic theme.
+    Send-Key '^,'
+    Send-Key ' '
+    Send-Key '{ENTER}'
+    Start-Sleep -Seconds 2
+    Save-Frame '11-light' 4
+    Assert-Selection $afterModes 'Preferences'
+    Send-Key '{F11}'
+    # Insert and remove a batch in the synthetic directory only. The watcher
+    # must converge without F5 while both the other panes and selection survive.
+    $batch = @(1..128 | ForEach-Object { Join-Path $folder ('batch-{0:D4}.txt' -f $_) })
+    foreach ($path in $batch) { [IO.File]::WriteAllText($path, 'abcd') }
+    Start-Sleep -Seconds 3
+    Assert-Selection $afterModes 'External batch create'
+    Send-Key 'b'
+    Send-Key 'atch'
+    Send-Key '{DOWN}'
+    Send-Key '^a'
+    $found = @(Copy-Selection | ForEach-Object { [IO.Path]::GetFileName($_) })
+    $names = @($batch | ForEach-Object { [IO.Path]::GetFileName($_) })
+    if ($found.Count -ne 128 -or (Compare-Object $found $names)) { throw "Unexpected filtered batch: $found" }
+    Save-Frame '12-batch' 4
+    Send-Key '{ESC}'
+    Send-Key '{HOME}'
+    foreach ($path in $batch) { [IO.File]::Delete($path) }
+    Start-Sleep -Seconds 3
+    Send-Key '^a'
+    $remaining = @(Copy-Selection)
+    if ($remaining.Count -lt 6 -or @($remaining | Where-Object { $_ -like '*batch-*.txt' }).Count -gt 0) {
+        throw "Stale entries after external removal: $remaining"
+    }
+    Send-Key '{HOME}'
+    Send-Key 'z'
+    Send-Key 'zempty'
+    Save-Frame '13-filter-empty' 4
+    Send-Key '{ESC}'
+    Send-Key '{F11}'
+    Save-Frame '14-final' 4
 } finally { if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }; $app.Dispose() }

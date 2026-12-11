@@ -9,10 +9,11 @@ use filemanager_core::browser::{self, Entry};
 use filemanager_core::format::{format_size, format_time, items_label, kind_label};
 use filemanager_core::places::{containing_place, Place, PlaceKind};
 use filemanager_core::sort::SortKey;
+use filemanager_core::interface::CommandId;
 use filemanager_core::versions::Stacked;
 use filemanager_core::labels::Label;
 use gpui::{
-    anchored, deferred, div, img, rgb_to_hsla, ObjectFit, prelude::*, px, rgba, svg, uniform_list,
+    Focusable, anchored, deferred, div, img, rgb_to_hsla, ObjectFit, prelude::*, px, rgba, svg, uniform_list,
     Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, ElementId, Hsla,
     ExternalPaths, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Stateful, Window,
 };
@@ -538,7 +539,7 @@ impl Explorer {
         self.remember_navigation_view();
         if let Err(error)=self.browser.move_tab(drag.group,drag.index,group,index) {self.status=error.to_string();cx.notify();return;}
         self.prune_group_state(); self.request_navigation_restore();
-        self.marquee=None; self.context_menu=None; self.clear_filter=!self.filter.is_empty(); self.close_search(); cx.notify();
+        self.marquee=None; self.context_menu=None; self.reset_navigation_input(); self.close_search(); cx.notify();
     }
 
     fn group_view(&mut self, group: GroupId, cx: &mut Context<Self>) -> AnyElement {
@@ -1130,15 +1131,41 @@ impl Explorer {
                     .text_color(rgb(if last { TEXT } else { TEXT_MUTED }))
                     .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
                     .child(browser::display_name(folder))
-                    // A click on the current folder edits the path, as in Explorer.
-                    .when(!last, |crumb| crumb.on_click(cx.listener({ let target = target.clone(); move |this, _, _, cx| {
+                    .tooltip({ let full = folder.display().to_string();
+                        move |window, cx| Tooltip::new(full.clone()).build(window, cx) })
+                    // A plain click on the leaf bubbles to the address editor.
+                    .on_click(cx.listener({ let path = target.clone(); move |this, event: &ClickEvent, window, cx| {
+                        if last && !event.modifiers().control { return; }
                         cx.stop_propagation();
-                        this.navigate_side(side, &target, None, cx);
+                        this.focus_group(side, cx);
+                        if event.modifiers().control { this.open_in_new_tab(&path, cx); }
+                        else { this.navigate_side(side, &path, None, cx); }
+                        window.focus(&this.focus_handle, cx);
+                    }}))
+                    .on_mouse_down(MouseButton::Middle, cx.listener({ let path = target.clone(); move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.focus_group(side, cx);
+                        this.open_in_new_tab(&path, cx);
+                        window.focus(&this.focus_handle, cx);
+                    }}))
+                    .on_mouse_down(MouseButton::Right, cx.listener({ let path = target.clone(); move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.focus_group(side, cx);
+                        this.open_menu(event.position, MenuTarget::PathSegment(side, path.clone()), cx);
+                    }}))
+                    .drag_over::<FileDragInfo>(|style, _, _| style.bg(rgb(ACCENT_SOFT)))
+                    .on_drop(cx.listener({ let path = target.clone(); move |this, data: &FileDragInfo, window, cx| {
+                        cx.stop_propagation();
+                        this.drop_files(&data.paths, path.clone(), window.modifiers(), cx);
+                    }}))
+                    .on_drop(cx.listener({ let path = target.clone(); move |this, data: &ExternalPaths, _, cx| {
+                        cx.stop_propagation();
+                        this.drop_into(data.paths(), path.clone(), true, cx);
                     }}))
                     .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                        this.drag_over(crate::DropAt::Nothing, cx);
-                        this.spring_hover(crate::spring::SpringTarget::Folder(side, target.clone()), cx);
-                    })))
+                        this.drag_over(crate::DropAt::Folder(target.clone()), cx);
+                        if !last { this.spring_hover(crate::spring::SpringTarget::Folder(side, target.clone()), cx); }
+                    }))
             );
         }
         // After the current folder: its own subfolders.
@@ -1214,11 +1241,11 @@ impl Explorer {
         div().w_full().h(px(ui::NAV_BAR_HEIGHT)).flex_none().flex().items_center().gap_1().px_2()
             .bg(self.pane_header(side)).border_b_1().border_color(rgb(BORDER))
             .child(icon_button("back", "fm/arrow-left.svg", "Назад (Alt+←)", false, can_back)
-                .on_click(cx.listener(move |this, _, _, cx| {this.focus_group(side,cx);this.go_back(false,cx);})))
+                .on_click(cx.listener(move |this, _, window, cx| {this.focus_group(side,cx);this.go_back(false,cx);window.focus(&this.focus_handle,cx);})))
             .child(icon_button("forward", "fm/arrow-right.svg", "Вперёд (Alt+→)", false, can_forward)
-                .on_click(cx.listener(move |this, _, _, cx| {this.focus_group(side,cx);this.go_back(true,cx);})))
+                .on_click(cx.listener(move |this, _, window, cx| {this.focus_group(side,cx);this.go_back(true,cx);window.focus(&this.focus_handle,cx);})))
             .child(icon_button("up", "fm/arrow-up.svg", "Вверх (Backspace)", false, can_up)
-                .on_click(cx.listener(move |this, _, _, cx| {this.focus_group(side,cx);this.go_up(cx);})))
+                .on_click(cx.listener(move |this, _, window, cx| {this.focus_group(side,cx);this.go_up(cx);window.focus(&this.focus_handle,cx);})))
             .child(div().w_2())
             .child(self.breadcrumbs(side,cx))
             .child(icon_button("favorite-current","fm/star.svg",
@@ -3718,7 +3745,6 @@ impl Explorer {
             MenuTarget::WorkspaceLayout => {
                 let can_split = self.browser.groups.len() < filemanager_core::panes::MAX_GROUPS
                     && self.browser.tab_count() < filemanager_core::panes::MAX_TABS;
-                let multiple = self.browser.groups.len() > 1;
                 for (key, title, shortcut, edge) in [
                     ("layout-right", "Разделить вправо", "Ctrl+Shift+S", Edge::Right),
                     ("layout-down", "Разделить вниз", "Ctrl+Alt+S", Edge::Bottom),
@@ -3729,43 +3755,41 @@ impl Explorer {
                             this.split_group(this.browser.active, edge, None, window, cx);
                         }));
                 }
-                let expanded = self.expanded_pane.is_some();
-                let zoom = if expanded { "Вернуть раскладку" } else { "Развернуть активную панель" };
-                let available = multiple && self.motion.layout.closing.is_none() && !self.search.active;
-                list = list.child(Self::menu_item("layout-expand", "fm/panel-right.svg", zoom, "", false, available)
-                    .menu_action(menu, "layout-expand", available, None, cx, |this, _, window, cx| {
+                let zoom = if self.expanded_pane.is_some() { "Вернуть раскладку" } else { "Развернуть активную панель" };
+                for (key, icon, label, shortcut, command) in [
+                    ("layout-expand", "fm/panel-right.svg", zoom, "F11", CommandId::ExpandPane),
+                    ("layout-balance", "fm/grid.svg", "Выровнять панели", "Ctrl+Shift+E", CommandId::BalancePanes),
+                    ("layout-restore", "fm/undo.svg", "Вернуть закрытую панель", "Ctrl+Shift+R", CommandId::RestorePane),
+                    ("layout-close", "fm/x.svg", "Закрыть активную панель", "Ctrl+Shift+W", CommandId::ClosePane),
+                ] {
+                    let enabled = self.layout_enabled(command);
+                    list = list.child(Self::menu_item(key, icon, label, shortcut, false, enabled)
+                        .menu_action(menu, key, enabled, None, cx, move |this, _, window, cx|
+                            this.layout_command(command, window, cx)));
+                }
+            }
+            MenuTarget::PathSegment(group, path) => {
+                let side = *group;
+                let open = path.clone();
+                let copy = path.clone();
+                let network = path.clone();
+                list = list.child(Self::menu_item("segment-open", "fm/plus.svg", "Открыть в новой вкладке", "", false, true)
+                    .menu_action(menu, "segment-open", true, None, cx, move |this, _, window, cx| {
                         this.context_menu = None;
-                        this.expanded_pane = this.expanded_pane.is_none().then_some(this.browser.active);
-                        this.pane_bounds.clear();
-                        this.dock_hover = None;
+                        this.focus_group(side, cx);
+                        this.open_in_new_tab(&open, cx);
                         window.focus(&this.focus_handle, cx);
-                        cx.notify();
                     }))
-                    .child(Self::menu_item("layout-balance", "fm/grid.svg", "Выровнять панели", "", false, available && !expanded)
-                    .menu_action(menu, "layout-balance", available && !expanded, None, cx, |this, _, _, cx| {
-                        this.context_menu = None;
-                        this.browser.balance_panes();
-                        cx.notify();
-                    }));
-                let restore = self.browser.can_restore_pane() && self.motion.layout.closing.is_none();
-                list = list.child(Self::menu_item("layout-restore", "fm/undo.svg", "Вернуть закрытую панель", "", false, restore)
-                    .menu_action(menu, "layout-restore", restore, None, cx, |this, _, window, cx| {
-                        this.context_menu = None;
-                        this.remember_navigation_view();
-                        if this.browser.restore_pane() {
-                            this.expanded_pane = None;
-                            this.prune_group_state();
-                            this.request_navigation_restore();
-                            window.focus(&this.focus_handle, cx);
-                        }
-                        cx.notify();
-                    }));
-                list = list.child(Self::menu_item("layout-close", "fm/x.svg", "Закрыть активную панель", "Ctrl+Shift+W", false, multiple)
-                    .menu_action(menu, "layout-close", multiple, None, cx, |this, _, window, cx| {
-                        this.context_menu = None;
-                        this.close_active_group(cx);
-                        window.focus(&this.focus_handle, cx);
-                    }));
+                    .child(Self::menu_item("segment-path", "fm/copy.svg", "Копировать путь", "", false, true)
+                        .menu_action(menu, "segment-path", true, None, cx, move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.copy_path(&copy, cx);
+                        }))
+                    .child(Self::menu_item("segment-network", "fm/sidebar-server.svg", "Копировать сетевой путь", "", false, true)
+                        .menu_action(menu, "segment-network", true, None, cx, move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.copy_paths(std::slice::from_ref(&network), crate::CopyAs::Network, cx);
+                        }));
             }
             MenuTarget::Ancestors(group, paths) => {
                 let side = *group;
@@ -4349,6 +4373,9 @@ impl Render for Explorer {
         let edge_moving = self.edge_scroll_frame(cx);
         if self.motion.wants_frame(self.transfers.fraction) || self.spring_filling() || edge_moving { window.request_animation_frame(); }
         if self.clear_filter {
+            if self.search_input.focus_handle(cx).is_focused(window) {
+                window.focus(&self.focus_handle, cx);
+            }
             self.clear_filter = false;
             self.filter.clear();
             self.search.query.clear();
@@ -4632,7 +4659,10 @@ impl Render for Explorer {
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() { Self::key_toggle_hidden(this,event,window,cx); } }))
             .on_action(cx.listener(|this,_: &keys::SplitRight,window,cx| {if !this.interface_modal() {this.split_group(this.browser.active,Edge::Right,None,window,cx);}}))
             .on_action(cx.listener(|this,_: &keys::SplitDown,window,cx| {if !this.interface_modal() {this.split_group(this.browser.active,Edge::Bottom,None,window,cx);}}))
-            .on_action(cx.listener(|this,_: &keys::ClosePane,window,cx| {if !this.interface_modal() {this.close_active_group(cx);window.focus(&this.focus_handle,cx);}}))
+            .on_action(cx.listener(|this,_: &keys::ClosePane,window,cx| this.layout_command(CommandId::ClosePane,window,cx)))
+            .on_action(cx.listener(|this,_: &keys::ExpandPane,window,cx| this.layout_command(CommandId::ExpandPane,window,cx)))
+            .on_action(cx.listener(|this,_: &keys::RestorePane,window,cx| this.layout_command(CommandId::RestorePane,window,cx)))
+            .on_action(cx.listener(|this,_: &keys::BalancePanes,window,cx| this.layout_command(CommandId::BalancePanes,window,cx)))
             .on_action(cx.listener(|this,_: &keys::ReopenTab,_,cx| {if !this.interface_modal() {this.reopen_tab(cx);}}))
             .on_action(cx.listener(|this,_: &keys::PreviousPane,window,cx| {if !this.interface_modal() {this.cycle_pane(true,window,cx);}}))
             .on_action(cx.listener(|this,_: &keys::PaneLeft,window,cx| {if !this.interface_modal() {this.directional_pane(Edge::Left,window,cx);}}))

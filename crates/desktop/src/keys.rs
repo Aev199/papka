@@ -13,7 +13,7 @@ actions!(filemanager, [
     PaletteEnter, SettingsToggle, SettingsApply, OpenPalette, OpenSettings, Back, Forward, Up, NewTab, CloseTab, NextTab, PrevTab, Split, Refresh, Stage, Find,
     AddressBar, RenameSelected, NewFolder, DismissOverlay, SelectNext, SelectPrev,
     SelectFirst, SelectLast, SelectPageDown, SelectPageUp, OpenSelected, ColumnLeft, ColumnRight, RecycleSelected,
-    SplitRight, SplitDown, ClosePane, ReopenTab, PreviousPane, PaneLeft, PaneRight, PaneUp, PaneDown,
+    SplitRight, SplitDown, ClosePane, ExpandPane, RestorePane, BalancePanes, ReopenTab, PreviousPane, PaneLeft, PaneRight, PaneUp, PaneDown,
     ToggleHidden, SwitchPane, ToggleSidebar, ToggleInspector, ViewList, ViewColumns,
     CopyPath, SelectAll, ExtendNext, ExtendPrev, ClipboardCopy, ClipboardCut, ClipboardPaste, UndoLast,
     OpenJump, FilterEnter, FilterSearch, LabelWork, LabelReview, LabelIssued, LabelObsolete, LabelImportant, LabelClear,
@@ -69,6 +69,9 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-shift-d", Stage, Some(CONTEXT)),
         KeyBinding::new("ctrl-shift-s", SplitRight, Some(CONTEXT)),
         KeyBinding::new("ctrl-alt-s", SplitDown, Some(CONTEXT)),
+        KeyBinding::new("f11", ExpandPane, Some(CONTEXT)),
+        KeyBinding::new("ctrl-shift-r", RestorePane, Some(CONTEXT)),
+        KeyBinding::new("ctrl-shift-e", BalancePanes, Some(CONTEXT)),
         KeyBinding::new("ctrl-shift-w", ClosePane, Some(CONTEXT)),
         KeyBinding::new("ctrl-shift-t", ReopenTab, Some(CONTEXT)),
         KeyBinding::new("shift-tab", PreviousPane, Some(CONTEXT)),
@@ -355,6 +358,13 @@ impl Explorer {
         self.request_navigation_restore();
     }
 
+    /// Ctrl+F can own the keyboard even with an empty quick filter.
+    pub(crate) fn reset_navigation_input(&mut self) {
+        self.clear_filter |= self.filter_open || self.search_mode || !self.filter.is_empty() || !self.search.query.is_empty();
+        self.filter_open = false;
+        self.search_mode = false;
+    }
+
     /// Use after structural changes that can activate a different tab.
     pub(crate) fn request_navigation_restore(&mut self) {
         self.name_tips.clear();
@@ -370,7 +380,7 @@ impl Explorer {
         self.selected_history_event = None;
         self.confirm_recycle = None;
         self.context_menu = None;
-        self.clear_filter = !self.filter.is_empty();
+        self.reset_navigation_input();
         self.close_search();
     }
 
@@ -444,7 +454,7 @@ impl Explorer {
                 return;
             }
             self.close_search();
-            self.clear_filter = !self.filter.is_empty();
+            self.reset_navigation_input();
         }
         self.browser.active_pane_mut().discard_pending_view();
         self.anchor = select.clone();
@@ -710,7 +720,7 @@ impl Explorer {
             self.selected_history_event = None;
             self.confirm_recycle = None;
             self.context_menu = None;
-            self.clear_filter = !self.filter.is_empty();
+            self.reset_navigation_input();
             // Back out to a parent: the subfolder it came from is selected
             // and lit, as after «Наверх».
             let now = self.pane_path(side);
@@ -751,7 +761,7 @@ impl Explorer {
             if self.browser.active_pane().pending_view().is_some() || filemanager_core::path_utils::is_network_path(&self.pane_path(active)) {
                 self.load_directory(self.pane_path(active), true, cx);
             }
-            self.clear_filter = !self.filter.is_empty();
+            self.reset_navigation_input();
             self.select_first_when_loaded=false;
             self.address_editing=None;
             self.selected = None; self.marked.clear(); self.anchor = None;
@@ -817,14 +827,9 @@ impl Explorer {
         cx.notify();
     }
 
-    pub(crate) fn split_group(&mut self, group: GroupId, mut edge: crate::Edge,
+    pub(crate) fn split_group(&mut self, group: GroupId, edge: crate::Edge,
         tab: Option<(GroupId,usize)>, window: &mut Window, cx: &mut Context<Self>) {
-        let available=window.viewport_size().width/px(1.)
-            - if self.show_sidebar {220.} else {0.} - if self.show_inspector {260.} else {0.};
-        let width=self.pane_measured_widths.get(&group).copied().unwrap_or(available/self.browser.groups.len() as f32).min(available);
-        if width<480. && matches!(edge,crate::Edge::Left|crate::Edge::Right) {
-            edge=if edge==crate::Edge::Left {crate::Edge::Top} else {crate::Edge::Bottom};
-        }
+        if self.motion.layout.closing.is_some() || self.interface_modal() || self.renaming || self.creating_folder { return; }
         // A sole tab dragged onto its own edge must not destroy its source.
         if tab.is_some_and(|(src,_)|src==group && self.browser.group(group).is_some_and(|g|g.tabs.len()==1)) {return;}
         self.remember_navigation_view();
@@ -836,7 +841,9 @@ impl Explorer {
 
     pub(crate) fn split_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.interface_modal() || self.renaming || self.creating_folder { return; }
-        self.split_group(self.browser.active, crate::Edge::Right, None, window, cx);
+        let side = self.browser.active;
+        let edge = if self.pane_width_for(side) < 480. { crate::Edge::Bottom } else { crate::Edge::Right };
+        self.split_group(side, edge, None, window, cx);
     }
 
     pub(crate) fn copy_path(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -1318,7 +1325,7 @@ impl Explorer {
             self.address_editing=None;
             self.selected=None; self.marked.clear(); self.anchor=None; self.marquee=None;
             self.confirm_recycle=None; self.context_menu=None;
-            self.clear_filter=!self.filter.is_empty(); self.close_search();
+            self.reset_navigation_input(); self.close_search();
             cx.notify();
         }
     }
@@ -1364,7 +1371,7 @@ impl Explorer {
         self.remember_navigation_view();
         self.browser.close_group(self.browser.active); self.prune_group_state();
         self.request_navigation_restore();self.dock_hover=None;
-        self.select_first_when_loaded=false;self.address_editing=None;self.clear_filter=!self.filter.is_empty();self.close_search();cx.notify();
+        self.select_first_when_loaded=false;self.address_editing=None;self.reset_navigation_input();self.close_search();cx.notify();
     }
     pub(crate) fn reopen_tab(&mut self, cx: &mut Context<Self>) {
         self.remember_navigation_view();

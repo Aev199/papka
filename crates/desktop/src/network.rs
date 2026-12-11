@@ -118,7 +118,7 @@ impl Explorer {
                         this.name_tips.clear();
                         this.selected=None;this.marked.clear();this.anchor=None;
                         this.select_first_when_loaded=false;
-                        this.clear_filter=!this.filter.is_empty();
+                        this.reset_navigation_input();
                         this.selected_history_event=None;this.confirm_recycle=None;this.context_menu=None;
                         this.close_search();
                         let folder=this.pane_path(group);

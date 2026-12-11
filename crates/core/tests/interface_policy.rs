@@ -128,7 +128,7 @@ fn fresh_preferences_prioritize_files_over_inspector() {
 fn panel_and_tab_commands_expose_group_and_shortcut() {
     use CommandId::*;
     let all=commands("");
-    for id in [SplitRight,SplitDown,ClosePane,ReopenTab,NextPane,PreviousPane,PaneLeft,PaneRight,PaneUp,PaneDown,NextTab,PreviousTab] {
+    for id in [SplitRight,SplitDown,ClosePane,ExpandPane,RestorePane,BalancePanes,ReopenTab,NextPane,PreviousPane,PaneLeft,PaneRight,PaneUp,PaneDown,NextTab,PreviousTab] {
         let command=all.iter().find(|c|c.id==id).unwrap();
         assert_eq!(command.group,"Вкладки и панели");
         assert!(!command.shortcut.is_empty());

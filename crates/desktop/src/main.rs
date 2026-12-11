@@ -338,6 +338,7 @@ enum MenuTarget {
     /// The status bar's «Тип»: the kinds of files in the active pane.
     Kinds,
     Ancestors(GroupId, Vec<PathBuf>),
+    PathSegment(GroupId, PathBuf),
     WorkspaceLayout,
     /// A › of the path bar: the subfolders of the folder before it, the
     /// next part of the path (if any) marked, to jump to one in the pane.
@@ -2481,7 +2482,7 @@ impl Explorer {
             Ok(()) => {
                 self.selected = None; self.marked.clear(); self.anchor = None;
                 self.select_first_when_loaded = false;
-                self.clear_filter = !self.filter.is_empty();
+                self.reset_navigation_input();
                 self.selected_history_event = None;
                 self.confirm_recycle = None;
                 format!("Открыта папка {}", candidate.display())

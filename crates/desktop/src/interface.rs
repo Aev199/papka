@@ -208,6 +208,46 @@ impl Explorer {
             cx.notify();
         }
     }
+    pub(crate) fn layout_enabled(&self, command: CommandId) -> bool {
+        if self.motion.layout.closing.is_some() { return false; }
+        let multiple = self.browser.groups.len() > 1;
+        match command {
+            CommandId::RestorePane => self.browser.can_restore_pane(),
+            CommandId::ExpandPane => multiple && !self.search.active,
+            CommandId::BalancePanes => multiple && !self.search.active && self.expanded_pane.is_none(),
+            CommandId::ClosePane => multiple,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn layout_command(&mut self, command: CommandId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.interface_modal() || !self.can_open_interface() || self.quick_look.is_some()
+            || !self.layout_enabled(command) { return; }
+        self.context_menu = None;
+        match command {
+            CommandId::ExpandPane => {
+                self.expanded_pane = self.expanded_pane.is_none().then_some(self.browser.active);
+                self.pane_bounds.clear();
+                self.dock_hover = None;
+            }
+            CommandId::BalancePanes => self.browser.balance_panes(),
+            CommandId::RestorePane => {
+                self.remember_navigation_view();
+                if self.browser.restore_pane() {
+                    self.expanded_pane = None;
+                    self.prune_group_state();
+                    self.request_navigation_restore();
+                }
+            }
+            CommandId::ClosePane => self.close_active_group(cx),
+            _ => return,
+        }
+        self.address_editing = None;
+        self.leave_filter_input(window, cx);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
     fn command_enabled(&self, command: &CommandSpec) -> bool {
         if !command.enabled(
             self.selected.is_some() || !self.marked.is_empty(),
@@ -220,7 +260,8 @@ impl Explorer {
             CommandId::Split | CommandId::SplitRight | CommandId::SplitDown =>
                 self.browser.groups.len() < filemanager_core::panes::MAX_GROUPS &&
                 self.browser.tab_count() < filemanager_core::panes::MAX_TABS,
-            CommandId::ClosePane => self.browser.groups.len()>1,
+            CommandId::ExpandPane | CommandId::BalancePanes | CommandId::RestorePane | CommandId::ClosePane =>
+                self.layout_enabled(command.id),
             CommandId::Back => self.browser.active().active().can_go_back(),
             CommandId::Forward => self.browser.active().active().can_go_forward(),
             CommandId::Up => self.browser.active().active().path.parent().is_some(),
@@ -262,7 +303,7 @@ impl Explorer {
             Split => self.split_active(window, cx),
             SplitRight => self.split_group(self.browser.active,crate::Edge::Right,None,window,cx),
             SplitDown => self.split_group(self.browser.active,crate::Edge::Bottom,None,window,cx),
-            ClosePane => self.close_active_group(cx),
+            ClosePane | ExpandPane | RestorePane | BalancePanes => self.layout_command(command.id, window, cx),
             ReopenTab => self.reopen_tab(cx),
             NextPane => self.cycle_pane(false,window,cx),
             PreviousPane => self.cycle_pane(true,window,cx),
@@ -938,7 +979,8 @@ fn command_icon(id: CommandId) -> &'static str {
         CloseTab => "fm/x.svg",
         PinTab => "fm/layers.svg",
         Split | SplitRight | SplitDown | ClosePane | NextPane | PreviousPane | PaneLeft | PaneRight | PaneUp | PaneDown => "fm/split.svg",
-        ReopenTab => "fm/undo.svg",
+        ExpandPane | BalancePanes => "fm/workspace.svg",
+        ReopenTab | RestorePane => "fm/undo.svg",
         NextTab | PreviousTab => "fm/layers.svg",
         Back => "fm/arrow-left.svg",
         Forward => "fm/arrow-right.svg",
