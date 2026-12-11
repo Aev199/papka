@@ -25,7 +25,7 @@ pub(crate) const TAB_CLOSE: Duration = Duration::from_millis(140);
 /// Time constant of the progress bar's glide.
 const PROGRESS_TAU: f32 = 0.1;
 /// How far a folder's contents travel when they come in.
-pub(crate) const SLIDE: f32 = 10.;
+pub(crate) const SLIDE: f32 = 5.;
 
 /// Strength of a new item's light `elapsed` after it came on screen: from
 /// full to nothing, fading faster at first.
@@ -248,17 +248,18 @@ impl Motion {
         let old = self.entrances.get(&group);
         let changed = old.is_some_and(|e| e.mode != mode);
         let switch = changed && old.is_some_and(|e|e.folder==path);
+        let rapid = old.and_then(|e| e.started).is_some_and(|t| t.elapsed() < LIST_APPEAR);
         let way = old.map_or(0., |e| direction(&e.folder, path));
         self.entrances.insert(group, Entrance { folder: path.to_path_buf(), mode,
-            way: if mode == 'c' { 0. } else { way },
-            from: if switch {1.} else if changed { 0.1 } else { 0.35 }, started: switch.then(||Instant::now()-LIST_APPEAR) });
+            way: if mode == 'c' || rapid { 0. } else { way },
+            from: if switch || rapid {1.} else {0.65}, started: switch.then(||Instant::now()-LIST_APPEAR) });
     }
 
     /// (opacity, horizontal offset), starting when the contents first arrive.
     pub(crate) fn list_appearance(&mut self, group: GroupId) -> (f32, f32) {
         let Some(e) = self.entrances.get_mut(&group) else { return (1., 0.); };
         let started = *e.started.get_or_insert_with(Instant::now);
-        if !crate::theme::animations() || e.mode == 'c' { return (1., 0.); }
+        if !crate::theme::animations() || e.mode == 'c' || e.from == 1. { return (1., 0.); }
         let t = ease_out(started.elapsed(), crate::motion_policy::diagnostic_span(LIST_APPEAR));
         if t < 1. { self.late_frame.set(true); }
         (e.from + (1. - e.from) * t, e.way * SLIDE * (1. - t))
@@ -377,7 +378,7 @@ impl Motion {
         drop(pictures);
         if !crate::theme::animations() || self.plate.as_ref().is_some_and(|plate| plate.4.elapsed() >= crate::motion_policy::diagnostic_span(PLATE)) { self.plate = None; }
         let entering = crate::theme::animations() && self.entrances.values().any(|e|
-            e.mode != 'c' && e.started.is_some_and(|at| at.elapsed() < crate::motion_policy::diagnostic_span(LIST_APPEAR)));
+            e.mode != 'c' && e.from < 1. && e.started.is_some_and(|at| at.elapsed() < crate::motion_policy::diagnostic_span(LIST_APPEAR)));
         let tile_moving=self.tile_plate.active(Instant::now(),crate::theme::animations());
         entering || tile_moving || flashing || self.opened_tab.is_some() || self.closed_tab.is_some() || gliding || line_moving || pictures_coming || self.plate.is_some()
     }
@@ -465,6 +466,19 @@ mod tests {
         assert_eq!(ease_out(Duration::ZERO, TAB_OPEN), 0.);
         assert_eq!(ease_out(TAB_OPEN, TAB_OPEN), 1.);
         assert!(ease_out(TAB_OPEN / 2, TAB_OPEN) > 0.5);
+    }
+
+    #[test]
+    fn fast_navigation_does_not_replay_entrances() {
+        let mut motion = Motion::default();
+        let g = GroupId(1);
+        motion.list_location(g, Path::new("/a"), 'l');
+        for folder in ["/a/b", "/a", "/a/c"] {
+            motion.entrances.get_mut(&g).unwrap().started = Some(Instant::now());
+            motion.list_location(g, Path::new(folder), 'l');
+            assert_eq!(motion.list_appearance(g), (1., 0.));
+            assert!(!motion.wants_frame(None));
+        }
     }
 
     #[test]

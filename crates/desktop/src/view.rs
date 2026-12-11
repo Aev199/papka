@@ -534,8 +534,10 @@ impl Explorer {
         }
         self.manual_drag.landings.scope(group.0,&self.pane_path(group),scope_key);
         if let Some(spatial)=self.motion.spatial.get(&group){spatial.scope(scope_key);}
+        // Geometry already animates shared items. Do not first wait for an invisible fade.
+        let fade = crate::theme::animations() && !self.motion.spatial.contains_key(&group);
         let (opacity,commit)=self.motion.modes.get_mut(&group).map_or((1.,None),|m|{
-            let (opacity,_,commit)=m.transition.sample(now,crate::theme::animations());
+            let (opacity,_,commit)=m.transition.sample(now,fade);
             if m.transition.active(){self.motion.late_frame.set(true);} (opacity,commit)
         });
         let reveal=commit.and_then(|mode|{
