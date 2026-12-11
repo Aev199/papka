@@ -111,16 +111,19 @@ fn close_pane_reopens_active_first_without_duplicating_pinned_tabs() {
     w.toggle_pin(pane, 0);
     w.new_tab(pane, &sub).unwrap();
     w.active_group_mut().set_view(ViewMode::Thumbnails);
-    w.active_mut().set_column_width(sub.clone(), Some(350.));
+    // Windows temp paths may use an 8.3 alias. Capture exactly what the tab displays.
+    let opened = w.active_pane().path.clone();
+    assert_eq!(std::fs::canonicalize(&opened).unwrap(), std::fs::canonicalize(&sub).unwrap());
+    w.active_mut().set_column_width(opened.clone(), Some(350.));
     w.new_tab(pane, dir.path()).unwrap();
     w.group_mut(pane).unwrap().active_tab = 1;
     w.close_group(pane);
     assert_eq!(w.tab_count(), 2);
     assert!(w.active_group().tabs[1].pinned);
     assert!(w.reopen_closed());
-    assert_eq!(w.active_pane().path, sub);
+    assert_eq!(w.active_pane().path, opened);
     assert_eq!(w.active_group().view(), ViewMode::Thumbnails);
-    assert_eq!(w.active().column_width(&sub), Some(350.));
+    assert_eq!(w.active().column_width(&opened), Some(350.));
     assert!(w.reopen_closed());
     assert!(!w.reopen_closed());
 }
@@ -179,4 +182,19 @@ fn pane_undo_preserves_live_changes_and_never_duplicates_pinned_tabs() {
     w.close_group(right);
     assert!(w.reopen_closed());
     assert!(!w.restore_pane());
+}
+
+#[test]
+fn restoring_a_pane_keeps_previously_closed_tabs_in_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = Workspace::new(dir.path()).unwrap();
+    let pane = w.split(w.active, Edge::Right, None).unwrap();
+    w.new_tab(pane, dir.path()).unwrap();
+    w.close_tab(pane, 1);
+    w.close_group(pane);
+    assert!(w.restore_pane());
+    assert!(w.reopen_closed());
+    assert_eq!(w.active, pane);
+    assert_eq!(w.active_group().tabs.len(), 2);
+    assert!(!w.reopen_closed());
 }

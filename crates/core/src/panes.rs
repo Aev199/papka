@@ -189,7 +189,23 @@ impl Node {
 pub struct Workspace {
     pub groups: Vec<Group>, pub root: Node, pub active: GroupId,
     closed_pane: Option<(Group, Node, GroupId)>,
-    next_id: u64, closed: Vec<(GroupId, PathBuf, ViewMode, Vec<(PathBuf,u16)>)>, recent: Vec<GroupId>,
+    next_id: u64, closed: Vec<ClosedTab>, recent: Vec<GroupId>,
+}
+
+#[derive(Clone, Debug)]
+struct ClosedTab {
+    owner: GroupId,
+    tab_id: u64,
+    path: PathBuf,
+    view: ViewMode,
+    widths: Vec<(PathBuf, u16)>,
+}
+
+impl ClosedTab {
+    fn snapshot(owner: GroupId, tab: &Tab, fallback: ViewMode) -> Self {
+        Self { owner, tab_id: tab.id(), path: tab.pane.path.clone(),
+            view: tab.view.unwrap_or(fallback), widths: tab.column_widths.clone() }
+    }
 }
 fn invalid(message: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, message) }
 impl Workspace {
@@ -230,7 +246,7 @@ impl Workspace {
     }
     fn remember(&mut self, id: GroupId, tab: &Tab) {
         let view = tab.view.unwrap_or_else(|| self.group(id).map_or(ViewMode::Columns, |g| ViewMode::from_miller(g.miller)));
-        self.closed.push((id, tab.pane.path.clone(), view, tab.column_widths.clone()));
+        self.closed.push(ClosedTab::snapshot(id, tab, view));
         if self.closed.len() > CLOSED_TABS_REMEMBERED { self.closed.remove(0); }
     }
     fn remove_tab(&mut self, id: GroupId, index: usize) -> Tab {
@@ -255,12 +271,16 @@ impl Workspace {
     }
     pub fn reopen_closed(&mut self) -> bool {
         if self.tab_count() >= MAX_TABS { return false; }
-        while let Some((id,path,view,widths)) = self.closed.pop() {
-            if self.closed_pane.as_ref().is_some_and(|(g, _, _)| g.id == id) {
-                self.closed_pane = None;
-            }
+        while let Some(ClosedTab { owner: id, tab_id, path, view, widths }) = self.closed.pop() {
             let target = if self.group(id).is_some() { id } else { self.active };
-            if self.new_tab(target, path).is_ok() { self.active_group_mut().set_view(view); self.active_mut().column_widths = widths; return true; }
+            if self.new_tab(target, path).is_ok() {
+                if self.closed_pane.as_ref().is_some_and(|(g, _, _)| g.tabs.iter().any(|t| t.id() == tab_id)) {
+                    self.closed_pane = None;
+                }
+                self.active_group_mut().set_view(view);
+                self.active_mut().column_widths = widths;
+                return true;
+            }
         } false
     }
     pub fn move_tab_within(&mut self, id: GroupId, from: usize, to: usize) {
@@ -319,7 +339,7 @@ impl Workspace {
             .chain(std::iter::once(active));
         let closed: Vec<_> = indices.filter_map(|i| source.tabs.get(i))
             .filter(|tab| !tab.pinned)
-            .map(|tab| (id, tab.pane.path.clone(), tab.view.unwrap_or(fallback), tab.column_widths.clone()))
+            .map(|tab| ClosedTab::snapshot(id, tab, fallback))
             .collect();
         self.closed.extend(closed);
         self.closed.drain(..self.closed.len().saturating_sub(CLOSED_TABS_REMEMBERED));
@@ -358,7 +378,8 @@ impl Workspace {
             *tab = self.remove_tab(neighbour, index);
         }
         let id = group.id;
-        self.closed.retain(|(owner, _, _, _)| *owner != id);
+        // Tabs individually closed before the pane was closed remain recoverable.
+        self.closed.retain(|entry| !group.tabs.iter().any(|tab| tab.id() == entry.tab_id));
         self.groups.push(group);
         self.root = tree;
         self.focus(id);
