@@ -217,6 +217,15 @@ impl Render for FileDragPreview {
                 DropAt::Folder(folder) => drop_word(&mode.first, mode.from_archive, folder, modifiers.control, modifiers.shift),
             }
         });
+        let caption = word.zip(self.mode.as_ref()).map(|(action, mode)| {
+            let target = mode.target.borrow();
+            match &target.at {
+                DropAt::Folder(path) if action != "Переставить" => {
+                    format!("{action} → {}", browser::display_name(path))
+                }
+                _ => action.to_owned(),
+            }
+        });
         // No shell lookup or disk access while painting a drag ghost.
         let glyph = self.mode.as_ref().map(|mode| {
             if mode.count > 1 { "fm/layers.svg" } else { "fm/file.svg" }
@@ -244,7 +253,7 @@ impl Render for FileDragPreview {
                         .text_color(rgb(theme::SELECTION_TEXT))))
                     .child(div().max_w(px(240.)).truncate().child(self.name.clone()))
                     // What a release here does; Ctrl and Shift change it at once.
-                    .when_some(word, |chip, word| chip.child(div().px_1p5().rounded_sm().text_size(px(11.))
+                    .when_some(caption, |chip, word| chip.child(div().max_w(px(230.)).truncate().px_1p5().rounded_sm().text_size(px(11.))
                         .bg(rgb(theme::PRIMARY_HOVER)).child(word)))
             )
     }
