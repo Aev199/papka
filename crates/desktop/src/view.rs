@@ -568,7 +568,7 @@ impl Explorer {
         let ghosts=spatial.as_ref().map_or_else(Vec::new,|m|m.ghosts(&self.pane_path(group),now));
         let body=div().relative().flex_1().min_h_0().overflow_hidden()
             .child(div().size_full().opacity(if measuring{0.001}else if shared{1.}else{opacity}).child(body))
-            .children(ghosts.into_iter().map(|ghost|{let selected=self.is_selected(&ghost.path);spatial_ghost(ghost,selected)}))
+            .children(ghosts.into_iter().map(|ghost|{let selected=group == self.active_side() && self.is_selected(&ghost.path);spatial_ghost(ghost,selected)}))
             .when(measuring,|body|body.child(crate::popup_motion::shield()))
             .children(landing_ghosts.into_iter().map(landing_ghost))
             .on_prepaint(move|bounds,_,_| {
@@ -1580,7 +1580,7 @@ impl Explorer {
                         if top>=height{return None;}
                         let entry=&listing.entries[i];
                         Some(crate::column_reveal::RowSnapshot{path:entry.path.clone(),name:entry.name.clone(),
-                            directory:entry.is_directory,top,height:row_h,selected:self.is_selected(&entry.path)})
+                            directory:entry.is_directory,top,height:row_h,selected:side == self.active_side() && self.is_selected(&entry.path)})
                     }).collect()
                 })};
                 if let Some(presence)=self.motion.column_presence.get_mut(&side){presence.snapshot(folder,snapshots);}
@@ -1923,7 +1923,9 @@ impl Explorer {
                             "Папка пуста".to_string()
                         } else if let Some(kind) = self.kinds.get(side) {
                             format!("Нет файлов «{}» — фильтр «Тип» внизу", kind.name())
-                        } else if !self.filter.is_empty() && folder == self.pane_path(self.active_side()) {
+                        } else if let Some(label) = self.label_filter(side) {
+                            format!("Нет файлов с меткой «{}»", label.name())
+                        } else if side == self.active_side() && !self.filter.is_empty() && folder == self.pane_path(side) {
                             format!("Нет имён, содержащих «{}». Enter — искать во вложенных папках", self.filter)
                         } else {
                             "Только скрытые файлы".to_string()
@@ -2087,7 +2089,11 @@ impl Explorer {
                     .child(div().flex().items_center().gap_2().text_color(rgb(DANGER))
                         .child(icon("fm/alert.svg", DANGER)).child("Не удалось открыть папку"))
                     .child(div().text_color(rgb(TEXT_MUTED)).child(error.clone()))
-                    .child(div().text_color(rgb(TEXT_DIM)).child("F5 — повторить"))
+                    .child(text_button(SharedString::from(format!("retry-folder-{}-{}", side.0, folder.display())), "Повторить", ButtonKind::Ghost)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.load_directory(folder.clone(), true, cx);
+                        })))
             );
         } else {
             column = column.child(
@@ -2107,8 +2113,8 @@ impl Explorer {
         let is_dir = entry.is_directory;
         let morph=self.motion.spatial.get(&side).filter(|_|folder==self.pane_path(side))
             .and_then(|m|m.shared_pose(&path,m.sample_time()));
-        let selected = self.is_selected(&path);
         let focused_pane = side == self.active_side();
+        let selected = focused_pane && self.is_selected(&path);
         let columns=crate::thumbs::columns(self.pane_width_for(side));
         let plate=focused_pane.then(||self.motion.tile_plate.sample(side.0,folder,columns,std::time::Instant::now(),crate::theme::animations())).flatten();
         let plate_part=plate.and_then(|at|crate::tile_selection::coverage(at,position,columns,
@@ -2196,7 +2202,7 @@ impl Explorer {
             })
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
-                if !this.is_selected(&menu_path) {
+                if side != this.active_side() || !this.is_selected(&menu_path) {
                     this.navigate_side(side, &menu_folder, Some(menu_path.clone()), cx);
                 }
                 let paths = if this.is_selected(&menu_path) { this.selection() } else { vec![menu_path.clone()] };
@@ -2221,8 +2227,8 @@ impl Explorer {
         let is_dir = entry.is_directory;
         let morph=self.motion.spatial.get(&side).filter(|_|folder==self.pane_path(side))
             .and_then(|m|m.shared_pose(&path,m.sample_time()));
-        let selected = self.is_selected(&path);
         let focused_pane = side == self.active_side();
+        let selected = focused_pane && self.is_selected(&path);
         // The selection sliding to this row: the part of it over each row
         // it passes is drawn under the row's text; the row it goes to shows
         // its own colour only once it is there.
@@ -2439,7 +2445,7 @@ impl Explorer {
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
                 // Right-click inside the selection keeps it for batch actions.
-                if !this.is_selected(&menu_path) {
+                if side != this.active_side() || !this.is_selected(&menu_path) {
                     this.navigate_side(side, &menu_folder, Some(menu_path.clone()), cx);
                 }
                 // As in Explorer the menu opens on release; dragging instead

@@ -2,7 +2,7 @@ name: Papka animation test build
 
 on:
   push:
-    branches: [feat/native-gpui-foundation, feat/ui-motion-2, ui/project-workspace]
+    branches: [feat/native-gpui-foundation, feat/ui-motion-2, ui/project-workspace, review/beta110-ui-polish]
     paths: ['.github/workflows/animation-test-build.yml', '.github/ui-motion-test-request.txt']
   workflow_dispatch:
 
@@ -24,7 +24,9 @@ jobs:
       - name: Stamp test build
         run: |
           $commit = (git rev-parse --short HEAD)
-          if ("${{ github.ref_name }}" -eq "ui/project-workspace") {
+          if ("${{ github.ref_name }}" -eq "review/beta110-ui-polish") {
+            "PAPKA_VERSION=0.1.110" >> $env:GITHUB_ENV
+          } elseif ("${{ github.ref_name }}" -eq "ui/project-workspace") {
             "PAPKA_VERSION=0.1.109" >> $env:GITHUB_ENV
           } elseif ("${{ github.ref_name }}" -eq "feat/ui-motion-2") {
             "PAPKA_VERSION=0.1.109" >> $env:GITHUB_ENV
@@ -52,3 +54,14 @@ jobs:
           path: dist/
           retention-days: 3
           if-no-files-found: error
+
+      - name: Capture Windows pane layouts
+        if: github.ref_name == 'review/beta110-ui-polish'
+        run: ./tools/ui-smoke/capture-windows.ps1 ./dist/Papka-Test.exe
+      - uses: actions/upload-artifact@v4
+        if: always() && github.ref_name == 'review/beta110-ui-polish'
+        with:
+          name: Papka-pane-layouts-${{ github.run_number }}
+          path: ui-captures/*.png
+          retention-days: 3
+          if-no-files-found: warn
