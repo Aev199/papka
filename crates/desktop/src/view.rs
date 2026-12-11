@@ -3724,6 +3724,19 @@ impl Explorer {
                         this.browser.balance_panes();
                         cx.notify();
                     }));
+                let restore = self.browser.can_restore_pane() && self.motion.layout.closing.is_none();
+                list = list.child(Self::menu_item("layout-restore", "fm/undo.svg", "Вернуть закрытую панель", "", false, restore)
+                    .menu_action(menu, "layout-restore", restore, None, cx, |this, _, window, cx| {
+                        this.context_menu = None;
+                        this.remember_navigation_view();
+                        if this.browser.restore_pane() {
+                            this.expanded_pane = None;
+                            this.prune_group_state();
+                            this.request_navigation_restore();
+                            window.focus(&this.focus_handle, cx);
+                        }
+                        cx.notify();
+                    }));
                 list = list.child(Self::menu_item("layout-close", "fm/x.svg", "Закрыть активную панель", "Ctrl+Shift+W", false, multiple)
                     .menu_action(menu, "layout-close", multiple, None, cx, |this, _, window, cx| {
                         this.context_menu = None;

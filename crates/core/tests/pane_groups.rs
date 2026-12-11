@@ -151,3 +151,32 @@ fn balancing_three_panes_keeps_focus_and_equalizes_area() {
     let Node::Split { ratio, .. } = *second else { panic!() };
     assert_eq!(ratio, 0.5);
 }
+
+#[test]
+fn pane_undo_preserves_live_changes_and_never_duplicates_pinned_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = Workspace::new(dir.path()).unwrap();
+    let left = w.active;
+    let right = w.split(left, Edge::Right, None).unwrap();
+    w.set_ratio(&[], 0.37);
+    let tree = w.root.clone();
+    w.toggle_pin(right, 0);
+    let pinned = w.active().id();
+    w.new_tab(right, dir.path()).unwrap();
+    let current = w.active().id();
+    w.close_group(right);
+    w.new_tab(left, dir.path()).unwrap();
+    let other = w.active().id();
+    assert!(w.restore_pane());
+    assert_eq!(w.root, tree);
+    assert_eq!(w.active().id(), current);
+    assert_eq!(w.active_group().tabs[0].id(), pinned);
+    assert_eq!(w.tab_count(), 4);
+    let survivor = w.group(left).unwrap();
+    assert_eq!(survivor.tabs[survivor.active_tab].id(), other);
+    assert!(!w.restore_pane());
+    assert!(!w.reopen_closed());
+    w.close_group(right);
+    assert!(w.reopen_closed());
+    assert!(!w.restore_pane());
+}

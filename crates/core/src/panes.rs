@@ -188,6 +188,7 @@ impl Node {
 #[derive(Clone, Debug)]
 pub struct Workspace {
     pub groups: Vec<Group>, pub root: Node, pub active: GroupId,
+    closed_pane: Option<(Group, Node, GroupId)>,
     next_id: u64, closed: Vec<(GroupId, PathBuf, ViewMode, Vec<(PathBuf,u16)>)>, recent: Vec<GroupId>,
 }
 fn invalid(message: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, message) }
@@ -201,7 +202,7 @@ impl Workspace {
             || ids.len() != groups.len() || groups.iter().any(|g| g.tabs.is_empty() || g.active_tab >= g.tabs.len() || ids.iter().filter(|id| **id == g.id).count() != 1)
             || !groups.iter().any(|g|g.id == active) { return Err(invalid("Повреждённая раскладка")); }
         let next_id = groups.iter().map(|g| g.id.0).max().unwrap().checked_add(1).ok_or_else(|| invalid("Неверный идентификатор панели"))?;
-        Ok(Self { groups, root, active, next_id, closed: Vec::new(), recent: vec![active] })
+        Ok(Self { groups, root, active, next_id, closed_pane: None, closed: Vec::new(), recent: vec![active] })
     }
     pub fn group(&self, id: GroupId) -> Option<&Group> { self.groups.iter().find(|g|g.id == id) }
     pub fn group_mut(&mut self, id: GroupId) -> Option<&mut Group> { self.groups.iter_mut().find(|g|g.id == id) }
@@ -255,6 +256,9 @@ impl Workspace {
     pub fn reopen_closed(&mut self) -> bool {
         if self.tab_count() >= MAX_TABS { return false; }
         while let Some((id,path,view,widths)) = self.closed.pop() {
+            if self.closed_pane.as_ref().is_some_and(|(g, _, _)| g.id == id) {
+                self.closed_pane = None;
+            }
             let target = if self.group(id).is_some() { id } else { self.active };
             if self.new_tab(target, path).is_ok() { self.active_group_mut().set_view(view); self.active_mut().column_widths = widths; return true; }
         } false
@@ -292,6 +296,7 @@ impl Workspace {
         let new = GroupId(self.next_id); self.next_id = self.next_id.checked_add(1).ok_or_else(||invalid("Неверный идентификатор панели"))?;
         let (first,second) = if matches!(edge,Edge::Left|Edge::Top) { (Node::Leaf(new),Node::Leaf(id)) } else { (Node::Leaf(id),Node::Leaf(new)) };
         self.root.replace(id,&Node::Split { axis: if matches!(edge,Edge::Left|Edge::Right) { Axis::Horizontal } else { Axis::Vertical }, ratio: 0.5, first: Box::new(first), second: Box::new(second) });
+        self.closed_pane = None;
         self.groups.push(Group { id: new, tabs: vec![copy], active_tab: 0, miller, project: None });
         if let Some((src,index)) = source {
             self.remove_tab(src,index);
@@ -319,10 +324,47 @@ impl Workspace {
         self.closed.extend(closed);
         self.closed.drain(..self.closed.len().saturating_sub(CLOSED_TABS_REMEMBERED));
         self.group_mut(next).unwrap().tabs.extend(pinned);
-        self.groups.retain(|g|g.id != id); self.recent.retain(|old| *old != id);
+        let removed = self.groups.remove(self.groups.iter().position(|g| g.id == id).unwrap());
+        // A move or close_tab empties the group before removing its slot.
+        // Only explicit pane closure keeps a full, session-local undo.
+        self.closed_pane = if removed.tabs.is_empty() { None }
+            else { Some((removed, self.root.clone(), next)) };
+        self.recent.retain(|old| *old != id);
         let ids: Vec<_> = self.groups.iter().map(|g|g.id).collect(); self.root = self.root.retain(&ids).unwrap();
         if self.active == id { self.focus(next); } self.check();
     }
+    pub fn can_restore_pane(&self) -> bool {
+        let Some((closed, tree, neighbour)) = &self.closed_pane else { return false };
+        let Some(live) = self.group(*neighbour) else { return false };
+        if self.groups.len() >= MAX_GROUPS || self.group(closed.id).is_some()
+            || tree.retain(&self.leaves()).as_ref() != Some(&self.root)
+            || closed.project.as_ref().is_some_and(|p| self.project_group(&p.name).is_some()) {
+            return false;
+        }
+        let mut moved = 0;
+        for tab in closed.tabs.iter().filter(|tab| tab.pinned) {
+            if !live.tabs.iter().any(|t| t.id == tab.id && t.pinned) { return false; }
+            moved += 1;
+        }
+        live.tabs.len() > moved && self.tab_count() + closed.tabs.len() - moved <= MAX_RESTORED_TABS
+    }
+
+    /// Keep edits in surviving panes, including navigation in transferred pinned tabs.
+    pub fn restore_pane(&mut self) -> bool {
+        if !self.can_restore_pane() { return false; }
+        let Some((mut group, tree, neighbour)) = self.closed_pane.take() else { return false };
+        for tab in group.tabs.iter_mut().filter(|t| t.pinned) {
+            let index = self.group(neighbour).unwrap().tabs.iter().position(|t| t.id == tab.id).unwrap();
+            *tab = self.remove_tab(neighbour, index);
+        }
+        let id = group.id;
+        self.closed.retain(|(owner, _, _, _)| *owner != id);
+        self.groups.push(group);
+        self.root = tree;
+        self.focus(id);
+        true
+    }
+
     /// The pane showing project `name`.
     pub fn project_group(&self, name: &str) -> Option<GroupId> {
         self.groups.iter().find(|g| g.project.as_ref().is_some_and(|p| p.name == name)).map(|g| g.id)
