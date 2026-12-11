@@ -217,6 +217,9 @@ impl Explorer {
         }
         match command.id {
             CommandId::CloseTab => (self.browser.active_group().tabs.len() > 1 || self.browser.groups.len()>1) && !self.browser.active().pinned,
+            CommandId::Split | CommandId::SplitRight | CommandId::SplitDown =>
+                self.browser.groups.len() < filemanager_core::panes::MAX_GROUPS &&
+                self.browser.tab_count() < filemanager_core::panes::MAX_TABS,
             CommandId::ClosePane => self.browser.groups.len()>1,
             CommandId::Back => self.browser.active().active().can_go_back(),
             CommandId::Forward => self.browser.active().active().can_go_forward(),
@@ -256,7 +259,7 @@ impl Explorer {
             Up => self.go_up(cx),
             NewTab => self.add_tab(cx),
             CloseTab => self.close_tab_at(self.browser.active_group().active_tab, cx),
-            Split => self.toggle_split(cx),
+            Split => self.split_active(window, cx),
             SplitRight => self.split_group(self.browser.active,crate::Edge::Right,None,window,cx),
             SplitDown => self.split_group(self.browser.active,crate::Edge::Bottom,None,window,cx),
             ClosePane => self.close_active_group(cx),

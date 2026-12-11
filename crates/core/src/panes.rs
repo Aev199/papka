@@ -303,10 +303,21 @@ impl Workspace {
         let leaves = self.leaves(); let pos = leaves.iter().position(|leaf|*leaf == id).unwrap();
         let next = if pos > 0 { leaves[pos-1] } else { leaves[pos+1] };
         // Closing a pane keeps its pinned tabs: they move to the neighbour.
+        // Preserve the active unpinned tab at the top of the bounded Ctrl+Shift+T stack.
+        // An emptied source after a move or close_tab has no entries to record.
         let source = self.group(id).unwrap();
+        let active = source.active_tab;
         let fallback = ViewMode::from_miller(source.miller);
         let pinned: Vec<Tab> = source.tabs.iter().filter(|t|t.pinned).cloned()
             .map(|mut tab| { if tab.view.is_none() { tab.view = Some(fallback); } tab }).collect();
+        let indices = (0..source.tabs.len()).filter(|i| *i != active)
+            .chain(std::iter::once(active));
+        let closed: Vec<_> = indices.filter_map(|i| source.tabs.get(i))
+            .filter(|tab| !tab.pinned)
+            .map(|tab| (id, tab.pane.path.clone(), tab.view.unwrap_or(fallback), tab.column_widths.clone()))
+            .collect();
+        self.closed.extend(closed);
+        self.closed.drain(..self.closed.len().saturating_sub(CLOSED_TABS_REMEMBERED));
         self.group_mut(next).unwrap().tabs.extend(pinned);
         self.groups.retain(|g|g.id != id); self.recent.retain(|old| *old != id);
         let ids: Vec<_> = self.groups.iter().map(|g|g.id).collect(); self.root = self.root.retain(&ids).unwrap();

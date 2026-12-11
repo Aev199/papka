@@ -3006,7 +3006,7 @@ impl Explorer {
             })
         }) };
         let filter_shown = !card && self.filter_open;
-        let split = self.browser.groups.len() > 1;
+
         let mut bar = div().id("status-information").flex_1().min_w_0().h_full().flex().items_center()
             .gap(px(if compact {4.} else {12.})).overflow_x_scroll()
             .bg(rgb(WINDOW))
@@ -3150,8 +3150,8 @@ impl Explorer {
             .child(div().flex_none().flex().items_center().gap_0p5()
             .child(bar_button("bar-new-folder", "fm/folder-plus.svg", "Новая папка (Ctrl+Shift+N)", false)
                 .on_click(cx.listener(|this, _, window, cx| this.begin_new_folder(window, cx))))
-            .child(bar_button("bar-split", "fm/split.svg", "Разделить окно (Ctrl+\\)", split)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_split(cx))))
+            .child(bar_button("bar-split", "fm/split.svg", "Разделить окно (Ctrl+\\)", false)
+                .on_click(cx.listener(|this, _, window, cx| this.split_active(window, cx))))
             .child(bar_button("bar-hidden", if self.show_hidden { "fm/eye.svg" } else { "fm/eye-off.svg" },
                 "Скрытые файлы и папки (Ctrl+H, Ctrl+.)", self.show_hidden)
                 .on_click(cx.listener(|this, _, _, cx| {

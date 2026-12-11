@@ -99,3 +99,38 @@ fn ratios_titles_navigation_and_closed_stack_are_independent() {
     w.close_group(first); assert!(w.reopen_closed()); assert_eq!(w.active,second);
     w.close_group(second); assert_eq!(w.groups.len(),1);
 }
+
+#[test]
+fn close_pane_reopens_active_first_without_duplicating_pinned_tabs() {
+    use filemanager_core::panes::ViewMode;
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("active");
+    std::fs::create_dir(&sub).unwrap();
+    let mut w = Workspace::new(dir.path()).unwrap();
+    let pane = w.split(w.active, Edge::Right, None).unwrap();
+    w.toggle_pin(pane, 0);
+    w.new_tab(pane, &sub).unwrap();
+    w.active_group_mut().set_view(ViewMode::Thumbnails);
+    w.active_mut().set_column_width(sub.clone(), Some(350.));
+    w.new_tab(pane, dir.path()).unwrap();
+    w.group_mut(pane).unwrap().active_tab = 1;
+    w.close_group(pane);
+    assert_eq!(w.tab_count(), 2);
+    assert!(w.active_group().tabs[1].pinned);
+    assert!(w.reopen_closed());
+    assert_eq!(w.active_pane().path, sub);
+    assert_eq!(w.active_group().view(), ViewMode::Thumbnails);
+    assert_eq!(w.active().column_width(&sub), Some(350.));
+    assert!(w.reopen_closed());
+    assert!(!w.reopen_closed());
+}
+
+#[test]
+fn splitting_at_limit_preserves_layout_focus_and_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = Workspace::new(dir.path()).unwrap();
+    for _ in 1..MAX_GROUPS { w.split(w.active, Edge::Bottom, None).unwrap(); }
+    let before = (w.root.encode(), w.active, w.tab_count());
+    assert!(w.split(w.active, Edge::Right, None).is_err());
+    assert_eq!(before, (w.root.encode(), w.active, w.tab_count()));
+}

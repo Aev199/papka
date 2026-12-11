@@ -773,6 +773,7 @@ impl Explorer {
         let group = self.browser.active;
         if self.motion.layout.closing.is_some() {return;}
         if crate::theme::animations() && self.browser.groups.len()>1 && self.browser.active_group().tabs.len()==1 {
+            let closing_tab = self.browser.active_tab().id();
             self.motion.layout.begin_close(group);
             if let Some(next)=self.browser.leaves().into_iter().find(|id|*id!=group){self.focus_group(next,cx);}
             self.context_menu=None;
@@ -781,7 +782,16 @@ impl Explorer {
                     cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
                     let done=this.update(cx,|this,cx|{
                         if !this.motion.layout.close_finished() && !this.search.active && tick<63 {return false;}
-                        this.browser.close_group(group);this.motion.layout.finish_close();this.prune_group_state();cx.notify();true
+                        // A delayed close must never consume a replacement tab or a new pane.
+                        if this.browser.group(group).is_some_and(|g| g.tabs.len() == 1 && g.tabs[0].id() == closing_tab && !g.tabs[0].pinned) {
+                            let refocused = this.browser.active == group;
+                            this.browser.close_tab(group, 0);
+                            if refocused { this.request_navigation_restore(); }
+                        }
+                        this.motion.layout.finish_close();
+                        this.prune_group_state();
+                        cx.notify();
+                        true
                     }).unwrap_or(true);
                     if done {break;}
                 }
@@ -811,19 +821,14 @@ impl Explorer {
         self.remember_navigation_view();
         if let Err(error)=self.browser.split(group,edge,tab) {self.status=error.to_string();cx.notify();return;}
         self.prune_group_state();self.request_navigation_restore();
-        self.marquee=None;self.context_menu=None;self.clear_filter=!self.filter.is_empty();self.close_search();cx.notify();
-    }
-
-    pub(crate) fn toggle_split(&mut self, cx: &mut Context<Self>) {
-        self.remember_navigation_view();
-        if self.browser.groups.len() == 1 {
-            if let Err(error)=self.browser.split(self.browser.active, if self.pane_width<480. {crate::Edge::Bottom} else {crate::Edge::Right}, None) { self.status=error.to_string(); }
-        } else { self.browser.close_group(self.browser.active); }
-        self.prune_group_state();
-        self.request_navigation_restore();
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
+    pub(crate) fn split_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.interface_modal() || self.renaming || self.creating_folder { return; }
+        self.split_group(self.browser.active, crate::Edge::Right, None, window, cx);
+    }
 
     pub(crate) fn copy_path(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.copy_paths(&[path.to_path_buf()], crate::CopyAs::Path, cx);
@@ -924,7 +929,7 @@ impl Explorer {
         let count = self.browser.active_group().tabs.len();
         self.switch_tab((self.browser.active_group().active_tab + count - 1) % count, cx);
     }
-    pub(crate) fn key_split(&mut self, _: &Split, _: &mut Window, cx: &mut Context<Self>) { self.toggle_split(cx); }
+    pub(crate) fn key_split(&mut self, _: &Split, window: &mut Window, cx: &mut Context<Self>) { self.split_active(window, cx); }
     pub(crate) fn key_refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
         for id in self.browser.leaves() { let folder = self.pane_path(id); self.forget_sizes(&folder); }
         self.refresh_visible_directories(cx);
@@ -1335,6 +1340,7 @@ impl Explorer {
         if let Some(id)=self.browser.neighbour(self.browser.active,edge) {self.focus_group(id,cx);window.focus(&self.focus_handle,cx);}
     }
     pub(crate) fn close_active_group(&mut self, cx: &mut Context<Self>) {
+        if self.browser.groups.len() <= 1 || self.motion.layout.closing.is_some() { return; }
         self.remember_navigation_view();
         self.browser.close_group(self.browser.active); self.prune_group_state();
         self.request_navigation_restore();self.dock_hover=None;
