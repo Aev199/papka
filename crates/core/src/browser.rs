@@ -96,6 +96,15 @@ impl Pane {
         })
     }
 
+    pub fn saved_drag_paths(&self, path: &Path) -> Vec<PathBuf> {
+        if let Some(view) = &self.view {
+            if view.marked.contains(path) {
+                return view.marked.iter().cloned().collect();
+            }
+        }
+        vec![path.to_path_buf()]
+    }
+
     pub fn pending_view(&self) -> Option<&NavigationView> {
         if self.restore_pending { self.view.as_ref() } else { None }
     }

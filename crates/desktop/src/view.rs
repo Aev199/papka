@@ -2187,7 +2187,12 @@ impl Explorer {
                 }));
         }
         let (menu_path, menu_folder, column_folder) = (path.clone(), folder.to_path_buf(), folder.to_path_buf());
-        let drag_paths = if focused_pane && selected { self.selection() } else { vec![path.clone()] };
+        let drag_paths = if focused_pane && self.marked.contains(&path) {
+            self.selection()
+        } else if !focused_pane && selected {
+            let group = self.browser.group(side).expect("rendered pane");
+            group.tabs[group.active_tab].pane.saved_drag_paths(&path)
+        } else { vec![path.clone()] };
         let target = self.drag_target.clone();
         tile.on_drag(FileDragInfo { paths: drag_paths, source: Some((side, folder.to_path_buf())) }, move |info: &FileDragInfo, position, _, cx| {
                 let name = match info.paths.as_slice() {
@@ -2428,7 +2433,12 @@ impl Explorer {
             return row.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).into_any_element();
         }
         // Dragging a selected row carries the whole selection.
-        let drag_paths = if focused_pane && selected { self.selection() } else { vec![path.clone()] };
+        let drag_paths = if focused_pane && self.marked.contains(&path) {
+            self.selection()
+        } else if !focused_pane && selected {
+            let group = self.browser.group(side).expect("rendered pane");
+            group.tabs[group.active_tab].pane.saved_drag_paths(&path)
+        } else { vec![path.clone()] };
         let target = self.drag_target.clone();
         row.when(self.motion.rows.contains_key(&(side,folder.to_path_buf())) || self.motion.lists.contains_key(&(side,folder.to_path_buf())),
                 |row|row.on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()))
@@ -2992,7 +3002,7 @@ impl Explorer {
                 else { format!("Выбрано: {} · {}", entry.name, format_size(entry.size)) }
             })
         }) };
-        let filter_shown = !card && (self.filter_open || !self.filter.is_empty());
+        let filter_shown = !card && self.filter_open;
         let split = self.browser.groups.len() > 1;
         let mut bar = div().id("status-information").flex_1().min_w_0().h_full().flex().items_center()
             .gap(px(if compact {4.} else {12.})).overflow_x_scroll()
@@ -3005,6 +3015,17 @@ impl Explorer {
                 bar_button("filter-open", "fm/search.svg", "Поиск во вложенных папках (Ctrl+F). Фильтр этой папки — просто начните набирать имя", false)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.key_find(&crate::keys::Find, window, cx);
+                    }))))
+            .when(!filter_shown && !card && !self.filter.is_empty(), |bar| bar.child(
+                div().id("quick-filter-chip").max_w(px(160.)).truncate().cursor_pointer()
+                    .child(format!("Фильтр: {} ×", self.filter))
+                    .tooltip(|window, cx| Tooltip::new("Снять фильтр").build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.filter.clear();
+                        this.search.query.clear();
+                        this.search_input.update(cx, |input,cx| input.set_value("",window,cx));
+                        window.focus(&this.focus_handle,cx);
+                        cx.notify();
                     }))))
             .when(filter_shown, |this| this.child(
                 div().id("filter-field").key_context("QuickFilter").flex_none().w(px(ui::status_filter_width(width)))

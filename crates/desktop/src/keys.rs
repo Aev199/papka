@@ -532,7 +532,7 @@ impl Explorer {
         if self.quick_look.is_some() || self.search.active { return; }
         // A filter already open grows: a click into the list in between
         // must not throw away what was typed.
-        let query = if self.filter_open && !self.search_mode { format!("{}{text}", self.search.query) } else { text.to_owned() };
+        let query = if (self.filter_open || !self.filter.is_empty()) && !self.search_mode { format!("{}{text}", self.search.query) } else { text.to_owned() };
         self.search_mode = false;
         self.filter_open = true;
         self.search_input.update(cx, |input, cx| {
@@ -1080,7 +1080,8 @@ impl Explorer {
         cx.notify();
     }
 
-    pub(crate) fn leave_filter_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn leave_filter_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.search_mode { self.filter_open = false; }
         if self.search_input.focus_handle(cx).is_focused(window) {
             window.focus(&self.focus_handle, cx);
         }
