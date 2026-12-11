@@ -137,4 +137,21 @@ while True:
     Send-Key '%+{LEFT}'
     Send-Key '^%s'
     Save-Frame '03-four' 4
+    # Explicit close is the only pane removal command. A plain split from
+    # three panes must create a fourth and another split must preserve all four.
+    Send-Key '^+w'
+    Save-Frame '04-close' 3
+    Send-Key '^\'
+    Save-Frame '05-resplit' 4
+    Send-Key '^\'
+    Start-Sleep -Seconds 3
+    Save-Frame '06-limit' 4
+    Send-Key '^3'
+    Send-Key '^2'
+    Send-Key '^1'
+    Send-Key '{HOME}'
+    Send-Key '+{DOWN}'
+    $afterModes = @(Copy-Selection)
+    if ($afterModes.Count -ne 2) { throw 'File list did not regain keyboard focus after mode changes' }
+    Save-Frame '07-marks' 4
 } finally { if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }; $app.Dispose() }
