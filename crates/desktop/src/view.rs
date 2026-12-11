@@ -139,7 +139,7 @@ fn track_landing(landings:crate::landing_motion::Landings,side:GroupId,folder:Pa
 }
 
 /// Lightweight icon/name silhouette with no input listeners or image assets.
-fn spatial_ghost(ghost: crate::spatial_motion::Ghost,selected:bool) -> Div {
+fn spatial_ghost(ghost: crate::spatial_motion::Ghost,selection_fill:Option<u32>) -> Div {
     let r=ghost.geometry;
     let (glyph,tint)=if ghost.directory {("fm/folder-fill.svg",FOLDER)}
         else {file_icon(ghost.path.extension().and_then(|v|v.to_str()))};
@@ -147,7 +147,7 @@ fn spatial_ghost(ghost: crate::spatial_motion::Ghost,selected:bool) -> Div {
     let tile=r.size.y>48.;
     let item=div().absolute().left(px(r.origin.x)).top(px(r.origin.y))
         .w(px(r.size.x)).h(px(r.size.y)).opacity(ghost.alpha).overflow_hidden()
-        .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(if selected{ACCENT_SOFT}else{SURFACE}))
+        .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(selection_fill.unwrap_or(SURFACE)))
         .text_color(rgb(TEXT)).px_2().flex().items_center().gap_1();
     if tile {
         item.flex_col().justify_center().child(svg().path(glyph).size(px((r.size.y*0.35).clamp(16.,48.))).text_color(rgb(tint)))
@@ -348,7 +348,7 @@ impl Explorer {
     }
 
     fn tab_strip(&mut self, group: GroupId, cx: &mut Context<Self>) -> AnyElement {
-        let tabs = self.browser.group(group).unwrap().tabs.clone();
+        let tabs = &self.browser.group(group).unwrap().tabs;
         let active_index = self.browser.group(group).unwrap().active_tab;
         let titles = self.pane_tab_titles(group);
         let scroll = self.tab_scroll.entry(group).or_default().clone();
@@ -568,7 +568,7 @@ impl Explorer {
         let ghosts=spatial.as_ref().map_or_else(Vec::new,|m|m.ghosts(&self.pane_path(group),now));
         let body=div().relative().flex_1().min_h_0().overflow_hidden()
             .child(div().size_full().opacity(if measuring{0.001}else if shared{1.}else{opacity}).child(body))
-            .children(ghosts.into_iter().map(|ghost|{let selected=group == self.active_side() && self.is_selected(&ghost.path);spatial_ghost(ghost,selected)}))
+            .children(ghosts.into_iter().map(|ghost|{let fill = self.pane_highlights(group, &ghost.path).then_some(if group == self.active_side() { ACCENT_SOFT } else { PRESSED }); spatial_ghost(ghost, fill)}))
             .when(measuring,|body|body.child(crate::popup_motion::shield()))
             .children(landing_ghosts.into_iter().map(landing_ghost))
             .on_prepaint(move|bounds,_,_| {
@@ -1576,7 +1576,7 @@ impl Explorer {
                         if top>=height{return None;}
                         let entry=&listing.entries[i];
                         Some(crate::column_reveal::RowSnapshot{path:entry.path.clone(),name:entry.name.clone(),
-                            directory:entry.is_directory,top,height:row_h,selected:side == self.active_side() && self.is_selected(&entry.path)})
+                            directory:entry.is_directory,top,height:row_h,selected:self.pane_highlights(side, &entry.path)})
                     }).collect()
                 })};
                 if let Some(presence)=self.motion.column_presence.get_mut(&side){presence.snapshot(folder,snapshots);}
@@ -1672,7 +1672,7 @@ impl Explorer {
                                 else{file_icon(row.path.extension().and_then(|v|v.to_str()))};
                             div().absolute().left_0().right_0().top(px(row.top)).h(px(row.height))
                                 .px_2().flex().items_center().gap_2().overflow_hidden()
-                                .when(row.selected,|item|item.bg(rgb(ACCENT_SOFT)))
+                                .when(row.selected,|item|item.bg(rgb(if side == self.active_side() { ACCENT_SOFT } else { PRESSED })))
                                 .text_color(rgb(TEXT))
                                 .child(icon(glyph,tint))
                                 .child(div().min_w_0().truncate().text_size(px(ui::BODY_TEXT)).child(row.name))
@@ -2110,7 +2110,7 @@ impl Explorer {
         let morph=self.motion.spatial.get(&side).filter(|_|folder==self.pane_path(side))
             .and_then(|m|m.shared_pose(&path,m.sample_time()));
         let focused_pane = side == self.active_side();
-        let selected = focused_pane && self.is_selected(&path);
+        let selected = self.pane_highlights(side, &path);
         let columns=crate::thumbs::columns(self.pane_width_for(side));
         let plate=focused_pane.then(||self.motion.tile_plate.sample(side.0,folder,columns,std::time::Instant::now(),crate::theme::animations())).flatten();
         let plate_part=plate.and_then(|at|crate::tile_selection::coverage(at,position,columns,
@@ -2187,7 +2187,7 @@ impl Explorer {
                 }));
         }
         let (menu_path, menu_folder, column_folder) = (path.clone(), folder.to_path_buf(), folder.to_path_buf());
-        let drag_paths = if selected { self.selection() } else { vec![path.clone()] };
+        let drag_paths = if focused_pane && selected { self.selection() } else { vec![path.clone()] };
         let target = self.drag_target.clone();
         tile.on_drag(FileDragInfo { paths: drag_paths, source: Some((side, folder.to_path_buf())) }, move |info: &FileDragInfo, position, _, cx| {
                 let name = match info.paths.as_slice() {
@@ -2225,7 +2225,7 @@ impl Explorer {
         let morph=self.motion.spatial.get(&side).filter(|_|folder==self.pane_path(side))
             .and_then(|m|m.shared_pose(&path,m.sample_time()));
         let focused_pane = side == self.active_side();
-        let selected = focused_pane && self.is_selected(&path);
+        let selected = self.pane_highlights(side, &path);
         // The selection sliding to this row: the part of it over each row
         // it passes is drawn under the row's text; the row it goes to shows
         // its own colour only once it is there.
@@ -2285,7 +2285,7 @@ impl Explorer {
                     // click adds or removes it.
                     let favorite = self.favorites.contains(&path);
                     let target = path.clone();
-                    let behind = if selected { SELECTED } else { bg.unwrap_or(base) };
+                    let behind = bg.unwrap_or(base);
                     div().relative().size(px(16.)).flex_none()
                         .child(icon(icon_path, tint).when(entry.hidden && !selected, |svg| svg.opacity(0.55)))
                         .child(div().id(SharedString::from(format!("star-{}", path.display())))
@@ -2428,7 +2428,7 @@ impl Explorer {
             return row.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).into_any_element();
         }
         // Dragging a selected row carries the whole selection.
-        let drag_paths = if selected { self.selection() } else { vec![path.clone()] };
+        let drag_paths = if focused_pane && selected { self.selection() } else { vec![path.clone()] };
         let target = self.drag_target.clone();
         row.when(self.motion.rows.contains_key(&(side,folder.to_path_buf())) || self.motion.lists.contains_key(&(side,folder.to_path_buf())),
                 |row|row.on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()))

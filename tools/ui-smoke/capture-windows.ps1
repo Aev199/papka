@@ -114,8 +114,25 @@ while True:
     Assert-Folder (Split-Path $folder)
     Send-Key '{ENTER}'
     Assert-Folder $folder
+    # Read the file drop list just written by Papka, never an earlier copy.
+    function Copy-Selection {
+        [Windows.Forms.Clipboard]::Clear()
+        Send-Key '^c'
+        @([Windows.Forms.Clipboard]::GetFileDropList() | Sort-Object)
+    }
+    Send-Key '{HOME}'
+    Send-Key '+{DOWN}'
+    $left = @(Copy-Selection)
+    if ($left.Count -ne 2) { throw 'Expected two marked paths in the source pane' }
     Send-Key '^+s'
+    Send-Key '{END}'
+    $right = @(Copy-Selection)
+    if ($right.Count -ne 1 -or $left -contains $right[0]) { throw 'Independent pane selection was lost' }
     Save-Frame '02-split' 2
+    Send-Key '{TAB}'
+    $restored = @(Copy-Selection)
+    if ($restored.Count -ne 2 -or (Compare-Object $left $restored)) { throw 'Returning to the source pane lost its marked paths' }
+    Send-Key '{TAB}'
     Send-Key '^%s'
     Send-Key '%+{LEFT}'
     Send-Key '^%s'

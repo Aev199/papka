@@ -327,9 +327,9 @@ impl Explorer {
         if self.browser.active_pane().pending_view().is_some() { return; }
         let belongs = |path: &Path| path.parent() == Some(folder.as_path());
         let selected = self.selected.clone().filter(|p| belongs(p));
-        let marked: Vec<_> = self.marked.iter().filter(|p| belongs(p)).cloned().collect();
+        let marked: std::collections::BTreeSet<_> = self.marked.iter().filter(|p| belongs(p)).cloned().collect();
         let (selected, marked, anchor) = if self.search.active || marked.len() > 4096 {
-            (None, Vec::new(), None)
+            (None, Default::default(), None)
         } else {
             (selected, marked, self.anchor.clone().filter(|p| belongs(p)))
         };
@@ -349,7 +349,7 @@ impl Explorer {
         let mode = self.navigation_mode(side);
         let scroll = self.pane_columns(side).into_iter().map(|path| (path, 0.)).collect();
         self.browser.active_pane_mut().remember_view(browser::NavigationView {
-            selected: None, marked: Vec::new(), anchor: None, scroll,
+            selected: None, marked: Default::default(), anchor: None, scroll,
             column_offset: None, mode,
         });
         self.request_navigation_restore();
@@ -390,7 +390,8 @@ impl Explorer {
         };
         let Some(view) = self.browser.active_pane_mut().take_pending_view() else { return };
         let visible: std::collections::HashSet<&Path> = order.iter().map(|&i| listing.entries[i].path.as_path()).collect();
-        self.marked = view.marked.into_iter().filter(|p| visible.contains(p.as_path())).collect();
+        self.marked = order.iter().map(|&i| &listing.entries[i].path)
+            .filter(|path| view.marked.contains(path.as_path())).cloned().collect();
         self.selected = view.selected.filter(|p| visible.contains(p.as_path()))
             .or_else(|| self.marked.last().cloned());
         self.anchor = view.anchor.filter(|p| visible.contains(p.as_path())).or_else(|| self.selected.clone());
@@ -474,6 +475,13 @@ impl Explorer {
         // Asked per visible row only: a full path comparison is cheap here and
         // treats `C:/a` and `C:\\a` alike (a path typed in the address bar).
         self.selected.as_deref() == Some(path) || self.marked.contains(path)
+    }
+
+    pub(crate) fn pane_highlights(&self, side: GroupId, path: &Path) -> bool {
+        if side == self.active_side() { return self.is_selected(path); }
+        self.browser.group(side).is_some_and(|group| {
+            group.tabs[group.active_tab].pane.saved_selection_contains(path)
+        })
     }
 
     /// Paths of `folder` in display order.

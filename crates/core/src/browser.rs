@@ -12,7 +12,7 @@ use crate::sort::natural_cmp;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NavigationView {
     pub selected: Option<PathBuf>,
-    pub marked: Vec<PathBuf>,
+    pub marked: std::collections::BTreeSet<PathBuf>,
     pub anchor: Option<PathBuf>,
     pub scroll: Vec<(PathBuf, f32)>,
     pub column_offset: Option<f32>,
@@ -87,6 +87,13 @@ impl Pane {
     /// Forward before a listing loads must preserve its original snapshot.
     pub fn remember_view(&mut self, view: NavigationView) {
         if !self.restore_pending { self.view = Some(view); }
+    }
+
+    /// Read-only highlight for the current visit while its pane is inactive.
+    pub fn saved_selection_contains(&self, path: &Path) -> bool {
+        self.view.as_ref().is_some_and(|view| {
+            view.selected.as_deref() == Some(path) || view.marked.contains(path)
+        })
     }
 
     pub fn pending_view(&self) -> Option<&NavigationView> {
