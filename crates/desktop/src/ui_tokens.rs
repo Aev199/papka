@@ -38,6 +38,12 @@ pub(crate) const SIDEBAR_ROW_HEIGHT: f32 = 28.;
 
 /// Compact status information without removing commands or shrinking their hit targets.
 pub(crate) fn compact_status(width:f32)->bool {width<850.}
+/// Allow short file names and sizes to fit at 1024 px with a 220 px sidebar.
+/// This is only a ceiling. Flex can still shrink the label for active filters.
+pub(crate) fn status_selection_width(width: f32) -> f32 {
+    (width - 520.).clamp(140., 360.)
+}
+
 pub(crate) fn status_filter_width(width:f32)->f32 {
     if compact_status(width) {(width*0.24).clamp(100.,160.)} else {200.}
 }
@@ -103,6 +109,9 @@ mod tests {
 
     #[test]
     fn status_filter_reserves_space_in_narrow_windows() {
+        assert_eq!(status_selection_width(640.), 140.);
+        assert_eq!(status_selection_width(804.), 284.);
+        assert_eq!(status_selection_width(1200.), 360.);
         assert_eq!(status_filter_width(400.),100.);
         assert_eq!(status_filter_width(600.),144.);
         assert_eq!(status_filter_width(800.),160.);

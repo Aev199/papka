@@ -1057,7 +1057,7 @@ impl Explorer {
                 .on_mouse_down(MouseButton::Left,|_,window,_| {if cfg!(any(target_os="linux",target_os="macos")) {window.start_window_move();}})
             )
             .children(self.update_badge(cx))
-            .child(icon_button("workspace-layout", "fm/split.svg", "Панели и раскладка", self.expanded_pane.is_some(), true)
+            .child(icon_button("workspace-layout", "fm/workspace.svg", "Панели и раскладка", self.expanded_pane.is_some(), true)
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| {
                     this.open_menu(event.position, MenuTarget::WorkspaceLayout, cx);
                 })))
@@ -3151,7 +3151,7 @@ impl Explorer {
                         .prefix(small_icon("fm/search.svg", TEXT_DIM)).cleanable(true))))
             .when_some(count.filter(|_| !multi), |this, count| this.child(div().flex_none().child(items_label(count))))
             .when_some(selection, |this, text| this.child(div().id("status-selection").min_w_0()
-                .max_w(px(if multi {260.} else if compact {140.}else{360.})).truncate().child(text.clone())
+                .max_w(px(ui::status_selection_width(width))).truncate().child(text.clone())
                 .tooltip(move|window,cx|Tooltip::new(text.clone()).build(window,cx))))
             // «Тип»: only drawings, PDF, … in this pane, in one click.
             .when(!card, |this| this.child({

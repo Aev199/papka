@@ -77,6 +77,7 @@ const ICONS: &[(&str, &[u8])] = &[
     ("fm/save.svg", include_bytes!("../assets/fm/save.svg")),
     ("fm/search.svg", include_bytes!("../assets/fm/search.svg")),
     ("fm/server.svg", include_bytes!("../assets/fm/server.svg")),
+    ("fm/workspace.svg", include_bytes!("../assets/fm/workspace.svg")),
     ("fm/split.svg", include_bytes!("../assets/fm/split.svg")),
     ("fm/trash.svg", include_bytes!("../assets/fm/trash.svg")),
     ("fm/undo.svg", include_bytes!("../assets/fm/undo.svg")),
