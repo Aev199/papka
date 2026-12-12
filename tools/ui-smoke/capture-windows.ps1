@@ -277,8 +277,8 @@ else:
             function Trace-Since([int]$first) {
                 $lines = @(Read-Trace)
                 if ($lines.Length -gt $first) {
-                    $lines[$first..($lines.Length - 1)] | Where-Object { $_ -match '^\d+(,-?\d+){10}$' } |
-                        ConvertFrom-Csv -Header ms,key,view,morph,glide,y,edge,effects,icons,reflow,menu
+                    $lines[$first..($lines.Length - 1)] | Where-Object { $_ -match '^\d+(,-?\d+){11}$' } |
+                        ConvertFrom-Csv -Header ms,key,view,morph,glide,y,edge,effects,icons,reflow,menu,drag
                 }
             }
             function Assert-Idle([string]$label) {
@@ -610,11 +610,14 @@ else:
             if (!(Test-Path (Join-Path $folder $dwg)) -or !(Test-Path (Join-Path $target $dwg))) {
                 throw 'Ctrl drag did not copy the drawing'
             }
+            $moveStart = Trace-Count
             Drag-Row 263 16 $false
             Save-Frame '21-move' 1
             if ((Test-Path (Join-Path $folder $xls)) -or !(Test-Path (Join-Path $target $xls))) {
                 throw 'Shift drag did not move the spreadsheet'
             }
+            $released = Trace-Since $moveStart | Where-Object key -eq '0' | Select-Object -Last 1
+            if (!$released -or $released.drag -ne '0') { throw 'GPUI drop left file drag active' }
             [IO.File]::Move((Join-Path $target $xls), (Join-Path $folder $xls))
             1..11 | ForEach-Object { Send-Key '^t' }
             Assert-Tabs 12

@@ -1193,6 +1193,15 @@ impl Explorer {
         let _ = (window, cx);
     }
 
+    // GPUI consumes MouseUp on a successful drop. That prevents our root
+    // listener from resetting file_drag; a stale flag then suppresses name
+    // tips, selection repair and the next sort/rename transition. Right drag
+    // has its own lifetime outside GPUI's drag state.
+    fn reconcile_file_drag(&mut self, active: bool) {
+        if active || !self.file_drag || self.right_drag.is_some() { return; }
+        self.clear_file_drag();
+    }
+
     fn clear_file_drag(&mut self) {
         self.file_drag = false;
         self.drag_paths = Default::default();
@@ -2415,6 +2424,8 @@ impl Explorer {
                         }
                     },
                     directories::Finished::Stored => {
+                        // A fast refresh can precede the first post-drop render.
+                        this.reconcile_file_drag(cx.has_active_drag());
                         this.listing_replaced(&folder);
                         this.finish_refresh(&folder);
                         cx.notify();

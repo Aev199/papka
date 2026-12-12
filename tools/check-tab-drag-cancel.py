@@ -1,4 +1,4 @@
-"""Run the Escape handler's drag cancellation prelude without starting a GUI."""
+"""Exercise Escape and a consumed GPUI drop without starting a GUI."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -7,6 +7,10 @@ repo = Path(__file__).resolve().parents[1]
 source = (repo / "crates/desktop/src/keys.rs").read_text()
 main = (repo / "crates/desktop/src/main.rs").read_text()
 clear = main.split("fn clear_file_drag(&mut self) {", 1)[1].split("    }", 1)[0]
+sync = main.split("fn reconcile_file_drag(&mut self, active: bool) {", 1)[1].split("\n    }", 1)[0]
+view = (repo / "crates/desktop/src/view.rs").read_text()
+assert "self.reconcile_file_drag(cx.has_active_drag());" in view
+assert main.index("this.reconcile_file_drag(cx.has_active_drag());") < main.index("this.listing_replaced(&folder);")
 body = source.split("pub(crate) fn key_dismiss(", 1)[1].split("if let Some(resize)", 1)[0]
 # Only the drag part: the dialogs closed before it need the whole window state.
 prelude = "self.dock_hover=None;" + body.split("self.dock_hover=None;", 1)[1]
@@ -37,6 +41,9 @@ impl State {
     fn clear_file_drag(&mut self) {
 """ + clear + """
     }
+    fn reconcile_file_drag(&mut self, active: bool) {
+""" + sync + """
+    }
     fn escape(&mut self, window: &mut Window, cx: &mut Context) {
 """ + prelude + """
     }
@@ -50,6 +57,21 @@ fn main() {
             motion: Motion { tab_reorder: Reorder { active: true } },
             manual_drag: Manual { pointer: Some(()), transfer_modifier: true },
         };
+        // GPUI consumes the MouseUp when an internal/external destination accepts
+        // a drop. The root release listener therefore never sees this event.
+        state.reconcile_file_drag(true);
+        assert!(state.file_drag && state.drag_paths == [7]);
+        if right.is_none() {
+            state.reconcile_file_drag(false);
+            assert!(!state.file_drag, "Consumed drop still blocks listing_replaced and name tips");
+            assert!(state.drag_paths.is_empty() && state.spring.is_none() && state.edge_scroll.is_none());
+            assert_eq!(*state.drag_target.borrow(), 0);
+            assert_eq!(state.selection, 7);
+            state.file_drag = true;
+        } else {
+            state.reconcile_file_drag(false);
+            assert!(state.file_drag && state.drag_paths == [7], "Right drag does not belong to GPUI");
+        }
         let mut cx = Context { active_drag: active, notified: false };
         state.escape(&mut Window, &mut cx);
         assert!(!cx.active_drag, "Escape must stop drag before mouse release can drop");
@@ -65,4 +87,4 @@ fn main() {
 """)
     subprocess.run(["rustc", "--edition=2024", str(path / "test.rs"), "-o", str(path / "test")], check=True)
     subprocess.run([str(path / "test")], check=True)
-print("Escape cancels an active drag with and without a dock overlay")
+print("Escape and consumed drops clear stale file drags; active and right drags survive reconciliation")

@@ -4379,6 +4379,7 @@ impl Explorer {
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let lab_start = self.motion.lab.begin();
+        self.reconcile_file_drag(cx.has_active_drag());
         self.drag_target.borrow_mut().manual_folder = None;
         #[cfg(windows)]
         if self.hwnd.is_none() { self.hwnd = crate::window_hwnd(window); }

@@ -34,8 +34,8 @@ pub(crate) fn observe(ui: &crate::Explorer, input: bool, edge: bool) {
         1 + u8::from(menu.cascade.open.is_some()) + u8::from(menu.cascade.nested.is_some())
     });
     // Milliseconds since first observation, event, mode, morph, glide,
-    // vertical offset, drag scroll, effects, shell icons, row reflow, menu.
-    let _ = trace.sender.try_send(format!("{},{},{mode},{},{},{y:.0},{},{},{},{},{depth}\n",
+    // vertical offset, drag scroll, effects, shell icons, row reflow, menu, file drag.
+    let _ = trace.sender.try_send(format!("{},{},{mode},{},{},{y:.0},{},{},{},{},{depth},{}\n",
         trace.start.elapsed().as_millis(), u8::from(input), u8::from(spatial), u8::from(ui.smooth.active()),
-        u8::from(edge), u8::from(crate::theme::animations()), u8::from(ui.icons.enabled), u8::from(reflow)));
+        u8::from(edge), u8::from(crate::theme::animations()), u8::from(ui.icons.enabled), u8::from(reflow), u8::from(ui.file_drag)));
 }
