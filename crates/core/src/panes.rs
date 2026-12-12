@@ -495,23 +495,37 @@ impl Workspace {
     }
 }
 
+/// Disambiguate folders as a group. Looking for a unique parent separately
+/// for each tab can give the same label to ancestors at different depths.
+/// Only include levels that actually split the remaining alternatives.
 pub fn tab_titles(paths: &[PathBuf]) -> Vec<String> {
-    let names: Vec<_> = paths.iter().map(|p| display_name(p)).collect();
-    names.iter().enumerate().map(|(i, name)| {
-        let peers: Vec<_> = paths.iter().zip(&names)
-            .filter(|(path, other)| *other == name && *path != &paths[i])
-            .map(|(path, _)| path).collect();
-        if peers.is_empty() { return name.clone(); }
-        for (depth, ancestor) in paths[i].ancestors().enumerate().skip(1) {
-            let context = display_name(ancestor);
-            if !context.is_empty() && peers.iter().all(|peer| {
-                peer.ancestors().nth(depth).is_none_or(|other| display_name(other) != context)
-            }) {
-                return format!("{context} · {name}");
-            }
+    use std::collections::HashMap;
+    let mut titles: Vec<_> = paths.iter().map(|p| display_name(p)).collect();
+    let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, title) in titles.iter().enumerate() {
+        groups.entry(title).or_default().push(i);
+    }
+    let mut pending: Vec<_> = groups.into_values().filter(|g| g.len() > 1).collect();
+    if pending.is_empty() { return titles; }
+    let mut parents: Vec<_> = paths.iter().map(|p| p.ancestors().skip(1)).collect();
+    while let Some(group) = pending.pop() {
+        // Two tabs of the very same directory should keep identical labels.
+        if group.iter().all(|&i| paths[i] == paths[group[0]]) { continue; }
+        let mut level: HashMap<String, Vec<usize>> = HashMap::new();
+        for i in group {
+            let context = parents[i].next().map(display_name).unwrap_or_default();
+            level.entry(context).or_default().push(i);
         }
-        paths[i].display().to_string()
-    }).collect()
+        let split = level.len() > 1;
+        for (context, indices) in level {
+            if context.is_empty() { continue; }
+            if split {
+                for &i in &indices { titles[i] = format!("{context} · {}", titles[i]); }
+            }
+            if indices.len() > 1 { pending.push(indices); }
+        }
+    }
+    titles
 }
 
 #[cfg(test)]

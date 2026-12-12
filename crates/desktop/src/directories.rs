@@ -20,12 +20,13 @@ pub(crate) struct DirectoryCache<L> {
     /// Folders an F5 is reading again; the status says «Обновлено» once
     /// none is left.
     refreshing: HashSet<PathBuf>,
+    refresh_partial: bool,
 }
 
 impl<L> Default for DirectoryCache<L> {
     fn default() -> Self {
         Self { cache: HashMap::new(), errors: HashMap::new(), loading: HashMap::new(), dirty: HashSet::new(),
-            order: VecDeque::new(), error_order: VecDeque::new(), request: 0, refreshing: HashSet::new() }
+            order: VecDeque::new(), error_order: VecDeque::new(), request: 0, refreshing: HashSet::new(), refresh_partial: false }
     }
 }
 
@@ -37,6 +38,12 @@ pub(crate) enum Finished {
     /// The folder changed meanwhile: read it again.
     Reload,
     Stored,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Refresh {
+    Complete,
+    Partial,
 }
 
 impl<L> DirectoryCache<L> {
@@ -60,12 +67,16 @@ impl<L> DirectoryCache<L> {
     /// An F5: these folders are read again.
     pub(crate) fn start_refresh(&mut self, folders: impl IntoIterator<Item = PathBuf>) {
         self.refreshing = folders.into_iter().collect();
+        self.refresh_partial = false;
     }
 
-    /// A read of `folder` ended (read, failed or dropped); true when it was
-    /// the last folder an F5 waited for.
-    pub(crate) fn refresh_ended(&mut self, folder: &Path) -> bool {
-        self.refreshing.remove(folder) && self.refreshing.is_empty()
+    /// Complete F5 once. Its outcome includes earlier failures, even if
+    /// the last directory is readable. A dropped hidden read has no snapshot.
+    pub(crate) fn refresh_ended(&mut self, folder: &Path) -> Option<Refresh> {
+        if !self.refreshing.remove(folder) { return None; }
+        self.refresh_partial |= !self.cache.contains_key(folder);
+        if !self.refreshing.is_empty() { return None; }
+        Some(if self.refresh_partial { Refresh::Partial } else { Refresh::Complete })
     }
 
     /// The number of the scan to start, or `None` when nothing is to be read:
@@ -148,13 +159,36 @@ mod tests {
     }
 
     #[test]
-    fn a_refresh_ends_with_its_last_folder() {
+    fn a_refresh_ends_once_and_retains_an_earlier_failure() {
         let mut dirs = DirectoryCache::<u32>::default();
-        dirs.start_refresh([PathBuf::from("a"), PathBuf::from("b")]);
-        assert!(!dirs.refresh_ended(Path::new("a")));
-        assert!(!dirs.refresh_ended(Path::new("c")), "not part of the refresh");
-        assert!(dirs.refresh_ended(Path::new("b")));
-        assert!(!dirs.refresh_ended(Path::new("b")), "said once");
+        let (a, b) = (Path::new("a"), Path::new("b"));
+        dirs.start_refresh([a.to_owned(), b.to_owned()]);
+        let read = dirs.begin(a, true).unwrap();
+        dirs.finish(a, read, Err("offline".into()), &none());
+        assert_eq!(dirs.refresh_ended(a), None);
+        assert_eq!(dirs.refresh_ended(Path::new("unrelated")), None);
+        let read = dirs.begin(b, true).unwrap();
+        dirs.finish(b, read, Ok(1), &none());
+        assert_eq!(dirs.refresh_ended(b), Some(Refresh::Partial));
+        assert_eq!(dirs.refresh_ended(b), None);
+
+        // An error outside the next refresh must not taint it.
+        dirs.start_refresh([b.to_owned()]);
+        let read = dirs.begin(b, true).unwrap();
+        dirs.finish(b, read, Ok(2), &none());
+        assert_eq!(dirs.refresh_ended(b), Some(Refresh::Complete));
+    }
+
+    #[test]
+    fn a_discarded_network_refresh_is_not_reported_as_success() {
+        let mut dirs = DirectoryCache::<u32>::default();
+        let a = Path::new("a");
+        let first = dirs.begin(a, false).unwrap();
+        dirs.finish(a, first, Ok(1), &none());
+        dirs.start_refresh([a.to_owned()]);
+        dirs.invalidate_hidden(a);
+        assert_eq!(dirs.refresh_ended(a), Some(Refresh::Partial));
+        assert_eq!(dirs.refresh_ended(a), None);
     }
 
     #[test]

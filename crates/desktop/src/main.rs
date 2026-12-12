@@ -2409,20 +2409,14 @@ impl Explorer {
                     directories::Finished::Reload => {
                         if network && !visible.contains(&folder) {
                             this.dirs.invalidate_hidden(&folder);
-                            this.dirs.refresh_ended(&folder);
+                            this.finish_refresh(&folder);
                         } else {
                             this.load_directory(folder, true, cx);
                         }
                     },
                     directories::Finished::Stored => {
                         this.listing_replaced(&folder);
-                        // F5's «Обновление…» gives way once its folders are read.
-                        if this.dirs.refresh_ended(&folder) && this.status == "Обновление…" {
-                            this.status = match this.dirs.errors.get(&folder) {
-                                Some(_) => "Обновлено; часть папок не прочитана".into(),
-                                None => "Обновлено".into(),
-                            };
-                        }
+                        this.finish_refresh(&folder);
                         cx.notify();
                     }
                 }
@@ -2459,7 +2453,18 @@ impl Explorer {
         for folder in hidden {
             self.network.deferred_refresh.remove(&folder);
             self.dirs.invalidate_hidden(&folder);
-            self.dirs.refresh_ended(&folder);
+            self.finish_refresh(&folder);
+        }
+    }
+
+    fn finish_refresh(&mut self, folder: &std::path::Path) {
+        let Some(result) = self.dirs.refresh_ended(folder) else { return; };
+        // A late network response must not replace a newer operation notice.
+        if self.status == "Обновление…" {
+            self.status = match result {
+                directories::Refresh::Complete => "Обновлено",
+                directories::Refresh::Partial => "Обновлено; часть папок не прочитана",
+            }.into();
         }
     }
 

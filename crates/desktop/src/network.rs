@@ -1,5 +1,5 @@
-//! Network operations only on explicit user request. One worker per action
-//! type, with result ownership tied to the original tab and folder.
+//! Network operations only on explicit user request. A cancelled system
+//! call may drain in the background; only the current visit can be changed.
 use std::{path::PathBuf, sync::{Arc,atomic::{AtomicBool,Ordering}}};
 use gpui::{AppContext,Context,Focusable,Window};
 use filemanager_core::{browser::DirectoryTarget,network::Share};
@@ -14,11 +14,29 @@ pub(crate) struct NetworkState {
     pub errors: Vec<u32>,
     pub(crate) listing_reads: usize,
     pub(crate) deferred_refresh: std::collections::HashSet<PathBuf>,
-    opening: bool,
+    open_workers: u8,
     open_pending: bool,
     open_generation: u64,
 }
 impl NetworkState {
+    /// A blocked UNC call cannot be interrupted safely. Reserve one retry
+    /// slot after Escape or navigation, but bound outstanding calls.
+    fn begin_open(&mut self) -> Option<u64> {
+        if self.open_pending || self.open_workers >= 2 { return None; }
+        self.invalidate_open();
+        self.open_workers += 1;
+        self.open_pending = true;
+        Some(self.open_generation)
+    }
+
+    /// An abandoned worker must not consume the newer visit's Escape key.
+    fn finish_open(&mut self, generation: u64) -> bool {
+        self.open_workers -= 1;
+        if generation != self.open_generation || !self.open_pending { return false; }
+        self.open_pending = false;
+        true
+    }
+
     pub fn invalidate_open(&mut self) {
         self.open_generation = self.open_generation.wrapping_add(1);
         self.open_pending = false;
@@ -82,32 +100,30 @@ impl Explorer {
             };
             path
         } else { normalized };
-        if self.network.opening {
-            self.status="Сетевой запрос ещё выполняется. Можно продолжать работу в других папках.".into();
+        let Some(generation) = self.network.begin_open() else {
+            self.status = if self.network.open_pending {
+                "Сетевой запрос ещё выполняется. Esc — отменить переход."
+            } else {
+                "Ожидание ответа сети. Повторите позже или откройте локальную папку."
+            }.into();
             cx.notify();return;
-        }
-        self.network.invalidate_open();
-        let generation=self.network.open_generation;
+        };
         let group=self.active_side();
         let tab=self.browser.active_tab().id();
         let from=self.pane_path(group);
-        self.network.opening=true;
-        self.network.open_pending=true;
         self.status=format!("Esc — отменить подключение к {}",path.display());
         let task=cx.background_spawn(async move {DirectoryTarget::resolve(&path)});
         cx.spawn(async move |weak,cx| {
             let result=task.await;
             let _=weak.update(cx, |this,cx| {
-                this.network.opening=false;
-                this.network.open_pending=false;
-                if this.network.open_generation!=generation || this.active_side()!=group
+                if !this.network.finish_open(generation) { return; }
+                if this.active_side()!=group
                     || this.browser.active_tab().id()!=tab || this.pane_path(group)!=from
                     || this.interface_modal() || this.renaming || this.creating_folder
                     || this.context_menu.is_some() || this.confirm_recycle.is_some()
                     || this.search.active || this.quick_look.is_some() {
                     cx.notify();return;
                 }
-                this.network.open_pending=false;
                 match result {
                     Ok(target)=>{
                         this.leave_project_card(group,cx);
@@ -131,5 +147,39 @@ impl Explorer {
             });
         }).detach();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_share_does_not_block_retry_or_consume_its_escape() {
+        let mut state = NetworkState::default();
+        let slow = state.begin_open().unwrap();
+        assert!(state.begin_open().is_none());
+        assert!(state.cancel_open());
+        let retry = state.begin_open().unwrap();
+        assert!(!state.finish_open(slow));
+        assert!(state.cancel_open());
+        assert!(!state.finish_open(retry));
+        assert_eq!(state.open_workers, 0);
+    }
+
+    #[test]
+    fn unc_calls_are_bounded_and_only_latest_visit_can_navigate() {
+        let mut state = NetworkState::default();
+        let slow = state.begin_open().unwrap();
+        state.invalidate_open();
+        let second = state.begin_open().unwrap();
+        state.invalidate_open();
+        assert!(state.begin_open().is_none());
+        assert!(!state.finish_open(second));
+        let latest = state.begin_open().unwrap();
+        assert!(state.finish_open(latest));
+        assert!(!state.finish_open(slow));
+        assert!(!state.cancel_open());
+        assert_eq!(state.open_workers, 0);
     }
 }

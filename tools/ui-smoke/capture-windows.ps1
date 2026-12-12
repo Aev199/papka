@@ -305,7 +305,14 @@ else:
                 $first = Trace-Count
                 Assert-Focus
                 [Windows.Forms.SendKeys]::SendWait('^3')
-                Start-Sleep -Milliseconds 50
+                # Deliver Right on the first observed thumbnail frame. A
+                # fixed delay can miss the 180 ms morph on slower runners.
+                $deadline = [Diagnostics.Stopwatch]::StartNew()
+                do {
+                    $shown = Trace-Since $first | Where-Object { $_.view -eq '2' -and $_.key -eq '0' } | Select-Object -First 1
+                    if (!$shown) { Start-Sleep -Milliseconds 5 }
+                } until ($shown -or $deadline.ElapsedMilliseconds -gt 2000)
+                if (!$shown) { throw 'Thumbnail mode did not paint before the next input' }
                 Send-Key '{RIGHT}'
                 Assert-Names @('row-00002.txt')
                 $rows = @(Trace-Since $first)
@@ -333,9 +340,19 @@ else:
                 if (!$animated -and ($frames | Where-Object { $_.morph -eq '1' -or $_.glide -eq '1' -or $_.reflow -eq '1' })) {
                     throw 'Animations were not disabled'
                 }
-                Assert-Focus
-                [Windows.Forms.SendKeys]::SendWait('^3^2^1{END}')
+                # SendKeys cannot parse consecutive Ctrl prefixes in one
+                # string. Send each complete chord with no settling delay;
+                # End must go to the final list, not the previous mode.
+                $rapid = Trace-Count
+                foreach ($chord in '^3','^2','^1','{END}') {
+                    Assert-Focus
+                    [Windows.Forms.SendKeys]::SendWait($chord)
+                }
                 Start-Sleep -Milliseconds 600
+                $last = Trace-Since $rapid | Where-Object key -eq '0' | Select-Object -Last 1
+                if (!$last -or $last.view -ne '0' -or $last.morph -ne '0') {
+                    throw 'Rapid view changes did not settle in list mode'
+                }
                 Assert-Names @('row-10000.txt')
                 Send-Key '{HOME}'
             }

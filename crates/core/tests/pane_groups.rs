@@ -198,3 +198,23 @@ fn restoring_a_pane_keeps_previously_closed_tabs_in_history() {
     assert_eq!(w.active_group().tabs.len(), 2);
     assert!(!w.reopen_closed());
 }
+
+#[test]
+fn different_ancestor_depths_do_not_produce_identical_tab_labels() {
+    let paths = [
+        "/РД/Архив/Чертежи",
+        "/Архив/Том1/Чертежи",
+        "/Рабочие/Том1/Чертежи",
+        "/Архив/Том1/Чертежи",
+        "/РД/Расчёты",
+    ].map(std::path::PathBuf::from);
+    let titles = tab_titles(&paths);
+    assert_eq!(titles[0], "Архив · Чертежи");
+    assert_eq!(titles[1], "Архив · Том1 · Чертежи");
+    assert_ne!(titles[1], titles[2]);
+    assert_eq!(titles[1], titles[3]);
+    assert_eq!(titles[4], "Расчёты");
+    let mut reversed = paths;
+    reversed.reverse();
+    assert_eq!(tab_titles(&reversed), titles.into_iter().rev().collect::<Vec<_>>());
+}
