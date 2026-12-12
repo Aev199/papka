@@ -72,7 +72,7 @@ impl Marked {
 
     /// Ctrl-click keeps the focused selection inside the marked set. A
     /// removed path must not remain selected through the single-item fallback.
-    pub(crate) fn toggle_selection(&mut self, selected: &mut Option<PathBuf>, path: &Path, order: &[PathBuf]) {
+    pub(crate) fn toggle_selection<'a>(&mut self, selected: &mut Option<PathBuf>, path: &Path, order: impl IntoIterator<Item = &'a PathBuf>) {
         if self.is_empty() { self.extend(selected.clone()); }
         self.toggle(path);
         self.order_by(order);
@@ -90,9 +90,17 @@ impl Marked {
 
     /// Puts the list in the order of `order` (the folder as shown); paths
     /// not in it go last.
-    pub(crate) fn order_by(&mut self, order: &[PathBuf]) {
-        let place: std::collections::HashMap<&Path, usize> = order.iter().enumerate().map(|(i, p)| (p.as_path(), i)).collect();
-        self.list.sort_by_key(|p| place.get(p.as_path()).copied().unwrap_or(usize::MAX));
+    pub(crate) fn order_by<'a>(&mut self, order: impl IntoIterator<Item = &'a PathBuf>) {
+        if self.list.len() < 2 { return; }
+        // Keep ranks only for selected rows, borrowing the listing's paths.
+        let mut place = std::collections::HashMap::with_capacity(self.list.len());
+        for (i, path) in order.into_iter().enumerate() {
+            if self.set.contains(path) {
+                place.insert(path.as_path(), i);
+                if place.len() == self.list.len() { break; }
+            }
+        }
+        self.list.sort_by_cached_key(|p| place.get(p.as_path()).copied().unwrap_or(usize::MAX));
     }
 }
 
@@ -138,6 +146,16 @@ mod tests {
         assert_eq!(marked[0], PathBuf::from("/a/3"));
         marked.clear();
         assert!(marked.is_empty() && !marked.contains(Path::new("/a/1")));
+    }
+
+    #[test]
+    fn sparse_marks_keep_view_order_without_scanning_past_the_last_mark() {
+        let rows = [PathBuf::from("b"), PathBuf::from("a"), PathBuf::from("c")];
+        let mut marked: Marked = vec![rows[1].clone(), rows[0].clone()].into();
+        let mut visits = 0;
+        marked.order_by(rows.iter().inspect(|_| visits += 1));
+        assert_eq!(visits, 2);
+        assert_eq!(&*marked, &rows[..2]);
     }
 
     #[test]

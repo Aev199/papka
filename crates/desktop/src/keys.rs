@@ -515,16 +515,19 @@ impl Explorer {
         self.motion.cancel_plate();
         let same_folder = self.anchor.as_deref().and_then(Path::parent) == Some(folder)
             && side == self.active_side();
-        if modifiers.shift && same_folder {
-            let anchor = self.anchor.clone().unwrap_or_else(|| path.clone());
-            let order = self.ordered_paths(folder);
-            self.marked = selection::range(order.iter().map(PathBuf::as_path), &anchor, &path).into();
-            self.selected = Some(path);
-        } else if (modifiers.control || modifiers.platform) && same_folder {
-            // Keep display order for batch operations.
-            let order = self.ordered_paths(folder);
-            self.marked.toggle_selection(&mut self.selected, &path, &order);
-            self.anchor = Some(path);
+        if same_folder && (modifiers.shift || modifiers.control || modifiers.platform) {
+            let Some((listing, indices)) = self.folder_view(side, folder) else { return };
+            if modifiers.shift {
+                let Some(to) = position_of(&listing, &indices, &path) else { return };
+                let from = self.anchor.as_deref().and_then(|a| position_of(&listing, &indices, a));
+                if from.is_none() { self.anchor = Some(path.clone()); }
+                self.marked = marked_range(&listing, &indices, from.unwrap_or(to), to).into();
+                self.selected = Some(path);
+            } else {
+                let order = indices.iter().map(|&i| &listing.entries[i].path);
+                self.marked.toggle_selection(&mut self.selected, &path, order);
+                self.anchor = Some(path);
+            }
         } else {
             self.navigate_side(side, folder, Some(path), cx);
             return;
@@ -606,19 +609,19 @@ impl Explorer {
         self.browser.active_pane_mut().discard_pending_view();
         let side = self.active_side();
         let folder = self.pane_path(side);
-        let order = self.ordered_paths(&folder);
-        if order.is_empty() { return; }
-        let current = self.selected.as_ref().and_then(|s| order.iter().position(|p| p == s));
-        let Some(current) = current else {
+        let Some((listing, indices)) = self.folder_view(side, &folder) else { return };
+        let position = |path: &Path| position_of(&listing, &indices, path);
+        let Some(current) = self.selected.as_deref().and_then(position) else {
             self.move_selection(delta, None, cx);
             return;
         };
-        let next = (current as isize + delta).clamp(0, order.len() as isize - 1) as usize;
-        let anchor = self.anchor.clone().filter(|a| a.parent() == Some(folder.as_path()))
-            .unwrap_or_else(|| order[current].clone());
-        self.marked = selection::range(order.iter().map(PathBuf::as_path), &anchor, &order[next]).into();
-        self.anchor = Some(anchor);
-        self.selected = Some(order[next].clone());
+        let next = current.saturating_add_signed(delta).min(indices.len() - 1);
+        // A filter or watcher can remove the old anchor between keystrokes.
+        let anchor = self.anchor.as_deref().filter(|a| a.parent() == Some(folder.as_path()))
+            .and_then(position).unwrap_or(current);
+        self.marked = marked_range(&listing, &indices, anchor, next).into();
+        self.anchor = Some(listing.entries[indices[anchor]].path.clone());
+        self.selected = Some(listing.entries[indices[next]].path.clone());
         self.reveal_selected();
         cx.notify();
     }
@@ -1444,4 +1447,9 @@ pub(crate) fn entry_at<'a>(listing: &'a browser::Listing, path: &Path) -> Option
 pub(crate) fn position_of(listing: &browser::Listing, indices: &[usize], path: &Path) -> Option<usize> {
     let name = listing_name(path)?;
     indices.iter().position(|&i| is_entry(&listing.entries[i], &name))
+}
+
+/// Clone only the inclusive span, preserving the currently displayed order.
+fn marked_range(listing: &browser::Listing, indices: &[usize], a: usize, b: usize) -> Vec<PathBuf> {
+    indices[a.min(b)..=a.max(b)].iter().map(|&i| listing.entries[i].path.clone()).collect()
 }

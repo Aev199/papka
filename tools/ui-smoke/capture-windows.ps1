@@ -120,6 +120,56 @@ while True:
         Send-Key '^c'
         @([Windows.Forms.Clipboard]::GetFileDropList() | Sort-Object)
     }
+    if ($ProfileDirectory -eq 'Papka-Test') {
+        # Only touch the disposable profile. Verify the actual clipboard paths
+        # after virtual scrolling, refresh and reversing the selection direction.
+        $large = Join-Path $folder 'focus-b'
+        for ($i = 1; $i -le 10000; $i++) {
+            [IO.File]::WriteAllText((Join-Path $large ('row-{0:D5}.txt' -f $i)), '')
+        }
+        function Open-TestFolder([string]$destination) {
+            Send-Key '^l'
+            Send-Key '^a'
+            [Windows.Forms.Clipboard]::SetText($destination)
+            Send-Key '^v'
+            Send-Key '{ENTER}'
+            Assert-Folder $destination
+        }
+        function Assert-Names([string[]]$wanted) {
+            $got = @(Copy-Selection | ForEach-Object { [IO.Path]::GetFileName($_) })
+            if ($got.Count -ne $wanted.Count -or (Compare-Object $got $wanted)) {
+                throw "Expected $wanted, got $got"
+            }
+        }
+        Open-TestFolder $large
+        Start-Sleep -Seconds 2
+        Send-Key '{END}'
+        Send-Key '+{UP}'
+        Assert-Names @('row-09999.txt','row-10000.txt')
+        Save-Frame '15-large-end' 1
+        Send-Key '{F5}'
+        Start-Sleep -Seconds 2
+        Assert-Names @('row-09999.txt','row-10000.txt')
+        Send-Key '+{DOWN}'
+        Assert-Names @('row-10000.txt')
+        Send-Key '{HOME}'
+        Send-Key '+{DOWN}'
+        Assert-Names @('row-00001.txt','row-00002.txt')
+        Send-Key '0'
+        Send-Key '9999'
+        Send-Key '{DOWN}'
+        Assert-Names @('row-09999.txt')
+        Save-Frame '16-large-filter' 1
+        Send-Key '{ESC}'
+        $deep = Join-Path $folder 'focus-a/2/3/4/5/6/7'
+        [IO.Directory]::CreateDirectory($deep) | Out-Null
+        Open-TestFolder $deep
+        Save-Frame '17-deep-empty' 1
+        Send-Key '{BACKSPACE 7}'
+        Assert-Folder $folder
+        Assert-Names @('focus-a')
+        Save-Frame '18-rapid-up' 1
+    }
     Send-Key '{HOME}'
     Send-Key '+{DOWN}'
     $left = @(Copy-Selection)
