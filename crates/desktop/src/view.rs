@@ -564,21 +564,18 @@ impl Explorer {
         }
         self.manual_drag.landings.scope(group.0,&self.pane_path(group),scope_key);
         if let Some(spatial)=self.motion.spatial.get(&group){spatial.scope(scope_key);}
-        // Geometry already animates shared items. Do not first wait for an invisible fade.
-        let fade = crate::theme::animations() && !self.motion.spatial.contains_key(&group);
-        let (opacity,commit)=self.motion.modes.get_mut(&group).map_or((1.,None),|m|{
-            let (opacity,_,commit)=m.transition.sample(now,fade);
-            if m.transition.active(){self.motion.late_frame.set(true);} (opacity,commit)
-        });
-        let reveal=commit.and_then(|mode|{
-            let current=self.pane_path(group);
-            let saved=self.motion.modes.get(&group).and_then(|m|(m.folder==current).then(||m.anchor.clone()).flatten());
-            let anchor=if group==self.active_side(){self.selected.clone().filter(|p|p.parent()==Some(current.as_path())).or(saved)}else{saved};
-            let animate=crate::theme::animations() && !self.renaming && self.marquee.is_none() && !self.dragging_files(cx);
-            if let Some(spatial)=self.motion.spatial.get(&group) {
-                if animate {spatial.begin(&current,now);}else{spatial.cancel();}
+        // The mode is already live. Consume this handover exactly once, even
+        // when there is no geometry (empty, loading, or animations disabled).
+        let reveal = self.motion.modes.remove(&group).and_then(|change| {
+            let current = self.pane_path(group);
+            if !change.belongs_to(tab_id, &current) { return None; }
+            let animate = change.animate && crate::theme::animations() && !self.renaming
+                && self.marquee.is_none() && !self.dragging_files(cx);
+            if let Some(spatial) = self.motion.spatial.get(&group) {
+                if animate { spatial.begin(&current, now); } else { spatial.cancel(); }
             }
-            self.commit_view(group,mode);anchor.map(|anchor|(current,anchor))
+            let selected = if group == self.active_side() { self.selected.as_deref() } else { None };
+            change.destination(selected).map(|anchor| (current, anchor))
         });
         // Queue the reveal before building the destination list, so its first
         // measured geometry already includes the selected file's scroll offset.
@@ -586,7 +583,7 @@ impl Explorer {
             let (listing,order)=self.folder_view(group,&folder)?;
             let position=order.iter().position(|&i|listing.entries[i].path==anchor)?;
             let columns=if self.thumbs_view(group){crate::thumbs::columns(self.pane_width_for(group))}else{1};
-            let spatial=self.motion.spatial.get(&group).cloned();
+            let spatial=self.motion.spatial.get(&group).filter(|m|m.active()).cloned();
             let token=spatial.as_ref().map(|m|m.prepare_anchor_scroll());
             let handle=self.scroll_handle(group,&folder);
             handle.scroll_to_item(position/columns,gpui::ScrollStrategy::Nearest);
@@ -603,10 +600,9 @@ impl Explorer {
         let landing_state=self.manual_drag.landings.clone();
         let landing_ghosts=if crate::theme::animations(){landing_state.ghosts(group.0,&self.pane_path(group),now)}else{Vec::new()};
         let measuring=spatial.as_ref().is_some_and(|m|m.measuring());
-        let shared=spatial.is_some();
         let ghosts=spatial.as_ref().map_or_else(Vec::new,|m|m.ghosts(&self.pane_path(group),now));
         let body=div().relative().flex_1().min_h_0().overflow_hidden()
-            .child(div().size_full().opacity(if measuring{0.001}else if shared{1.}else{opacity}).child(body))
+            .child(div().size_full().opacity(if measuring{0.001}else{1.}).child(body))
             .children(ghosts.into_iter().map(|ghost|{let fill = self.pane_highlights(group, &ghost.path).then_some(if group == self.active_side() { ACCENT_SOFT } else { PRESSED }); spatial_ghost(ghost, fill)}))
             .when(measuring,|body|body.child(crate::popup_motion::shield()))
             .children(landing_ghosts.into_iter().map(landing_ghost))
@@ -1640,7 +1636,7 @@ impl Explorer {
             let tab=self.browser.group(side).map_or(0,|g|g.tabs[g.active_tab].id() as usize);
             let animate=crate::theme::animations() && self.column_resize.is_none() && self.marquee.is_none()
                 && !self.renaming && !self.dragging_files(cx)
-                && !self.motion.modes.get(&side).is_some_and(|m|m.transition.active());
+                && !self.motion.spatial.get(&side).is_some_and(|m|m.active());
             let presence=self.motion.column_presence.entry(side).or_default();
             presence.observe(tab,&folders,&widths,pane_width,scroll.offset().x/px(1.),now,animate);
             let poses:Vec<_>=folders.iter().map(|p|presence.entrance(p,now)).collect();
@@ -1882,6 +1878,7 @@ impl Explorer {
                     this.set_manual_order(side, false, cx);
                     let next = this.sort_for(side).toggled(key);
                     this.sorts.insert(side, next);
+                    if this.active_side() == side { this.reveal_selected(); }
                     cx.notify();
                 }))
         };
@@ -2075,7 +2072,10 @@ impl Explorer {
                 }else{self.motion.spatial.remove(&side);None}
             }else{None};
             let handle = self.scroll_handle(side, &folder);
-            if let Some(spatial)=self.motion.spatial.get(&side) {
+            // Miller ancestors have independent offsets. Comparing those to
+            // the active column used to cancel a valid morph after one frame.
+            let current_spatial = self.motion.spatial.get(&side).filter(|_| folder == self.pane_path(side)).cloned();
+            if let Some(spatial) = &current_spatial {
                 let offset=handle.0.borrow().base_handle.offset();
                 spatial.observe_scroll(crate::spatial_motion::Position{x:offset.x/px(1.),y:offset.y/px(1.)});
             }
@@ -2097,7 +2097,7 @@ impl Explorer {
             let (opacity, offset) = if !self.miller(side) || folder==self.pane_path(side) {
                 self.motion.list_appearance(side)
             }else{(1.,0.)};
-            let wheel = crate::smooth_scroll::layer(self.smooth.clone(), format!("list-{}-{}", side.0, folder.display()).into(), edge_handle.clone());
+            let wheel = crate::smooth_scroll::layer(self.smooth.clone(), format!("list-{}-{}", side.0, folder.display()).into(), edge_handle.clone(), current_spatial);
             let edge_listener = cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| this.edge_scroll_hover(&edge_handle, event.position, cx));
             if list_mode && self.thumbs_view(side) {
                 // Tiles: each list item is a row of them.
@@ -2105,14 +2105,12 @@ impl Explorer {
                 self.thumb_columns.insert(side, per_row);
                 let rows = count.div_ceil(per_row);
                 let entry_clock = if !self.dragging_files(cx) && !self.renaming && self.marquee.is_none()
-                    && !self.motion.spatial.get(&side).is_some_and(|m|m.active())
-                    && !self.motion.modes.get(&side).is_some_and(|m|m.transition.active()) {
+                    && !self.motion.spatial.get(&side).is_some_and(|m|m.active()) {
                     self.motion.thumbnail_entrance(side)
                 } else {None};
                 let list_id = SharedString::from(format!("{list_id}-grid-{per_row}-{}",crate::thumbs::size()));
                 let instant = !crate::theme::animations() || self.renaming || self.marquee.is_some()
                     || self.motion.spatial.get(&side).is_some_and(|m|m.active())
-                    || self.motion.modes.get(&side).is_some_and(|m|m.transition.active())
                     || (self.dragging_files(cx) && !manual_mode);
                 let moving = self.motion.grids.entry(side).or_default().prepare(&folder, &listing, indices.clone(), per_row,
                     (crate::thumbs::tile_width()+crate::thumbs::TILE_GAP, crate::thumbs::tile_height()+crate::thumbs::TILE_GAP), instant, std::time::Instant::now());
@@ -2684,7 +2682,7 @@ impl Explorer {
             .child(div().w(px(128.)).flex_none().child("Изменён"))
             .child(div().w(px(20.)).flex_none());
         let count = self.search.hits.len();
-        let search_wheel = crate::smooth_scroll::layer(self.smooth.clone(), "search-hits".into(), self.search.scroll.0.borrow().base_handle.clone());
+        let search_wheel = crate::smooth_scroll::layer(self.smooth.clone(), "search-hits".into(), self.search.scroll.0.borrow().base_handle.clone(), None);
         let list = uniform_list("search-hits", count, cx.processor(move |this, range: Range<usize>, _, cx| {
             let root = this.search.root.clone().unwrap_or_default();
             range.map(|index| {
@@ -4490,6 +4488,12 @@ impl Render for Explorer {
             // menu owns the keyboard, Home/End, arrows, Enter and Escape
             // must reach cascade_key without invoking the file-list actions.
             .key_context(if self.context_menu.is_some() { "PapkaMenu" } else { "Filemanager" })
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.smooth.clear();
+                for group in this.browser.leaves() {
+                    if this.motion.interrupt_navigation(group) { cx.notify(); }
+                }
+            }))
             .capture_key_down(cx.listener(|this,event:&gpui::KeyDownEvent,window,cx|{
                 this.name_tips.clear();
                 if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt
@@ -4829,6 +4833,7 @@ impl Render for Explorer {
         // Schedule after that creation, including a no-op drag with no reflow.
         if self.manual_drag.advance(std::time::Instant::now()) {window.request_animation_frame();}
         self.motion.lab.end(lab_start);
+        crate::ui_smoke::observe(self, false, edge_moving);
         root
     }
 }

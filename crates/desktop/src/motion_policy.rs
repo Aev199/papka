@@ -3,8 +3,6 @@ use std::time::{Duration, Instant};
 
 // Shared motion policy. Preserve the current visual timing while consolidating curves.
 pub(crate) const ITEM_REFLOW: Duration = Duration::from_millis(180);
-pub(crate) const MODE_FADE_OUT: Duration = Duration::from_millis(70);
-pub(crate) const MODE_FADE_IN: Duration = Duration::from_millis(110);
 pub(crate) const TRANSIENT_MS: u64 = 120;
 pub(crate) const DISCLOSURE_MS: u64 = 160;
 pub(crate) const HOVER: Duration = Duration::from_millis(100);

@@ -28,6 +28,9 @@ impl Selection {
         if !animate || self.flight.as_ref().is_some_and(|f|now.saturating_duration_since(f.at)>=crate::motion_policy::diagnostic_span(SPAN)) {self.cancel();}
         self.flight.is_some()
     }
+    pub(crate) fn cancel_group(&mut self, group: u64) {
+        if self.flight.as_ref().is_some_and(|f| f.scope.0 == group) { self.cancel(); }
+    }
     pub(crate) fn cancel(&mut self) {self.flight=None;}
 }
 
@@ -66,6 +69,11 @@ mod tests {
         assert!(s.sample(2,folder,4,mid,true).is_none());
         assert!(s.sample(1,Path::new("other"),4,mid,true).is_none());
         assert!(s.sample(1,folder,3,mid,true).is_none());
+        s.cancel_group(2);
+        assert!(s.active(mid,true));
+        s.cancel_group(1);
+        assert!(!s.active(mid,true));
+        s.begin(1,folder,4,0,1,mid,true);
         assert!(!s.active(mid,false));
         s.begin(1,folder,4,0,15,now,true);assert!(!s.active(now,true));
     }

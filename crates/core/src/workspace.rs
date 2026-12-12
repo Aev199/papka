@@ -652,6 +652,36 @@ mod tests {
     }
 
     #[test]
+    fn switching_projects_keeps_the_original_pin_and_the_outgoing_view() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::open(tmp.path().join("projects.sqlite3")).unwrap();
+        let mut window = Workspace::new(tmp.path()).unwrap();
+        let group = window.active;
+        window.active_group_mut().set_view(ViewMode::List);
+        window.toggle_pin(group, 0);
+        let pin = window.active_tab().pin_path.clone();
+        assert!(pin.is_some());
+        window.start_project(group, "First").unwrap();
+        window.new_tab(group, tmp.path()).unwrap();
+        window.active_group_mut().set_view(ViewMode::Thumbnails);
+        let other = Workspace::new(tmp.path()).unwrap();
+        let first = window.open_project(group, "Second", &other).unwrap().unwrap();
+        store.save_session(&window, &[first]).unwrap();
+        let mut loaded = store.load_session().unwrap().unwrap();
+        let saved = store.load_project("First").unwrap().unwrap();
+        assert_eq!(saved.active_group().view(), ViewMode::Thumbnails);
+        assert_eq!(saved.active_group().tabs.len(), 2);
+        assert_eq!(saved.active_group().tabs[0].pin_path, pin);
+        loaded.open_project(group, "First", &saved).unwrap();
+        assert_eq!(loaded.active_group().active_tab, 1);
+        loaded.close_project(group).unwrap();
+        assert_eq!(loaded.active_group().tabs.len(), 1);
+        assert_eq!(loaded.active_group().view(), ViewMode::List);
+        assert!(loaded.active_tab().pinned);
+        assert_eq!(loaded.active_tab().pin_path, pin);
+    }
+
+    #[test]
     fn per_tab_modes_roundtrip_including_project_return_tabs() {
         let tmp = tempfile::tempdir().unwrap();
         let store = WorkspaceStore::open(tmp.path().join("views.sqlite3")).unwrap();

@@ -25,6 +25,9 @@ impl GridMotion{
         if instant||self.progress(now)>=1.{self.start=None;self.from.clear();}self.start.is_some()
     }
     fn retarget(&mut self,target:HashMap<PathBuf,Point>,animate:bool,reach:(f32,f32),now:Instant){
+        // A refresh replaces the Arc even when all destination coordinates
+        // are identical. Keep the original clock, including its deadline.
+        if animate && self.target == target { return; }
         let from=if animate{target.iter().filter_map(|(path,to)|{let old=self.shown(path,now)?;
             // Allow wrapping across the pane, but settle long vertical moves directly.
             ((old.x-to.x).abs()<=reach.0&&(old.y-to.y).abs()<=reach.1&&old!=*to).then(||(path.clone(),old))
@@ -52,6 +55,15 @@ impl GridMotion{
         let end=now+SPAN;assert!(!g.prepare(folder,&listing,Arc::new((0..6).collect()),2,(100.,100.),false,end));
         assert!(!g.prepare(folder,&listing,order.clone(),2,(100.,100.),false,end));
         assert!(!g.prepare(Path::new("/b"),&listing,order,3,(100.,100.),false,end));assert_eq!(g.offset(Path::new("/a/2"),end),(0.,0.));
+    }
+    #[test] fn watcher_echo_does_not_extend_a_grid_move() {
+        let now = Instant::now();
+        let mut grid = GridMotion::default();
+        grid.retarget(positions(0.), false, (100., 100.), now);
+        grid.retarget(positions(100.), true, (100., 100.), now);
+        grid.retarget(positions(100.), true, (100., 100.), now + SPAN / 2);
+        assert_eq!(grid.start, Some(now));
+        assert_eq!(grid.offset(Path::new("a"), now + SPAN), (0., 0.));
     }
     #[test]fn distant_new_and_disabled_tiles_do_not_fly(){
         let now=Instant::now();let mut g=GridMotion::default();g.retarget(positions(0.),false,(100.,100.),now);

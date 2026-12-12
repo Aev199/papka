@@ -60,6 +60,7 @@ impl Explorer {
         theme::set_folder_color(look.folder_color);
         crate::thumbs::set_size(look.tile_size);
         theme::set_animations(look.animations);
+        if !look.animations { self.smooth.clear(); }
         if let Some(store) = &self.workspaces {
             let _ = store.set_value(ANIMATIONS_KEY, if look.animations { "1" } else { "0" });
             let _ = store.set_value(SYSTEM_THEME_KEY, if look.system_theme { "1" } else { "0" });

@@ -35,7 +35,7 @@ pub(crate) fn flash_strength(elapsed: Duration) -> Option<f32> {
     (t < 1.).then(|| (1. - t) * (1. - t))
 }
 
-pub(crate) use crate::motion_policy::{ease_out, ease_out_fraction, smoothstep, ITEM_REFLOW, MODE_FADE_OUT, MODE_FADE_IN, TRANSIENT_MS, DISCLOSURE_MS, HOVER};
+pub(crate) use crate::motion_policy::{ease_out, ease_out_fraction, smoothstep, ITEM_REFLOW, TRANSIENT_MS, DISCLOSURE_MS, HOVER};
 
 /// The bar's next value on the way from `shown` to `real` after `dt` s.
 pub(crate) fn glide(shown: f32, real: f32, dt: f32) -> f32 {
@@ -82,6 +82,8 @@ pub(crate) struct Motion {
     pub(crate) tab_reorder: crate::tab_reorder::TabReorder,
     pub(crate) grids: HashMap<GroupId, crate::grid_motion::GridMotion>,
     pub(crate) rows: HashMap<(GroupId,PathBuf),crate::row_motion::RowMotion>,
+    /// At most one in-place rename is submitted at a time.
+    pub(crate) renamed: Option<(PathBuf, PathBuf)>,
     pub(crate) lists: HashMap<(GroupId,PathBuf),crate::list_motion::ListMotion>,
     pub(crate) docks: HashMap<GroupId,crate::dock_motion::DockMotion>,
     pub(crate) modes: HashMap<GroupId,crate::mode_motion::PaneMotion>,
@@ -251,7 +253,7 @@ impl Motion {
         let old = self.entrances.get(&group);
         let changed = old.is_some_and(|e| e.mode != mode);
         let switch = changed && old.is_some_and(|e|e.folder==path);
-        let rapid = old.and_then(|e| e.started).is_some_and(|t| t.elapsed() < LIST_APPEAR);
+        let rapid = old.and_then(|e| e.started).is_some_and(|t| t.elapsed() < crate::motion_policy::diagnostic_span(LIST_APPEAR));
         let way = old.map_or(0., |e| direction(&e.folder, path));
         self.entrances.insert(group, Entrance { folder: path.to_path_buf(), mode,
             way: if mode == 'c' || rapid { 0. } else { way },
@@ -326,6 +328,25 @@ impl Motion {
         self.plate = Some((group, folder.to_path_buf(), shown, to, Instant::now()));
     }
 
+    pub(crate) fn reset_pane(&mut self, group: GroupId) {
+        self.modes.remove(&group);
+        self.tab_scopes.remove(&group);
+        self.tab_lines.borrow_mut().remove(&group);
+        self.tabs_drawn.borrow_mut().remove(&group);
+        self.entrances.remove(&group);
+        self.spatial.remove(&group);
+        self.column_presence.remove(&group);
+        self.column_reveals.remove(&group);
+        self.grids.remove(&group);
+        self.rows.retain(|(id,_),_| *id != group);
+        self.lists.retain(|(id,_),_| *id != group);
+        if self.close_slot.is_some_and(|(id,..)| id == group) { self.close_slot = None; }
+        if self.opened_tab.is_some_and(|(id,..)| id == group) { self.opened_tab = None; }
+        if self.closed_tab.is_some_and(|(id,..)| id == group) { self.closed_tab = None; }
+        if self.plate.as_ref().is_some_and(|(id,..)| *id == group) { self.plate = None; }
+        self.tile_plate.cancel_group(group.0);
+    }
+
     /// A new active tab must not inherit another tab's paint-only poses,
     /// even when it occupies the same index and shows the same directory.
     pub(crate) fn scope_tab(&mut self, group: GroupId, tab: u64) -> bool {
@@ -340,7 +361,26 @@ impl Motion {
             self.column_presence.remove(&group);
             if self.modes.get(&group).is_some_and(|mode| mode.tab_id != tab) { self.modes.remove(&group); }
             if self.plate.as_ref().is_some_and(|(id,..)| *id == group) { self.plate = None; }
-            self.tile_plate.cancel();
+            self.tile_plate.cancel_group(group.0);
+        }
+        changed
+    }
+
+    /// Cancel paint-only navigation without losing a pending selection reveal.
+    pub(crate) fn interrupt_navigation(&mut self, group: GroupId) -> bool {
+        let mut changed = false;
+        if let Some(change) = self.modes.get_mut(&group) {
+            changed |= change.animate;
+            change.animate = false;
+        }
+        if let Some(spatial) = self.spatial.get(&group).filter(|m| m.active()) {
+            spatial.cancel();
+            changed = true;
+        }
+        if let Some(entry) = self.entrances.get_mut(&group).filter(|e| e.from < 1. && e.started.is_some()) {
+            entry.from = 1.;
+            entry.way = 0.;
+            changed = true;
         }
         changed
     }
@@ -360,6 +400,14 @@ impl Motion {
     /// Whether something is moving and the next frame must be drawn. Also
     /// drops what has finished.
     pub(crate) fn wants_frame(&mut self, fraction: Option<f64>) -> bool {
+        if !crate::theme::animations() {
+            self.flashes.borrow_mut().clear();
+            self.pictures.borrow_mut().clear();
+            self.opened_tab = None;
+            self.closed_tab = None;
+            self.cancel_plate();
+            return false;
+        }
         let mut flashes = self.flashes.borrow_mut();
         flashes.retain(|_, (_, added, shown)| match shown {
             Some(shown) => shown.elapsed() < crate::motion_policy::diagnostic_span(FLASH),
@@ -370,20 +418,18 @@ impl Motion {
         if self.opened_tab.is_some_and(|(_, _, start)| start.elapsed() >= crate::motion_policy::diagnostic_span(TAB_OPEN)) { self.opened_tab = None; }
         if self.closed_tab.is_some_and(|(_, _, _, start)| start.elapsed() >= crate::motion_policy::diagnostic_span(TAB_CLOSE)) { self.closed_tab = None; }
         let gliding = self.progress_moving(fraction);
-        // A line of a pane no longer drawn is let go.
-        let mut lines = self.tab_lines.borrow_mut();
-        lines.retain(|_, line| line.drawn.elapsed() < Duration::from_secs(2));
-        let line_moving = lines.values().any(|line| (line.x - line.target_x).abs() >= 0.5 || (line.width - line.target_width).abs() >= 0.5);
-        drop(lines);
+        // A visible tab line schedules itself in tab_line. A hidden strip
+        // cannot advance its last pose and must never drive the window.
+        self.tab_lines.borrow_mut().retain(|_, line| line.drawn.elapsed() < Duration::from_secs(2));
         let mut pictures = self.pictures.borrow_mut();
         pictures.retain(|_, arrived| arrived.elapsed() < crate::motion_policy::diagnostic_span(PICTURE_IN) * 3);
         let pictures_coming = pictures.values().any(|arrived| arrived.elapsed() < crate::motion_policy::diagnostic_span(PICTURE_IN));
         drop(pictures);
-        if !crate::theme::animations() || self.plate.as_ref().is_some_and(|plate| plate.4.elapsed() >= crate::motion_policy::diagnostic_span(PLATE)) { self.plate = None; }
-        let entering = crate::theme::animations() && self.entrances.values().any(|e|
+        if self.plate.as_ref().is_some_and(|plate| plate.4.elapsed() >= crate::motion_policy::diagnostic_span(PLATE)) { self.plate = None; }
+        let entering = self.entrances.values().any(|e|
             e.mode != 'c' && e.from < 1. && e.started.is_some_and(|at| at.elapsed() < crate::motion_policy::diagnostic_span(LIST_APPEAR)));
-        let tile_moving=self.tile_plate.active(Instant::now(),crate::theme::animations());
-        entering || tile_moving || flashing || self.opened_tab.is_some() || self.closed_tab.is_some() || gliding || line_moving || pictures_coming || self.plate.is_some()
+        let tile_moving=self.tile_plate.active(Instant::now(),true);
+        entering || tile_moving || flashing || self.opened_tab.is_some() || self.closed_tab.is_some() || gliding || pictures_coming || self.plate.is_some()
     }
 
     /// Whether the progress bar still has a way to go to `fraction`.
@@ -398,6 +444,51 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_a_project_keeps_other_panes_and_drops_stale_tab_geometry() {
+        let mut motion = Motion::default();
+        for group in [GroupId(1), GroupId(2)] {
+            motion.scope_tab(group, group.0);
+            motion.list_location(group, Path::new("shared"), 'l');
+            motion.tab_line(group, 4., 96.);
+        }
+        motion.close_slot = Some((GroupId(2), 0, 2, 96.));
+        motion.reset_pane(GroupId(2));
+        assert_eq!(motion.tab_scopes.len(), 1);
+        assert_eq!(motion.tab_scopes[&GroupId(1)], 1);
+        assert!(motion.entrances.contains_key(&GroupId(1)));
+        assert!(!motion.entrances.contains_key(&GroupId(2)));
+        assert_eq!(motion.tab_lines.borrow().len(), 1);
+        assert!(motion.close_slot.is_none());
+    }
+
+    #[test]
+    fn a_hidden_strip_cannot_keep_the_window_redrawing() {
+        let mut motion = Motion::default();
+        motion.tab_lines.borrow_mut().insert(GroupId(1), TabLine {
+            x: 44., width: 110., target_x: 360., target_width: 84., drawn: Instant::now(),
+        });
+        assert!(!motion.wants_frame(None));
+    }
+
+    #[test]
+    fn typing_stops_the_active_entrance_and_preserves_the_reveal() {
+        let mut motion = Motion::default();
+        let group = GroupId(1);
+        motion.list_location(group, Path::new("folder"), 't');
+        motion.list_appearance(group);
+        motion.modes.insert(group, crate::mode_motion::PaneMotion {
+            tab_id: 8, folder: "folder".into(), anchor: Some("folder/file".into()), animate: true,
+        });
+        assert!(motion.interrupt_navigation(group));
+        assert!(!motion.interrupt_navigation(group));
+        assert!(!motion.modes[&group].animate);
+        assert!(motion.modes[&group].anchor.is_some());
+        assert_eq!(motion.list_appearance(group), (1., 0.));
+        assert!(motion.thumbnail_entrance(group).is_none());
+        assert!(!motion.wants_frame(None));
+    }
 
     #[test]
     fn pointer_close_holds_the_slot_but_keyboard_close_can_animate() {

@@ -581,6 +581,52 @@ impl Explorer {
         true
     }
 
+    /// Reconcile only a successful replacement of the active visit. An
+    /// initial load, pending history restore or late answer for a different
+    /// directory must not select or scroll anything.
+    pub(crate) fn listing_replaced(&mut self, folder: &Path) {
+        let rename = if self.motion.renamed.as_ref().is_some_and(|(from,_)| from.parent() == Some(folder)) {
+            self.motion.renamed.take()
+        } else { None };
+        let side = self.active_side();
+        if self.search.active || self.renaming || self.marquee.is_some() || self.file_drag
+            || folder != self.pane_path(side) || self.browser.active_pane().pending_view().is_some() { return; }
+        let key = (side, folder.to_path_buf());
+        let Some(previous) = self.folder_views.get(&key) else { return };
+        let (old, before) = (previous.listing.clone(), previous.indices.clone());
+        let Some((listing, order)) = self.folder_view(side, folder) else { return };
+        if Arc::ptr_eq(&old, &listing) || old.truncated || listing.truncated { return; }
+        if crate::theme::animations() && !self.miller(side) && !self.thumbs_view(side)
+            && !self.motion.spatial.get(&side).is_some_and(|m| m.active()) {
+            let moving = self.motion.lists.remove(&key);
+            if let Some(motion) = crate::list_motion::ListMotion::refresh(&old, &before, listing.clone(),
+                &order, rename.as_ref(), moving.as_ref(), std::time::Instant::now()) {
+                self.motion.lists.insert(key, motion);
+            }
+        }
+        let Some(cursor) = self.selected.as_ref().filter(|p| p.parent() == Some(folder)) else { return };
+        let was = position_of(&old, &before, cursor);
+        let now = position_of(&listing, &order, cursor);
+        if !self.marked.is_empty() {
+            let visible: std::collections::HashSet<_> = order.iter().map(|&i| listing.entries[i].path.as_path()).collect();
+            self.marked.retain(|path| visible.contains(path));
+        }
+        if now.is_none() {
+            // Keep a surviving mark, then the next row, or the last one if
+            // the removed entry ended the list. Never retain an absent path.
+            self.selected = self.marked.last().cloned().or_else(|| {
+                let i = neighbour(was?, &order)?;
+                Some(listing.entries[i].path.clone())
+            });
+            self.selected_history_event = None;
+        }
+        if self.anchor.as_ref().is_none_or(|p| position_of(&listing, &order, p).is_none()) {
+            self.anchor = self.selected.clone();
+        }
+        // Do not pull an independently scrolled list back on every F5.
+        if was != now { self.reveal_selected(); }
+    }
+
     /// Scrolls the list holding the selection so it is visible.
     pub(crate) fn reveal_selected(&mut self) {
         let Some(selected) = self.selected.clone() else { return };
@@ -591,7 +637,9 @@ impl Explorer {
             let side = self.browser.active;
             let item = if self.thumbs_view(side) { position / self.thumb_columns.get(&side).copied().unwrap_or(1).max(1) } else { position };
             let handle = self.scroll_handle(side, &folder);
-            if !self.thumbs_view(side) && self.glide_to_row(side, &folder, &handle, item) { return; }
+            if self.thumbs_view(side) {
+                self.smooth.cancel(&format!("list-{}-{}", side.0, folder.display()).into());
+            } else if self.glide_to_row(side, &folder, &handle, item) { return; }
             handle.scroll_to_item(item, ScrollStrategy::Nearest);
         }
     }
@@ -1047,12 +1095,7 @@ impl Explorer {
         self.motion.tab_reorder.clear();
         let right = self.right_drag.take().is_some();
         if cx.stop_active_drag(window) || right {
-            self.file_drag=false;
-            self.drag_paths=Default::default();
-            *self.drag_target.borrow_mut()=Default::default();
-            self.manual_drag.pointer=None;
-            self.manual_drag.transfer_modifier=false;
-            self.spring=None;
+            self.clear_file_drag();
             cx.notify();return;
         }
         if let Some(resize) = self.column_resize.take() {
@@ -1449,6 +1492,17 @@ pub(crate) fn entry_at<'a>(listing: &'a browser::Listing, path: &Path) -> Option
 pub(crate) fn position_of(listing: &browser::Listing, indices: &[usize], path: &Path) -> Option<usize> {
     let name = listing_name(path)?;
     indices.iter().position(|&i| is_entry(&listing.entries[i], &name))
+}
+
+fn neighbour(previous: usize, order: &[usize]) -> Option<usize> {
+    order.get(previous).or_else(|| order.last()).copied()
+}
+
+#[test]
+fn deleted_cursor_uses_the_next_visible_row_or_the_previous_at_the_end() {
+    assert_eq!(neighbour(1, &[5, 7, 3]), Some(7));
+    assert_eq!(neighbour(3, &[5, 7, 3]), Some(3));
+    assert_eq!(neighbour(0, &[]), None);
 }
 
 /// Clone only the inclusive span, preserving the currently displayed order.

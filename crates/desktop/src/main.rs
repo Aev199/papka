@@ -23,6 +23,7 @@ mod motion;
 mod tile_selection;
 mod motion_policy;
 mod motion_lab;
+mod ui_smoke;
 mod layout_motion;
 mod button_motion;
 mod disclosure_motion;
@@ -600,6 +601,22 @@ impl Explorer {
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        // Bound actions run before capture_key_down. Stop old motion here,
+        // before a page key can start a *new* glide. Leave mode retargeting
+        // to set_view, which knows whether this is a repeated request.
+        let owner = window.window_handle();
+        let explorer = cx.weak_entity();
+        let navigation_input = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != owner { return; }
+            let key = &event.keystroke;
+            let _ = explorer.update(cx, |this, cx| {
+                crate::ui_smoke::observe(this, true, false);
+                if key.modifiers.control && matches!(key.key.as_str(), "1" | "2" | "3") { return; }
+                let side = this.active_side();
+                this.smooth.cancel_group(side.0);
+                if this.motion.interrupt_navigation(side) { cx.notify(); }
+            });
+        });
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Фильтр · Shift+Enter — везде"));
         let address_input = cx.new(|cx| InputState::new(window, cx).placeholder("Путь к папке"));
         let comment_input = cx.new(|cx| InputState::new(window, cx).placeholder("Что изменено…"));
@@ -844,6 +861,8 @@ impl Explorer {
                 // the program brought forward, so ours does too.
                 cx.observe_window_activation(window, |this, window, cx| {
                     if !window.is_window_active() {
+                        this.smooth.clear();
+                        if this.motion.interrupt_navigation(this.active_side()) { cx.notify(); }
                         this.drag_out_on_deactivate(window, cx);
                         // A button released in another application will not
                         // necessarily deliver a matching mouse-up here.
@@ -861,7 +880,7 @@ impl Explorer {
                         window.focus(&handle, cx);
                     }
                 }),
-                search_subscription, address_subscription, rename_subscription, folder_subscription, version_subscription,
+                navigation_input, search_subscription, address_subscription, rename_subscription, folder_subscription, version_subscription,
                 workspace_subscription,
                 bulk_subscription,
                 comment_subscription,
@@ -1702,11 +1721,11 @@ impl Explorer {
                 for source in &sources {
                     this.refresh_parent_of(source, cx);
                 }
-                let show_result=filemanager_core::path_utils::same_path(&this.pane_path(this.active_side()),&target);
                 this.finish_transfer("Перемещено", moved, cancelled, target, failures, skipped_note, cx);
                 if moved > 0 {
                     this.motion.flash(receipts.iter().filter_map(|receipt| receipt.destination.clone()));
-                    if show_result {this.selected = normalized(receipts.last().and_then(|receipt| receipt.destination.clone()));}
+                    // The user may already be working in the destination.
+                    // The completion flash never replaces that selection.
                     let label = if moved == 1 {
                         format!("перенос «{}»", browser::display_name(&receipts[0].source))
                     } else {
@@ -1737,6 +1756,7 @@ impl Explorer {
         let parent = self.creation_parent.clone().unwrap_or_else(|| self.pane_path(self.active_side()));
         let destination = parent.join(name.trim());
         let template = self.creation_template.clone();
+        let origin = (self.browser.active_tab().id(), self.selected.clone(), self.marked.drag_snapshot());
         let action = if file { Action::CreateFile } else { Action::CreateFolder };
         self.transfers.busy = true;
         let Some(audit) = self.operation_journal.as_ref().cloned() else {
@@ -1774,7 +1794,9 @@ impl Explorer {
                             this.push_undo(vec![receipt.clone()], label);
                         }
                         let selected = normalized(receipt.destination);
-                        if selected.as_ref().and_then(|p| p.parent()) == Some(this.pane_path(this.active_side()).as_path()) {
+                        if this.browser.active_tab().id() == origin.0 && !this.search.active
+                            && this.selected == origin.1 && *origin.2 == *this.marked
+                            && selected.as_ref().and_then(|p| p.parent()) == Some(this.pane_path(this.active_side()).as_path()) {
                             this.selected = selected;
                             this.marked.clear();
                             this.anchor = this.selected.clone();
@@ -1835,6 +1857,7 @@ impl Explorer {
             return;
         }
         let dest = source.with_file_name(name);
+        let origin = self.browser.active_tab().id();
         let plan = match Plan::prepare(Action::Rename, &source, Some(&dest)) {
             Ok(plan) => plan,
             Err(error) => {
@@ -1865,11 +1888,19 @@ impl Explorer {
                 this.start_queued(cx);
                 match result {
                     Ok(receipt) => {
+                        // A rename has one parent, hence a single refresh. A
+                        // watcher echo must not repeat the relocation.
                         this.refresh_parent_of(&receipt.source, cx);
-                        if let Some(ref dest) = receipt.destination {
-                            this.refresh_parent_of(dest, cx);
+                        if let Some(dest) = normalized(receipt.destination.clone()) {
+                            this.motion.renamed = Some((source.clone(), dest.clone()));
+                            if this.browser.active_tab().id() == origin && !this.search.active
+                                && this.selected.as_ref() == Some(&source) && this.marked.len() <= 1
+                                && source.parent() == Some(this.pane_path(this.active_side()).as_path()) {
+                                this.selected = Some(dest.clone());
+                                this.anchor = Some(dest);
+                                this.marked.clear();
+                            }
                         }
-                        this.selected = normalized(receipt.destination.clone());
                         this.motion.flash(receipt.destination.clone());
                         let label = format!("переименование «{}»", browser::display_name(&receipt.source));
                         this.status = "Переименовано. Ctrl+Z — отменить.".into();
@@ -2123,9 +2154,8 @@ impl Explorer {
                 return;
             }
         };
-        self.selected = None;
-        self.marked.clear();
-        self.selected_history_event = None;
+        // Retain the cursor until the successful listing replaces the old
+        // snapshot. A failed delete leaves the user's selection intact.
         self.run_recycle(plans, cx);
     }
 
@@ -2385,6 +2415,7 @@ impl Explorer {
                         }
                     },
                     directories::Finished::Stored => {
+                        this.listing_replaced(&folder);
                         // F5's «Обновление…» gives way once its folders are read.
                         if this.dirs.refresh_ended(&folder) && this.status == "Обновление…" {
                             this.status = match this.dirs.errors.get(&folder) {

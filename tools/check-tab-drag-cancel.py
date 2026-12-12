@@ -5,6 +5,8 @@ import tempfile
 
 repo = Path(__file__).resolve().parents[1]
 source = (repo / "crates/desktop/src/keys.rs").read_text()
+main = (repo / "crates/desktop/src/main.rs").read_text()
+clear = main.split("fn clear_file_drag(&mut self) {", 1)[1].split("    }", 1)[0]
 body = source.split("pub(crate) fn key_dismiss(", 1)[1].split("if let Some(resize)", 1)[0]
 # Only the drag part: the dialogs closed before it need the whole window state.
 prelude = "self.dock_hover=None;" + body.split("self.dock_hover=None;", 1)[1]
@@ -21,7 +23,7 @@ struct Manual { pointer: Option<()>, transfer_modifier: bool }
 struct State {
     dock_hover: Option<()>, selection: usize, motion: Motion, manual_drag: Manual,
     right_drag: Option<()>, drag_paths: Vec<usize>, drag_target: std::cell::RefCell<usize>,
-    file_drag: bool, spring: Option<()>,
+    file_drag: bool, spring: Option<()>, edge_scroll: Option<()>,
 }
 struct Window;
 struct Context { active_drag: bool, notified: bool }
@@ -32,6 +34,9 @@ impl Context {
     fn notify(&mut self) { self.notified = true; }
 }
 impl State {
+    fn clear_file_drag(&mut self) {
+""" + clear + """
+    }
     fn escape(&mut self, window: &mut Window, cx: &mut Context) {
 """ + prelude + """
     }
@@ -41,7 +46,7 @@ fn main() {
         let hover = Some(());
         let mut state = State {
             right_drag: right, drag_paths: vec![7], drag_target: 42.into(),
-            dock_hover: hover, selection: 7, file_drag: true, spring: Some(()),
+            dock_hover: hover, selection: 7, file_drag: true, spring: Some(()), edge_scroll: Some(()),
             motion: Motion { tab_reorder: Reorder { active: true } },
             manual_drag: Manual { pointer: Some(()), transfer_modifier: true },
         };
@@ -52,7 +57,7 @@ fn main() {
         assert!(state.dock_hover.is_none());
         assert!(!state.motion.tab_reorder.active && !state.file_drag);
         assert!(state.manual_drag.pointer.is_none() && !state.manual_drag.transfer_modifier);
-        assert!(state.spring.is_none());
+        assert!(state.spring.is_none() && state.edge_scroll.is_none());
         assert_eq!(state.selection, 7);
         assert!(cx.notified);
     }

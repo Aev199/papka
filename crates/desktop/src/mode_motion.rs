@@ -1,143 +1,62 @@
-//! Retained opacity for switching a pane's presentation mode.
-use std::time::{Duration, Instant};
+//! A view command changes the model immediately. Only the first layout
+//! needs this handover, and only in the original tab and directory.
+use std::path::{Path, PathBuf};
 
-const FADE_OUT: Duration = crate::motion::MODE_FADE_OUT;
-const FADE_IN: Duration = crate::motion::MODE_FADE_IN;
-// Keep a faint layout at the handover: no fully empty/white frame.
-const LOW:f32=0.12;
-
-// Keep the standalone clock probe independent of GUI/core linkage.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mode { List, Columns, Thumbnails }
-
-#[derive(Clone, Copy, Debug)]
-enum Phase {
-    Stable(Mode),
-    Out { from: Mode, to: Mode, started: Instant, opacity: f32 },
-    In { mode: Mode, started: Instant, opacity: f32 },
+pub(crate) struct PaneMotion {
+    pub tab_id: u64,
+    pub folder: PathBuf,
+    pub anchor: Option<PathBuf>,
+    pub animate: bool,
 }
 
-/// Pane-local transition. The caller commits its model mode only when `sample`
-/// reports a destination, keeping the outgoing layout alive until hidden.
-pub(crate) struct ModeMotion { phase: Phase }
-impl Default for ModeMotion { fn default() -> Self { Self { phase: Phase::Stable(Mode::List) } } }
-
-impl ModeMotion {
-    pub(crate) fn new(mode: Mode) -> Self { Self { phase: Phase::Stable(mode) } }
-
-    pub(crate) fn active(&self) -> bool { !matches!(self.phase, Phase::Stable(_)) }
-
-    /// Reset retained state to the model's current mode after an external change.
-
-    /// `current` is the rendered model mode, not a queued destination.
-    pub(crate) fn begin(&mut self, current: Mode, target: Mode, now: Instant, animate: bool) {
-        let opacity = self.opacity_at(now);
-        if target == current {
-            self.phase = if opacity >= 1. || !animate { Phase::Stable(current) }
-                else { Phase::In { mode: current, started: now, opacity } };
-            return;
-        }
-        if !animate {
-            self.phase = Phase::Out { from: current, to: target, started: now, opacity: 0. };
-            return;
-        }
-        match self.phase {
-            Phase::Out { from, started, opacity: initial, .. } if from == current => {
-                self.phase = Phase::Out { from, to: target, started, opacity: initial };
-            }
-            Phase::In { mode, .. } if mode == current => {
-                self.phase = Phase::Out { from: current, to: target, started: now, opacity };
-            }
-            _ => self.phase = Phase::Out { from: current, to: target, started: now, opacity },
-        }
+impl PaneMotion {
+    pub fn belongs_to(&self, tab_id: u64, folder: &Path) -> bool {
+        self.tab_id == tab_id && self.folder == folder
     }
 
-    /// Returns `(opacity, rendered mode, mode to commit)`. Call once per frame.
-    pub(crate) fn sample(&mut self, now: Instant, animate: bool) -> (f32, Mode, Option<Mode>) {
-        match self.phase {
-            Phase::Stable(mode) => (1., mode, None),
-            Phase::Out { from, to, started, opacity } => {
-                if !animate { self.phase = Phase::Stable(to); return (1., to, Some(to)); }
-                let t = progress(now, started, FADE_OUT);
-                let value = opacity + (LOW-opacity)*ease(t);
-                if t >= 1. {
-                    self.phase = Phase::In { mode: to, started: now, opacity: LOW };
-                    (LOW, from, Some(to))
-                } else { (value, from, None) }
-            }
-            Phase::In { mode, started, opacity } => {
-                if !animate { self.phase = Phase::Stable(mode); return (1., mode, None); }
-                let t = progress(now, started, FADE_IN);
-                let value = opacity + (1. - opacity) * ease(t);
-                if t >= 1. { self.phase = Phase::Stable(mode); (1., mode, None) }
-                else { (value, mode, None) }
-            }
-        }
+    /// A second command can arrive before GPUI has drawn the first one.
+    /// Never derive the top path from an offset measured in the old units.
+    pub fn retarget(&mut self, selected: Option<PathBuf>) {
+        self.animate = false;
+        if selected.is_some() { self.anchor = selected; }
     }
 
-    fn opacity_at(&self, now: Instant) -> f32 {
-        match self.phase {
-            Phase::Stable(_) => 1.,
-            Phase::Out { started, opacity, .. } => opacity + (LOW-opacity)*ease(progress(now, started, FADE_OUT)),
-            Phase::In { started, opacity, .. } => opacity + (1. - opacity) * ease(progress(now, started, FADE_IN)),
-        }
+    pub fn destination(self, selected: Option<&Path>) -> Option<PathBuf> {
+        selected.filter(|p| p.parent() == Some(&self.folder)).map(Path::to_path_buf)
+            .or(self.anchor)
     }
 }
-
-fn progress(now: Instant, started: Instant, duration: Duration) -> f32 {
-    (now.saturating_duration_since(started).as_secs_f32() / crate::motion_policy::diagnostic_span(duration).as_secs_f32()).clamp(0., 1.)
-}
-use crate::motion::ease_out_fraction as ease;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn quick_switches_replace_the_fadeout_destination() {
-        let now = Instant::now(); let mut motion = ModeMotion::default();
-        motion.begin(Mode::List, Mode::Columns, now, true);
-        motion.begin(Mode::List, Mode::Thumbnails, now + Duration::from_millis(25), true);
-        assert_eq!(motion.sample(now + FADE_OUT, true), (LOW, Mode::List, Some(Mode::Thumbnails)));
+    fn pending() -> PaneMotion {
+        PaneMotion { tab_id: 3, folder: "docs".into(), anchor: Some("docs/first".into()), animate: true }
     }
 
     #[test]
-    fn reversing_during_fadeout_has_no_opacity_jump() {
-        let now = Instant::now(); let mut motion = ModeMotion::default();
-        motion.begin(Mode::List, Mode::Columns, now, true);
-        let at = now + Duration::from_millis(30); let before = motion.sample(at, true).0;
-        motion.begin(Mode::List, Mode::List, at, true);
-        assert_eq!(motion.sample(at, true).0, before);
-        assert!(motion.sample(at + Duration::from_millis(40), true).0 > before);
+    fn other_tabs_and_visits_do_not_inherit_a_reveal() {
+        let motion = pending();
+        assert!(!motion.belongs_to(4, Path::new("docs")));
+        assert!(!motion.belongs_to(3, Path::new("other")));
+        assert!(motion.belongs_to(3, Path::new("docs")));
     }
 
     #[test]
-    fn disabling_animation_commits_immediately() {
-        let now = Instant::now(); let mut motion = ModeMotion::default();
-        motion.begin(Mode::List, Mode::Columns, now, false);
-        assert_eq!(motion.sample(now, false), (1., Mode::Columns, Some(Mode::Columns)));
-        assert_eq!(motion.sample(now, false), (1., Mode::Columns, None));
+    fn input_before_first_paint_wins_over_the_previous_selection() {
+        let motion = pending();
+        assert_eq!(motion.destination(Some(Path::new("docs/last"))), Some("docs/last".into()));
+        assert_eq!(pending().destination(Some(Path::new("other/file"))), Some("docs/first".into()));
     }
 
     #[test]
-    fn fadein_retargeting_starts_at_current_opacity_and_endpoints_do_not_replay() {
-        let now = Instant::now(); let mut motion = ModeMotion::default();
-        motion.begin(Mode::List, Mode::Columns, now, true);
-        assert_eq!(motion.sample(now + FADE_OUT, true).2, Some(Mode::Columns));
-        let at = now + FADE_OUT + Duration::from_millis(40); let before = motion.sample(at, true).0;
-        motion.begin(Mode::Columns, Mode::Thumbnails, at, true);
-        assert_eq!(motion.sample(at, true).0, before);
-        assert_eq!(motion.sample(at + FADE_OUT, true).2, Some(Mode::Thumbnails));
-        let end = at + FADE_OUT + FADE_IN + Duration::from_secs(1);
-        assert_eq!(motion.sample(end, true), (1., Mode::Thumbnails, None));
-        assert_eq!(motion.sample(end, true), (1., Mode::Thumbnails, None));
+    fn rapid_modes_keep_the_first_visible_path_without_replaying_motion() {
+        let mut motion = pending();
+        motion.retarget(None);
+        assert!(!motion.animate);
+        assert_eq!(motion.destination(None), Some("docs/first".into()));
+        let mut motion = pending();
+        motion.retarget(Some("docs/new".into()));
+        assert_eq!(motion.destination(None), Some("docs/new".into()));
     }
-}
-
-pub(crate) struct PaneMotion {
-    pub tab_id: u64,
-    pub rendered: Mode,
-    pub transition:ModeMotion,
-    pub anchor:Option<std::path::PathBuf>,
-    pub folder:std::path::PathBuf,
 }

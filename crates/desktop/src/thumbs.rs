@@ -64,57 +64,56 @@ impl Explorer {
         }
     }
 
-    /// The displayed mode may briefly differ from the requested, persisted
-    /// mode during a fade. A transition belongs to exactly one tab.
     pub(crate) fn displayed_view(&self, side: GroupId) -> ViewMode {
-        let Some(group) = self.browser.group(side) else { return ViewMode::Columns };
-        let tab = &group.tabs[group.active_tab];
-        self.motion.modes.get(&side).filter(|motion| motion.tab_id == tab.id())
-            .map(|motion| match motion.rendered {
-                crate::mode_motion::Mode::List => ViewMode::List,
-                crate::mode_motion::Mode::Columns => ViewMode::Columns,
-                crate::mode_motion::Mode::Thumbnails => ViewMode::Thumbnails,
-            }).unwrap_or_else(|| group.view())
+        self.browser.group(side).map_or(ViewMode::Columns, |group| group.view())
     }
 
     pub(crate) fn thumbs_view(&self, side: GroupId) -> bool {
         self.displayed_view(side) == ViewMode::Thumbnails
     }
 
-    /// Ctrl+1/2/3 belongs to the active tab, not the containing panel.
+    /// Ctrl+1/2/3 belongs to the active tab. Navigation and hit testing must
+    /// see the new mode even if the next command precedes the first paint.
     pub(crate) fn set_view(&mut self, miller: bool, tiles: bool, cx: &mut Context<Self>) {
-        use crate::mode_motion::{Mode,ModeMotion,PaneMotion};
-        let side = self.active_side();let folder=self.pane_path(side);
+        let side = self.active_side();
+        let target = if miller { ViewMode::Columns } else if tiles { ViewMode::Thumbnails } else { ViewMode::List };
+        self.smooth.cancel_group(side.0);
+        if self.displayed_view(side) == target {
+            self.motion.interrupt_navigation(side);
+            cx.notify();
+            return;
+        }
+        let folder = self.pane_path(side);
         let tab_id = self.browser.active_tab().id();
-        let current = match self.displayed_view(side) { ViewMode::List => Mode::List, ViewMode::Columns => Mode::Columns, ViewMode::Thumbnails => Mode::Thumbnails };
-        let target=if miller{Mode::Columns}else if tiles{Mode::Thumbnails}else{Mode::List};
-        let selected=self.selected.clone().filter(|p|p.parent()==Some(folder.as_path()));
-        let anchor=selected.or_else(||{
-            let columns=if self.thumbs_view(side){self.thumb_columns.get(&side).copied().unwrap_or(1)}else{1};
-            let top=self.scroll_handles.get(&(side,folder.clone())).map_or(0,|h|{
-                let state=h.0.borrow();let height=if self.thumbs_view(side){tile_height()+TILE_GAP}else{crate::layout::row_height()};
-                ((-state.base_handle.offset().y/gpui::px(1.)).max(0.)/height).floor()as usize*columns
+        let selected = self.selected.clone().filter(|p| p.parent() == Some(folder.as_path()));
+        if let Some(change) = self.motion.modes.get_mut(&side).filter(|m| m.belongs_to(tab_id, &folder)) {
+            change.retarget(selected);
+        } else {
+            let anchor = selected.or_else(|| {
+                let (height, columns) = if self.thumbs_view(side) {
+                    (tile_height() + TILE_GAP, self.thumb_columns.get(&side).copied().unwrap_or(1))
+                } else { (crate::layout::row_height(), 1) };
+                let top = self.scroll_handles.get(&(side, folder.clone())).map_or(0, |handle| {
+                    let y = -handle.0.borrow().base_handle.offset().y / gpui::px(1.);
+                    (y.max(0.) / height).floor() as usize * columns
+                });
+                self.folder_view(side, &folder).and_then(|(listing, order)| {
+                    order.get(top).map(|&i| listing.entries[i].path.clone())
+                })
             });
-            self.folder_view(side,&folder).and_then(|(listing,order)|order.get(top).map(|&i|listing.entries[i].path.clone()))
-        });
-        // Persist the requested mode now, even if the user switches tabs
-        // before the fade reaches its midpoint.
-        self.browser.active_group_mut().set_view(match target { Mode::List => ViewMode::List, Mode::Columns => ViewMode::Columns, Mode::Thumbnails => ViewMode::Thumbnails });
-        let motion=self.motion.modes.entry(side).or_insert_with(||PaneMotion{tab_id,rendered:current,transition:ModeMotion::new(current),folder:folder.clone(),anchor:anchor.clone()});
-        if motion.tab_id != tab_id { *motion = PaneMotion {tab_id, rendered:current, transition:ModeMotion::new(current), folder:folder.clone(), anchor:anchor.clone()}; }
-        motion.folder=folder;motion.anchor=anchor;
-        motion.transition.begin(current,target,std::time::Instant::now(),crate::theme::animations());
-        cx.notify();
-    }
-
-    pub(crate) fn commit_view(&mut self,side:GroupId,mode:crate::mode_motion::Mode) {
-        let Some(group)=self.browser.group(side) else {return;};
-        let tab_id = group.tabs[group.active_tab].id();
-        let Some(motion) = self.motion.modes.get_mut(&side).filter(|motion| motion.tab_id == tab_id) else {return;};
-        motion.rendered = mode;
-        self.motion.grids.remove(&side);self.motion.rows.retain(|(id,_),_|*id!=side);self.motion.lists.retain(|(id,_),_|*id!=side);
+            let animate = crate::theme::animations() && !self.motion.spatial.get(&side).is_some_and(|m| m.active());
+            self.motion.modes.insert(side, crate::mode_motion::PaneMotion { tab_id, folder, anchor, animate });
+        }
+        self.browser.active_group_mut().set_view(target);
+        if tiles { self.thumb_columns.insert(side, columns(self.pane_width_for(side))); }
+        self.motion.grids.remove(&side);
+        self.motion.rows.retain(|(id, _), _| *id != side);
+        self.motion.lists.retain(|(id, _), _| *id != side);
+        self.motion.column_reveals.remove(&side);
+        self.motion.column_presence.remove(&side);
         self.column_reveal_keys.remove(&side);
         self.motion.cancel_plate();
+        cx.notify();
     }
 
     /// The picture of a tile, once made; asks for it otherwise. Only kinds

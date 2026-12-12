@@ -53,6 +53,8 @@ struct Glide {
 pub(crate) struct SmoothScroll(Rc<RefCell<HashMap<SharedString, Glide>>>);
 
 impl SmoothScroll {
+    pub(crate) fn active(&self) -> bool { !self.0.borrow().is_empty() }
+
     pub(crate) fn clear(&self) { self.0.borrow_mut().clear(); }
 
     pub(crate) fn cancel_group(&self, group: u64) {
@@ -70,10 +72,12 @@ impl SmoothScroll {
         let Some(run) = glides.get_mut(key) else { return false };
         let mut offset = handle.offset();
         let now = f32::from(offset.y);
-        if (now - run.placed).abs() > 1. {
+        if !crate::theme::animations() || (now - run.placed).abs() > 1. {
             glides.remove(key);
             return false;
         }
+        // A filter, resize or watcher can shrink the content mid-glide.
+        run.target = aim(run.target, 0., f32::from(handle.max_offset().y));
         let time = Instant::now();
         let dt = run.last.map_or(FIRST_FRAME, |last| (time - last).as_secs_f32().min(0.05));
         run.last = Some(time);
@@ -93,7 +97,7 @@ impl SmoothScroll {
     pub(crate) fn glide_to(&self, key: SharedString, handle: &ScrollHandle, target: f32) {
         let current = f32::from(handle.offset().y);
         let target = target.clamp(-f32::from(handle.max_offset().y).max(0.), 0.);
-        if (target - current).abs() < 0.5 { return; }
+        if (target - current).abs() < 0.5 { self.cancel(&key); return; }
         self.0.borrow_mut().insert(key, Glide { target, placed: current, last: None });
     }
 
@@ -107,7 +111,11 @@ impl SmoothScroll {
             _ => current,
         };
         let target = aim(from, delta, max);
-        if (target - current).abs() < 0.5 { return false; }
+        if (target - current).abs() < 0.5 {
+            // An opposite notch before prepaint can exactly cancel a step.
+            glides.remove(&key);
+            return false;
+        }
         let last = glides.get(&key).and_then(|run| run.last);
         glides.insert(key, Glide { target, placed: current, last });
         true
@@ -116,7 +124,8 @@ impl SmoothScroll {
 
 /// An invisible layer for a scroll area: put it first inside a
 /// `relative()` container holding the area tracked by `handle`.
-pub(crate) fn layer(state: SmoothScroll, key: SharedString, handle: ScrollHandle) -> impl IntoElement {
+pub(crate) fn layer(state: SmoothScroll, key: SharedString, handle: ScrollHandle,
+    spatial: Option<crate::spatial_motion::SpatialMotion>) -> impl IntoElement {
     let stepper = state.clone();
     let (step_key, step_handle) = (key.clone(), handle.clone());
     canvas(
@@ -127,9 +136,16 @@ pub(crate) fn layer(state: SmoothScroll, key: SharedString, handle: ScrollHandle
         move |_, hitbox, window, _| {
             let view = window.current_view();
             window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
-                if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) || !crate::theme::animations() { return; }
-                let ScrollDelta::Lines(lines) = event.delta else { return };
-                if lines.y == 0. || event.modifiers.control || event.modifiers.shift { return; }
+                if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) { return; }
+                if let Some(motion) = spatial.as_ref().filter(|m| m.active()) {
+                    motion.cancel();
+                    cx.notify(view);
+                }
+                if !crate::theme::animations() || event.modifiers.control || event.modifiers.shift
+                    || !matches!(event.delta, ScrollDelta::Lines(lines) if lines.y != 0.) {
+                    state.cancel(&key);
+                    return;
+                }
                 let delta = f32::from(event.delta.pixel_delta(window.line_height()).y);
                 cx.stop_propagation();
                 if state.wheel(key.clone(), &handle, delta) { cx.notify(view); }
@@ -170,6 +186,32 @@ mod tests {
         assert_eq!(aim(-10., 60., 1000.), 0.);
         // Content shorter than the view: nowhere to go.
         assert_eq!(aim(0., -60., 0.), 0.);
+    }
+
+    #[test]
+    fn reversing_before_a_frame_and_shrinking_content_retire_the_glide() {
+        let state = SmoothScroll::default();
+        let handle = ScrollHandle::new();
+        let key: SharedString = "list-1-folder".into();
+        let run = || Glide { target: -20., placed: 0., last: None };
+        state.0.borrow_mut().insert(key.clone(), run());
+        assert!(!state.wheel(key.clone(), &handle, 20.));
+        assert!(state.0.borrow().is_empty());
+        state.0.borrow_mut().insert(key.clone(), run());
+        assert!(!state.advance(&key, &handle));
+        assert!(state.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn cancelled_pane_does_not_touch_a_similarly_named_neighbour() {
+        let state = SmoothScroll::default();
+        for name in ["list-1-top", "list-1-child", "list-11-other", "search-hits"] {
+            state.0.borrow_mut().insert(name.into(), Glide { target: -20., placed: 0., last: None });
+        }
+        state.cancel_group(1);
+        assert_eq!(state.0.borrow().len(), 2);
+        assert!(state.0.borrow().contains_key(&SharedString::from("list-11-other")));
+        assert!(state.0.borrow().contains_key(&SharedString::from("search-hits")));
     }
 
     #[test]

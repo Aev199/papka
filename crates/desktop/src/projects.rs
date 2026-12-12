@@ -46,11 +46,10 @@ impl Explorer {
         let store=self.workspaces.as_ref().ok_or_else(||io::Error::other("База проектов недоступна"))?;
         store.save_session(next,outgoing)
     }
-    fn commit_session(&mut self,next: Workspace,outgoing: Vec<(String,Workspace)>,cx: &mut Context<Self>) -> io::Result<()> {
+    fn commit_session(&mut self,group: GroupId,next: Workspace,outgoing: Vec<(String,Workspace)>,cx: &mut Context<Self>) -> io::Result<()> {
         self.save_session(&next,&outgoing)?;
-        self.network.invalidate_open();
-        self.name_tips.clear();
-        self.browser=next;self.reset_project_view(cx);self.refresh_workspace_names();self.publish_active_project(cx);
+        self.leave_project_card(group,cx);
+        self.browser=next;self.reset_project_view(group,cx);self.refresh_workspace_names();self.publish_active_project(cx);
         Ok(())
     }
     pub(crate) fn start_project_autosave(&mut self,cx: &mut Context<Self>) {
@@ -69,24 +68,25 @@ impl Explorer {
             }).is_err() {break;}
         }}).detach();
     }
-    fn reset_project_view(&mut self,cx: &mut Context<Self>) {
-        self.motion.modes.clear();
-        self.motion.spatial.clear();
-        self.motion.tab_scopes.clear();
-        self.motion.column_presence.clear();
-        self.motion.column_reveals.clear();
-        self.motion.rows.clear();
-        self.motion.lists.clear();
-        self.motion.grids.clear();
-        self.smooth.clear();
-        self.pane_measured_widths.clear();self.column_scroll_handles.clear();self.list_scroll_handles.clear();self.column_reveal_keys.clear();self.history_column_offset.clear();
-        self.browser.active_pane_mut().request_saved_view();
-        self.expanded_pane = None;
-        self.pane_bounds.clear();self.tab_scroll.clear();self.tab_reveal.clear();
-        self.scroll_handles.clear();self.folder_views.clear();self.column_resize=None;self.dock_hover=None;
-        self.marquee=None;self.anchor=None;self.address_editing=None;self.select_first_when_loaded=false;
-        self.selected=None;self.marked.clear();self.confirm_recycle=None;self.selected_history_event=None;
-        self.context_menu=None;self.close_project_card(cx);self.clear_filter=true;self.close_search();self.close_document_preview(cx);self.inspector.path=None;
+    /// A project replaces one pane. In particular, closing a project in the
+    /// background must not discard the foreground selection or its scroll.
+    fn reset_project_view(&mut self, group: GroupId, cx: &mut Context<Self>) {
+        self.motion.reset_pane(group);
+        self.smooth.cancel_group(group.0);
+        self.manual_drag.landings.cancel(group.0);
+        self.column_scroll_handles.remove(&group);
+        self.list_scroll_handles.remove(&group);
+        self.column_reveal_keys.remove(&group);
+        self.history_column_offset.remove(&group);
+        self.tab_scroll.remove(&group);
+        self.tab_reveal.remove(&group);
+        self.scroll_handles.retain(|(id,_),_| *id != group);
+        self.folder_views.retain(|(id,_),_| *id != group);
+        if self.active_side() != group { return; }
+        self.request_navigation_restore();
+        self.selected_history_event = None;
+        self.close_document_preview(cx);
+        self.inspector.path = None;
     }
     /// Opens project `name` in the active pane; the other panes stay. A
     /// project already open in some pane is focused there instead.
@@ -98,7 +98,7 @@ impl Explorer {
             .and_then(|content| {
                 let mut next=self.browser.clone();
                 let outgoing=next.open_project(next.active,name,&content)?;
-                self.commit_session(next,outgoing.into_iter().collect(),cx)
+                self.commit_session(next.active,next,outgoing.into_iter().collect(),cx)
             });
         match result {Ok(())=>self.status.clear(),Err(e)=>self.status=format!("Проект не открыт: {e}")}
         cx.notify();
@@ -108,12 +108,15 @@ impl Explorer {
         self.remember_navigation_view();
         let mut next=self.browser.clone();
         let Some(closed)=next.close_project(group) else {return};
-        match self.commit_session(next,vec![closed],cx) {Ok(())=>self.status.clear(),Err(e)=>self.status=format!("Проект не закрыт: {e}")}
+        match self.commit_session(group,next,vec![closed],cx) {Ok(())=>self.status.clear(),Err(e)=>self.status=format!("Проект не закрыт: {e}")}
         cx.notify();
     }
     /// The active pane's tabs become a new project.
     pub(crate) fn save_named_workspace(&mut self,cx: &mut Context<Self>) {
         let name=self.workspace_input.read(cx).value().trim().to_string();
+        // start_project clones the return tabs. Include the live cursor,
+        // marks, Shift anchor and offsets in that snapshot before cloning it.
+        self.remember_navigation_view();
         let result=if !filemanager_core::projects::valid_name(&name) {Err(io::Error::other("Введите другое имя проекта"))}
             else if self.workspace_names.iter().any(|old|old==&name) {Err(io::Error::other("Проект с таким именем уже есть"))}
             else {
