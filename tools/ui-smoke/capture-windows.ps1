@@ -268,8 +268,20 @@ else:
                     $visible = [Math]::Max($visible,$accent)
                 }
                 if ($visible -lt 72) { throw "Active tab clipped, only $visible px visible" }
+                # Locate a solid horizontal run inside a grey folder glyph.
+                # After a reveal, the old fixed x may fall between two tabs.
+                $tabX = 0
+                $run = 0
+                for ($x = 400; $x -lt 580; $x++) {
+                    $pixel = $tabsImage.GetPixel($x,51)
+                    if ($pixel.R -gt 100 -and [Math]::Abs([int]$pixel.R - $pixel.B) -lt 15 -and [Math]::Abs([int]$pixel.R - $pixel.G) -lt 15) {
+                        $run++
+                        if ($run -ge 7) { $tabX = $x + 30; break }
+                    } else { $run = 0 }
+                }
+                if (!$tabX) { throw 'No inactive tab icon found' }
             } finally { $tabsImage.Dispose() }
-            Point-At 490 49
+            Point-At $tabX 49
             1..3 | ForEach-Object {
                 Assert-Focus
                 Mouse-Event 32
