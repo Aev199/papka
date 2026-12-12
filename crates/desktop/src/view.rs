@@ -163,9 +163,33 @@ fn column_scroll_area<I: Into<gpui::ElementId>>(id: I, scroll: &gpui::ScrollHand
         .overflow_x_scroll().lock_scroll_axis()
 }
 
+// GPUI retains a tooltip by element ID. Replacing a tab in the same slot
+// or navigating without moving the mouse must invalidate the old path.
+fn tab_identity(tab: &filemanager_core::panes::Tab) -> (gpui::ElementId, SharedString) {
+    let path: SharedString = tab.pane.path.display().to_string().into();
+    (gpui::ElementId::NamedInteger(path.clone(), tab.id()), path)
+}
+
 #[cfg(test)]
 mod atlas_scroll_tests {
     use super::*;
+    #[test]
+    fn tab_tooltip_follows_the_live_tab_not_a_reused_close_slot() {
+        use filemanager_core::panes::Tab;
+        let mut tabs: Vec<_> = ["Drawings", "Wide tab", "7", "RD"]
+            .into_iter().map(|path| Tab::restored(path.into(), false, None)).collect();
+        let remaining = tab_identity(&tabs[3]);
+        tabs.drain(0..2);
+        let closing = tab_identity(&tabs[0]);
+        tabs.remove(0);
+        assert_ne!(tab_identity(&tabs[0]).0, closing.0);
+        assert_eq!(tab_identity(&tabs[0]), remaining);
+        let duplicate = Tab::restored("RD".into(), false, None);
+        assert_ne!(tab_identity(&duplicate).0, remaining.0);
+        tabs[0].pane.path = "Other".into();
+        assert_ne!(tab_identity(&tabs[0]).0, remaining.0);
+    }
+
     #[test]
     fn explicit_column_handle_tracks_the_overflow_viewport() {
         let mut area = column_scroll_area("test-columns", &gpui::ScrollHandle::default());
@@ -448,10 +472,10 @@ impl Explorer {
             let closable=(tabs.len()>1 || self.browser.groups.len()>1) && !tab.pinned;
             let loading = !self.dirs.cache.contains_key(&tab.pane.path)
                 && self.dirs.loading_ms(&tab.pane.path).is_some_and(|ms| ms >= 150);
-            let tip=tab.pane.path.display().to_string();
+            let (tab_id, tip) = tab_identity(tab);
             let offset=tab_offsets.get(index).copied().unwrap_or(0.);
             let dragged=preview.is_some_and(|t|t.from==group && t.index==index);
-            let tab_element=div().id(("tab",index)).group("tab").relative().flex_none().h(px(32.))
+            let tab_element=div().id(tab_id).group("tab").relative().flex_none().h(px(32.))
                 .min_w(px(96.)).max_w(px(200.)).pl_2().pr_1().flex().items_center().gap_2()
                 .when_some(hold.filter(|(_, slot, _, _)| *slot == index), |tab, (_, _, _, width)|
                     tab.min_w(px(width)).max_w(px(width)))
@@ -470,7 +494,7 @@ impl Explorer {
                     if loading { ACCENT } else if active && focused { FOLDER } else { TEXT_DIM }))
                 .when(tab.pinned,|row|row.child(div().text_color(rgb(ACCENT)).child("●")))
                 .child(div().flex_1().min_w_0().truncate().child(titles[index].clone()))
-                .when(closable,|row|row.child(div().id(("tab-close",index)).flex_none().size(px(20.)).rounded_sm()
+                .when(closable,|row|row.child(div().id(("tab-close",tab.id())).flex_none().size(px(20.)).rounded_sm()
                     .flex().items_center().justify_center().invisible().group_hover("tab",|style|style.visible())
                     .when(active,|row|row.visible()).hover(|style|style.bg(rgb(PRESSED)))
                     .child(small_icon("fm/x.svg",TEXT_MUTED))
@@ -2261,7 +2285,9 @@ impl Explorer {
         let plate=focused_pane.then(||self.motion.tile_plate.sample(side.0,folder,columns,std::time::Instant::now(),crate::theme::animations())).flatten();
         let plate_part=plate.and_then(|at|crate::tile_selection::coverage(at,position,columns,
             (tile_w,tile_h),crate::thumbs::TILE_GAP));
-        let picture = if is_dir { None } else { self.thumb(&path, cx) };
+        // An empty document cannot contain a thumbnail. Shell may supply
+        // a generic white page instead, hiding the format-specific icon.
+        let picture = if is_dir || entry.size == 0 { None } else { self.thumb(&path, cx) };
         let (icon_path, tint) = entry_icon(entry);
         let right_target = is_dir && self.right_drag.as_ref().and_then(|drag| drag.target.as_ref()) == Some(&path);
         let renaming = self.renaming && focused_pane && self.selected.as_ref() == Some(&path);

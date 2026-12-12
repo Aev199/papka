@@ -33,9 +33,18 @@ pub(crate) fn observe(ui: &crate::Explorer, input: bool, edge: bool) {
     let depth = ui.context_menu.as_ref().map_or(0, |menu| {
         1 + u8::from(menu.cascade.open.is_some()) + u8::from(menu.cascade.nested.is_some())
     });
+    // Content classes only: do not record paths, titles or text.
+    use crate::quick_look::QuickContent;
+    let preview = match ui.quick_look.as_ref().map(|look| &look.content) {
+        None => 0,
+        Some(QuickContent::Loading) => 1,
+        Some(QuickContent::Image(_)) => 2,
+        Some(QuickContent::Message(_)) => 3,
+        Some(_) => 4,
+    };
     // Milliseconds since first observation, event, mode, morph, glide,
-    // vertical offset, drag scroll, effects, shell icons, row reflow, menu, file drag.
-    let _ = trace.sender.try_send(format!("{},{},{mode},{},{},{y:.0},{},{},{},{},{depth},{}\n",
+    // vertical offset, drag scroll, effects, shell icons, row reflow, menu, file drag, preview.
+    let _ = trace.sender.try_send(format!("{},{},{mode},{},{},{y:.0},{},{},{},{},{depth},{},{preview}\n",
         trace.start.elapsed().as_millis(), u8::from(input), u8::from(spatial), u8::from(ui.smooth.active()),
         u8::from(edge), u8::from(crate::theme::animations()), u8::from(ui.icons.enabled), u8::from(reflow), u8::from(ui.file_drag)));
 }

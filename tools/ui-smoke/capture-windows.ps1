@@ -10,6 +10,10 @@ public static class PapkaWindow {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr w);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr w);
+    [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr w,int x,int y,int width,int height,bool repaint);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(long point);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] public static extern void mouse_event(int flags, int x, int y, int data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, int flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr w, int state);
@@ -277,8 +281,8 @@ else:
             function Trace-Since([int]$first) {
                 $lines = @(Read-Trace)
                 if ($lines.Length -gt $first) {
-                    $lines[$first..($lines.Length - 1)] | Where-Object { $_ -match '^\d+(,-?\d+){11}$' } |
-                        ConvertFrom-Csv -Header ms,key,view,morph,glide,y,edge,effects,icons,reflow,menu,drag
+                    $lines[$first..($lines.Length - 1)] | Where-Object { $_ -match '^\d+(,-?\d+){12}$' } |
+                        ConvertFrom-Csv -Header ms,key,view,morph,glide,y,edge,effects,icons,reflow,menu,drag,preview
                 }
             }
             function Assert-Idle([string]$label) {
@@ -693,6 +697,22 @@ else:
             Assert-Tabs 1
             Assert-Folder $parent
             Point-At 500 400
+            # The closed "7" used to leave a long tooltip over the surviving
+            # RD breadcrumb. Compare that region after moving the pointer out.
+            Start-Sleep -Milliseconds 650
+            Save-Window '35b-pointer-away'
+            $held = [Drawing.Bitmap]::new((Join-Path $out '35-tab-remaining.png'))
+            $away = [Drawing.Bitmap]::new((Join-Path $out '35b-pointer-away.png'))
+            try {
+                $changed = 0
+                for ($x = 568; $x -le 650; $x += 2) {
+                    for ($y = 68; $y -le 88; $y += 2) {
+                        if ($held.GetPixel($x,$y).ToArgb() -ne $away.GetPixel($x,$y).ToArgb()) { $changed++ }
+                    }
+                }
+                Write-Host "Tab close: changed breadcrumb samples $changed/462"
+                if ($changed -gt 100) { throw 'A closed tab still covers the RD breadcrumb' }
+            } finally { $held.Dispose(); $away.Dispose() }
             # Synthetic AC1032 preview section, not an editable CAD model.
             # Solid teal background and white strokes let the check detect
             # an actual decoded picture instead of an error message.
@@ -960,6 +980,20 @@ else:
         Click-At 62 475
         Assert-Project 'Alpha' 2 2
         Save-Frame '43-project-alpha' 1
+        # At 96 DPI with five columns XLSX is the first tile on row two.
+        # Check the file glyph, not the label or a neighbouring green tile.
+        $tiles = [Drawing.Bitmap]::new((Join-Path $out '43-project-alpha.png'))
+        try {
+            $green = 0
+            for ($x = 255; $x -le 333; $x += 2) {
+                for ($y = 278; $y -le 355; $y += 2) {
+                    $c = $tiles.GetPixel($x,$y)
+                    if ($c.G -gt 105 -and $c.G -gt $c.R+30 -and $c.G -gt $c.B+16) { $green++ }
+                }
+            }
+            Write-Host "Empty XLSX tile: $green green samples"
+            if ($green -lt 25) { throw 'The empty workbook tile lost its sheet icon' }
+        } finally { $tiles.Dispose() }
         Click-At 62 504
         Assert-Project 'Beta' 1 0
         Save-Frame '44-project-beta' 1
@@ -987,6 +1021,7 @@ else:
         Assert-Folder $folder
         Assert-Names @('focus-a')
         Save-Frame '46-no-motion-up' 1
+        . (Join-Path $PSScriptRoot 'windows-integrations.ps1')
     }
 } catch {
     if ($ProfileDirectory -eq 'Papka-Test' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {

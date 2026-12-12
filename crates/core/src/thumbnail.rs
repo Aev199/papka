@@ -69,6 +69,11 @@ pub fn cache_dir() -> PathBuf {
 pub fn cache_path(cache: &Path, path: &Path, edge: u32) -> io::Result<PathBuf> {
     let meta = std::fs::metadata(path)?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // Caches from the old Shell request can contain a generic file icon
+    // instead of a preview. Never reuse those blobs as a real thumbnail.
+    if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dwg")) {
+        "shell-thumbnail-only-v1".hash(&mut hasher);
+    }
     path.hash(&mut hasher);
     meta.len().hash(&mut hasher);
     meta.modified().ok().hash(&mut hasher);
@@ -126,7 +131,7 @@ mod platform {
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::{
-        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_RESIZETOFIT,
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_THUMBNAILONLY,
     };
 
     pub fn render(path: &Path, edge: u32) -> io::Result<(u32, u32, Vec<u8>)> {
@@ -139,7 +144,9 @@ mod platform {
             let factory: IShellItemImageFactory =
                 SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).map_err(io::Error::other)?;
             let size = SIZE { cx: edge as i32, cy: edge as i32 };
-            let bitmap = factory.GetImage(size, SIIGBF_RESIZETOFIT)
+            // Ask for actual document content only. On failure the view
+            // retains Papka's type-specific icon rather than a white page.
+            let bitmap = factory.GetImage(size, SIIGBF_THUMBNAILONLY)
                 .map_err(io::Error::other)?;
             let object = HGDIOBJ(bitmap.0);
             let mut info = BITMAP::default();

@@ -18,7 +18,7 @@ pub(crate) struct Icons {
     /// None: asked for, or Windows had no icon.
     map: HashMap<String, Option<Arc<Image>>>,
     queue: VecDeque<(String, PathBuf)>,
-    running: bool,
+    running: Option<Arc<()>>,
     /// Listing each folder was scanned in; a new listing is scanned again.
     scanned: HashMap<PathBuf, usize>,
     /// 32 px icons for high-DPI screens.
@@ -28,7 +28,27 @@ pub(crate) struct Icons {
 
 impl Icons {
     pub(crate) fn new(enabled: bool) -> Icons {
-        Icons { enabled, map: HashMap::new(), queue: VecDeque::new(), running: false, scanned: HashMap::new(), large: false, generic: None }
+        Icons { enabled, map: HashMap::new(), queue: VecDeque::new(), running: None, scanned: HashMap::new(), large: false, generic: None }
+    }
+
+    fn update_density(&mut self, scale: f32) {
+        let large = scale >= 1.5;
+        if self.large == large { return; }
+        self.large = large;
+        self.map.clear();
+        self.scanned.clear();
+        self.queue.clear();
+        self.generic = None;
+    }
+
+    // Toggling Shell icons replaces this state. An old worker must not
+    // publish into the new cache, or free the slot of a newer worker.
+    fn finish_batch(&mut self, ticket: &Arc<()>) -> bool {
+        if !self.running.as_ref().is_some_and(|running| Arc::ptr_eq(running, ticket)) {
+            return false;
+        }
+        self.running = None;
+        true
     }
 }
 
@@ -42,13 +62,7 @@ impl Explorer {
     /// Queues icons for the files of the folders on screen.
     pub(crate) fn request_icons(&mut self, scale: f32, cx: &mut Context<Self>) {
         if !cfg!(windows) || !self.icons.enabled { return; }
-        let large = scale >= 1.5;
-        if large != self.icons.large {
-            // Another screen density: fetch sharper (or smaller) icons.
-            self.icons.large = large;
-            self.icons.map.clear();
-            self.icons.scanned.clear();
-        }
+        self.icons.update_density(scale);
         // Programs and shortcuts have an icon per file: a long browse
         // through program folders must not keep thousands of them.
         if self.icons.map.len() > 3000 {
@@ -72,8 +86,9 @@ impl Explorer {
     }
 
     fn run_icon_queue(&mut self, cx: &mut Context<Self>) {
-        if self.icons.running || self.icons.queue.is_empty() { return; }
-        self.icons.running = true;
+        if self.icons.running.is_some() || self.icons.queue.is_empty() { return; }
+        let ticket = Arc::new(());
+        self.icons.running = Some(ticket.clone());
         let batch: Vec<(String, PathBuf)> = self.icons.queue.drain(..).collect();
         let large = self.icons.large;
         let cached = self.icons.generic.as_ref().filter(|(size, _)| *size == large)
@@ -93,7 +108,7 @@ impl Explorer {
         cx.spawn(async move |this, cx| {
             let (generic, fetched) = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.icons.running = false;
+                if !this.icons.finish_batch(&ticket) { return; }
                 if this.icons.large == large {
                     this.icons.generic = Some((large, generic));
                     for (key, png) in fetched {
@@ -113,5 +128,39 @@ impl Explorer {
         if let Some(store) = &self.workspaces {
             let _ = store.set_value(ENABLED_KEY, if enabled { "1" } else { "0" });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_changes_discard_only_stale_icon_requests() {
+        let mut icons = Icons::new(true);
+        for scale in [1., 1.25, 1.5, 1.75, 2., 1.25, 1.] {
+            icons.map.insert("dwg".into(), None);
+            icons.queue.push_back(("dwg".into(), "plan.dwg".into()));
+            icons.scanned.insert("plans".into(), 1);
+            icons.generic = Some((icons.large, None));
+            let changed = (scale >= 1.5) != icons.large;
+            icons.update_density(scale);
+            assert_eq!(icons.large, scale >= 1.5);
+            assert_eq!(icons.map.is_empty(), changed);
+            assert_eq!(icons.queue.is_empty(), changed);
+            assert_eq!(icons.scanned.is_empty(), changed);
+            assert_eq!(icons.generic.is_none(), changed);
+        }
+    }
+
+    #[test]
+    fn toggling_icons_does_not_accept_a_previous_profiles_worker() {
+        let mut icons = Icons::new(true);
+        let old = Arc::new(());
+        let current = Arc::new(());
+        icons.running = Some(current.clone());
+        assert!(!icons.finish_batch(&old));
+        assert!(icons.finish_batch(&current));
+        assert!(!icons.finish_batch(&current));
     }
 }
