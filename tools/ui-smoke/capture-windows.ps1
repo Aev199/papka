@@ -357,6 +357,7 @@ else:
                 Start-Sleep -Milliseconds 600
                 Assert-Focus
             }
+            Point-At 490 380
             Send-Key '{F2}'
             Send-Key '^a'
             Send-Key 'draft.dwg'
@@ -512,6 +513,48 @@ else:
             Assert-Tabs 1
             Assert-Folder $parent
             Point-At 500 400
+            # Synthetic AC1032 preview section, not an editable CAD model.
+            # Solid teal background and white strokes let the check detect
+            # an actual decoded picture instead of an error message.
+            $drawing = Join-Path $wide 'Preview.dwg'
+            $bmp = [Drawing.Bitmap]::new(640,360)
+            $paint = [Drawing.Graphics]::FromImage($bmp)
+            $imageBytes = [IO.MemoryStream]::new()
+            try {
+                $paint.Clear([Drawing.Color]::FromArgb(14,154,146))
+                $paint.DrawRectangle([Drawing.Pens]::White,20,20,600,320)
+                $paint.DrawLine([Drawing.Pens]::White,20,20,620,340)
+                $paint.DrawLine([Drawing.Pens]::White,620,20,20,340)
+                $bmp.Save($imageBytes,[Drawing.Imaging.ImageFormat]::Png)
+                $payload = $imageBytes.ToArray()
+            } finally { $paint.Dispose(); $bmp.Dispose(); $imageBytes.Dispose() }
+            $header = [byte[]]::new(94)
+            [Text.Encoding]::ASCII.GetBytes('AC1032').CopyTo($header,0)
+            $header[13] = 64
+            ([byte[]](31,37,109,7,212,54,40,40,157,87,202,63,157,68,16,43)).CopyTo($header,64)
+            $header[84] = 1
+            $header[85] = 6
+            $header[86] = 94
+            [BitConverter]::GetBytes([int]$payload.Length).CopyTo($header,90)
+            [IO.File]::WriteAllBytes($drawing, [byte[]]($header + $payload))
+            Open-TestFolder $wide
+            Send-Key '{HOME}'
+            Assert-Names @('Preview.dwg')
+            Send-Key ' '
+            Start-Sleep -Seconds 2
+            Save-Frame '36-embedded-dwg' 1
+            $shot = [Drawing.Bitmap]::new((Join-Path $out '36-embedded-dwg.png'))
+            try {
+                $hits = 0
+                for ($x = 150; $x -lt 875; $x += 15) {
+                    for ($y = 105; $y -lt 610; $y += 15) {
+                        $color = $shot.GetPixel($x,$y)
+                        if ($color.R -lt 40 -and $color.G -gt 125 -and $color.B -gt 120) { $hits++ }
+                    }
+                }
+                if ($hits -lt 100) { throw "Embedded DWG preview missing ($hits samples)" }
+            } finally { $shot.Dispose() }
+            Send-Key '{ESC}'
             Open-TestFolder $folder
         }
     }

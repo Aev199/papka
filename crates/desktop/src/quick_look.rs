@@ -175,7 +175,7 @@ fn pdf_page(path: &Path, page: u32) -> QuickContent {
 
 fn document_thumbnail(path: &Path) -> QuickContent {
     std::env::current_exe()
-        .and_then(|exe| filemanager_core::preview_host::isolated_thumbnail(&exe, path, 1024))
+        .and_then(|exe| filemanager_core::preview_host::isolated_thumbnail(&exe, path, filemanager_core::thumbnail::MAX_EDGE))
         .map(QuickContent::Image)
         .unwrap_or_else(|_| QuickContent::Message("Для этого файла Windows не дала картинку. «Подробный предпросмотр» откроет его целиком.".into()))
 }
@@ -213,14 +213,32 @@ fn read_text(path: &Path) -> Option<String> {
 }
 
 fn load(path: &Path) -> QuickContent {
-    if path.is_dir() {
-        let count = std::fs::read_dir(path).map(|items| items.count()).unwrap_or(0);
-        return QuickContent::Message(format!("Папка, элементов: {count}"));
+    // This runs on the background executor. Do not pass an empty document
+    // to a decoder or present an inaccessible folder as having zero items.
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => return QuickContent::Message(match error.kind() {
+            std::io::ErrorKind::NotFound => "Объект больше не найден. Обновите список клавишей F5.",
+            std::io::ErrorKind::PermissionDenied => "Нет доступа для просмотра.",
+            _ => "Не удалось прочитать сведения об объекте.",
+        }.into()),
+    };
+    if metadata.is_dir() {
+        let count = std::fs::read_dir(path).and_then(|mut rows|
+            rows.try_fold(0usize, |n, row| row.map(|_| n + 1)));
+        return QuickContent::Message(match count {
+            Ok(0) => "Папка пуста".into(),
+            Ok(n) => format!("Элементов в папке — {n}"),
+            Err(_) => "Не удалось прочитать содержимое папки.".into(),
+        });
+    }
+    if metadata.is_file() && metadata.len() == 0 {
+        return QuickContent::Message("Файл пуст".into());
     }
     if extension(path) == "dwg" {
-        return match filemanager_core::thumbnail::thumbnail(path, 1024) {
+        return match filemanager_core::thumbnail::thumbnail(path, filemanager_core::thumbnail::MAX_EDGE) {
             Ok(png) => QuickContent::Image(png),
-            Err(error) => QuickContent::Message(format!("Картинку чертежа прочитать не удалось: {error}")),
+            Err(_) => QuickContent::Message("Встроенное изображение недоступно. Откройте чертёж в CAD-программе.".into()),
         };
     }
     if filemanager_core::table::is_table(path) {

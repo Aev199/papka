@@ -920,7 +920,8 @@ impl Explorer {
                 .text_size(px(ui::DIALOG_TITLE_TEXT)).line_height(px(23.)).text_color(rgb(TEXT))
                 .child(if preview.text.is_empty() { "В документе нет доступного текста".into() } else { preview.text.clone() })
                 .into_any_element(),
-            QuickContent::Message(message) => div().max_w(px(420.)).text_color(rgb(TEXT_MUTED)).child(message.clone()).into_any_element(),
+            QuickContent::Message(message) => div().size_full().flex().items_center().justify_center().p_4()
+                .child(div().max_w(px(420.)).text_color(rgb(TEXT_MUTED)).child(message.clone())).into_any_element(),
             QuickContent::Pdf { image, .. } => zoomed(image,pose),
             QuickContent::Table(table) => Self::quick_table(table),
         }

@@ -7,8 +7,11 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Maximum edge shared by thumbnail producers, isolated helpers and readers.
+pub const MAX_EDGE: u32 = 512;
+
 pub fn validate_bitmap(width: u32, height: u32, edge: u32) -> io::Result<usize> {
-    if !(1..=512).contains(&edge) || width == 0 || height == 0 || width > edge || height > edge {
+    if !(1..=MAX_EDGE).contains(&edge) || width == 0 || height == 0 || width > edge || height > edge {
         return Err(io::Error::other("Thumbnail dimensions exceed the preview limit"));
     }
     (width as usize).checked_mul(height as usize).and_then(|pixels| pixels.checked_mul(4))
