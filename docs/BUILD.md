@@ -1,15 +1,17 @@
 # Сборка и проверка Papka
 
-## Выпуск: GitHub Actions, только вручную
+## Выпуск через GitHub Actions
 
-Workflow — `.github/workflows/windows-portable.yml`, запускается только
-вручную (`workflow_dispatch`): коммиты и pull request сборку не вызывают.
+[Windows portable EXE (manual)](../.github/workflows/windows-portable.yml)
+поддерживает два режима. Для беты на ветке `feat/ui-motion-2` используется
+[запрос на выпуск](UPDATES.md#выпуск-новой-версии): публикацию запускает
+push с изменением `.github/beta-release-request.txt`. Обычный push без
+изменения этого файла не публикует новую версию.
 
-1. GitHub → Aev199/papka → Actions → «Windows portable EXE (manual)».
-2. Run workflow, ветка `feat/native-gpui-foundation`, поля — см.
-   [UPDATES.md](UPDATES.md).
-3. Сборка проверяет компиляцию, запускает тесты ядра, CLI и интерфейса,
-   собирает `Papka.exe`, пробует снять скриншот окна и публикует выпуск.
+Перед такой публикацией Actions проверяет рабочую область, ядро, CLI
+и интерфейс, собирает `Papka.exe`, проверяет его в окне с одной, двумя
+и четырьмя панелями и сохраняет снимки. Для отдельной ручной сборки без
+выпуска в Run workflow нужно **снять** флажок publish.
 
 Красная сборка: открыть упавший шаг и прочитать лог. EXE не подписан,
 Windows при первом запуске показывает предупреждение SmartScreen.
