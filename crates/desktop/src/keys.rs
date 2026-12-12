@@ -560,24 +560,23 @@ impl Explorer {
         cx.notify();
     }
 
-    /// A far jump of the selection (Home, End, a page, a found file) glides
-    /// the list there, as the wheel does, instead of a cut; near moves and a
-    /// list not laid out yet scroll at once. True when it glides.
+    /// Keep visible rows stationary. A keyboard command supersedes a wheel
+    /// or page glide even when its destination is already on screen.
     fn glide_to_row(&self, side: GroupId, folder: &Path, handle: &gpui::UniformListScrollHandle, item: usize) -> bool {
-        if !crate::theme::animations() || (self.motion.rows.contains_key(&(side,folder.to_path_buf())) || self.motion.lists.contains_key(&(side,folder.to_path_buf()))) { return false; }
-        let state = handle.0.borrow();
-        // GPUI's `last_item_size.item` is the list's visible area, not a row.
-        let Some(size) = state.last_item_size else { return false };
-        let view = f32::from(size.item.height);
-        let base = state.base_handle.clone();
-        drop(state);
+        let key = format!("list-{}-{}", side.0, folder.display()).into();
+        self.smooth.cancel(&key);
+        if self.motion.rows.contains_key(&(side,folder.to_path_buf())) || self.motion.lists.contains_key(&(side,folder.to_path_buf())) { return false; }
+        let base = handle.0.borrow().base_handle.clone();
+        let view = f32::from(base.bounds().size.height);
         let row = crate::layout::row_height();
         if row <= 0. || view <= 0. { return false; }
         let offset = f32::from(base.offset().y);
         let (top, bottom) = (item as f32 * row, item as f32 * row + row);
         let target = if top < -offset { -top } else if bottom > -offset + view { -(bottom - view) } else { return true };
-        if (target - offset).abs() <= 3. * row { return false; }
-        let key = format!("list-{}-{}", side.0, folder.display()).into();
+        // Avoid traversing thousands of virtual rows on Home/End. GPUI
+        // places the destination directly on the next layout pass.
+        let distance = (target - offset).abs();
+        if !crate::theme::animations() || distance <= 3. * row || distance > 2. * view { return false; }
         self.smooth.glide_to(key, &base, target);
         true
     }
@@ -1226,7 +1225,7 @@ impl Explorer {
     fn page_rows(&mut self) -> isize {
         let side = self.active_side();
         let folder = self.pane_path(side);
-        let view = self.scroll_handle(side, &folder).0.borrow().last_item_size.map_or(0., |size| f32::from(size.item.height));
+        let view = f32::from(self.scroll_handle(side, &folder).0.borrow().base_handle.bounds().size.height);
         if self.thumbs_view(side) {
             // Tiles: whole rows of them.
             let rows = (view / (crate::thumbs::tile_height() + crate::thumbs::TILE_GAP)).floor() as isize;

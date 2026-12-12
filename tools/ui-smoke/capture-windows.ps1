@@ -155,6 +155,14 @@ while True:
         Send-Key '{HOME}'
         Send-Key '+{DOWN}'
         Assert-Names @('row-00001.txt','row-00002.txt')
+        Send-Key '{HOME}'
+        Send-Key '{PGDN}'
+        $page = @(Copy-Selection)
+        if ($page.Count -ne 1 -or [IO.Path]::GetFileName($page[0]) -notmatch '^row-(\d+)\.txt$' -or [int]$Matches[1] -lt 3) {
+            throw "PageDown did not advance by a page: $page"
+        }
+        Send-Key '{PGUP}'
+        Assert-Names @('row-00001.txt')
         Send-Key '0'
         Send-Key '9999'
         Send-Key '{DOWN}'
