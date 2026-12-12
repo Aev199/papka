@@ -1045,8 +1045,11 @@ impl Explorer {
         if self.tour.is_some() {self.close_tour(cx);return;}
         self.dock_hover=None;
         self.motion.tab_reorder.clear();
-        if cx.stop_active_drag(window) {
+        let right = self.right_drag.take().is_some();
+        if cx.stop_active_drag(window) || right {
             self.file_drag=false;
+            self.drag_paths=Default::default();
+            *self.drag_target.borrow_mut()=Default::default();
             self.manual_drag.pointer=None;
             self.manual_drag.transfer_modifier=false;
             self.spring=None;

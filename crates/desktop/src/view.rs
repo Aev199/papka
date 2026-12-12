@@ -1524,7 +1524,7 @@ impl Explorer {
             .child(div().flex_1().child(format!("Для переноса: {}", items.len())))
             .child(div().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).child("тяните"))
             .tooltip(|window, cx| Tooltip::new("Перетащите в папку или панель: тот же диск — перенос, другой — копия; Ctrl — копия, Shift — перенос").build(window, cx))
-            .on_drag(FileDragInfo { paths: items.to_vec(), source: None }, preview(self.drag_target.clone())));
+            .on_drag(FileDragInfo { paths: items.to_vec().into(), source: None }, preview(self.drag_target.clone())));
         for (index, path) in items.iter().take(5).enumerate() {
             zone = zone.child(
                 div().id(("zone-item", index)).flex().items_center().gap_2().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT))
@@ -1532,7 +1532,7 @@ impl Explorer {
                     .child(small_icon(if self.zone.is_folder(path) { "fm/folder-fill.svg" } else { "fm/file.svg" },
                         if self.zone.is_folder(path) { FOLDER } else { TEXT_MUTED }))
                     .child(div().flex_1().min_w_0().truncate().child(browser::display_name(path)))
-                    .on_drag(FileDragInfo { paths: vec![path.clone()], source: None }, preview(self.drag_target.clone()))
+                    .on_drag(FileDragInfo { paths: vec![path.clone()].into(), source: None }, preview(self.drag_target.clone()))
             );
         }
         if items.len() > 5 {
@@ -2319,11 +2319,11 @@ impl Explorer {
         }
         let (menu_path, menu_folder, column_folder) = (path.clone(), folder.to_path_buf(), folder.to_path_buf());
         let drag_paths = if focused_pane && self.marked.contains(&path) {
-            self.selection()
+            self.marked.drag_snapshot()
         } else if !focused_pane && selected {
             let group = self.browser.group(side).expect("rendered pane");
-            group.tabs[group.active_tab].pane.saved_drag_paths(&path)
-        } else { vec![path.clone()] };
+            group.tabs[group.active_tab].pane.saved_drag_paths(&path).into()
+        } else { vec![path.clone()].into() };
         let target = self.drag_target.clone();
         tile.on_drag(FileDragInfo { paths: drag_paths, source: Some((side, folder.to_path_buf())) }, move |info: &FileDragInfo, position, _, cx| {
                 let name = match info.paths.as_slice() {
@@ -2565,11 +2565,11 @@ impl Explorer {
         }
         // Dragging a selected row carries the whole selection.
         let drag_paths = if focused_pane && self.marked.contains(&path) {
-            self.selection()
+            self.marked.drag_snapshot()
         } else if !focused_pane && selected {
             let group = self.browser.group(side).expect("rendered pane");
-            group.tabs[group.active_tab].pane.saved_drag_paths(&path)
-        } else { vec![path.clone()] };
+            group.tabs[group.active_tab].pane.saved_drag_paths(&path).into()
+        } else { vec![path.clone()].into() };
         let target = self.drag_target.clone();
         row.when(self.motion.rows.contains_key(&(side,folder.to_path_buf())) || self.motion.lists.contains_key(&(side,folder.to_path_buf())),
                 |row|row.on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()))
@@ -4516,20 +4516,20 @@ impl Render for Explorer {
             }))
             .on_drag_move::<ExternalPaths>(cx.listener(|this,_: &gpui::DragMoveEvent<ExternalPaths>,_,_| {
                 this.file_drag = true;
-                this.drag_paths.clear();
+                this.drag_paths = Default::default();
                 this.manual_drag.pointer = None;
             }))
             .on_drag_move::<FileDragInfo>(cx.listener(|this,event: &gpui::DragMoveEvent<FileDragInfo>,window,cx| {
                 this.file_drag = true;
                 let paths = &event.drag(cx).paths;
-                if &this.drag_paths != paths { this.drag_paths = paths.clone(); }
+                this.drag_paths = paths.clone();
                 let modifiers=window.modifiers();
                 this.manual_drag.transfer_modifier=modifiers.control || modifiers.shift;
                 let pointer=event.drag(cx).source.clone().filter(|(_,folder)| this.manual_orders.enabled(folder))
                     .map(|source|crate::manual_drag::Pointer{source,position:event.event.position});
                 if pointer!=this.manual_drag.pointer {this.manual_drag.pointer=pointer;cx.notify();}
                 if outside_window(event.event.position, window) {
-                    let paths = event.drag(cx).paths.clone();
+                    let paths = event.drag(cx).paths.to_vec();
                     this.manual_drag.pointer=None;
                     this.drag_out(paths, window, cx);
                 }
@@ -4595,8 +4595,8 @@ impl Render for Explorer {
                     cx.notify();
                 } else { this.move_marquee(event,cx); }
             }))
-            .on_mouse_up(MouseButton::Left,cx.listener(|this,_,_,cx| {this.dock_hover=None;this.motion.tab_reorder.clear();this.file_drag=false;this.manual_drag.pointer=None;this.motion.layout.drag=None;this.finish_column_resize();this.finish_list_resize();this.finish_marquee(cx);cx.notify();}))
-            .on_mouse_up_out(MouseButton::Left,cx.listener(|this,_,_,cx| {this.dock_hover=None;this.motion.tab_reorder.clear();this.file_drag=false;this.manual_drag.pointer=None;this.motion.layout.drag=None;this.finish_column_resize();this.finish_list_resize();this.finish_marquee(cx);cx.notify();}))
+            .on_mouse_up(MouseButton::Left,cx.listener(|this,_,_,cx| {this.dock_hover=None;this.motion.tab_reorder.clear();this.file_drag=false;this.drag_paths=Default::default();this.manual_drag.pointer=None;this.motion.layout.drag=None;this.finish_column_resize();this.finish_list_resize();this.finish_marquee(cx);cx.notify();}))
+            .on_mouse_up_out(MouseButton::Left,cx.listener(|this,_,_,cx| {this.dock_hover=None;this.motion.tab_reorder.clear();this.file_drag=false;this.drag_paths=Default::default();this.manual_drag.pointer=None;this.motion.layout.drag=None;this.finish_column_resize();this.finish_list_resize();this.finish_marquee(cx);cx.notify();}))
             .on_mouse_up(MouseButton::Right,cx.listener(|this,event: &gpui::MouseUpEvent,window,cx| {
                 let Some(drag)=this.right_drag.take() else {return};
                 if !drag.active && event.modifiers.shift {
@@ -4604,7 +4604,7 @@ impl Render for Explorer {
                     this.explorer_menu(drag.paths,true,window,cx);
                 } else if !drag.active {
                     this.open_menu(event.position,drag.click_menu,cx);
-                } else if let Some(target)=drag.target.filter(|target| !drag.paths.contains(target)
+                } else if let Some(target)=drag.target.filter(|target| !crate::invalid_drop_target(&drag.paths, target)
                     && !drag.paths.iter().all(|path| path.parent()==Some(target.as_path()))) {
                     this.open_menu(event.position,MenuTarget::Drop(drag.paths,target),cx);
                 }

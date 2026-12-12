@@ -12,12 +12,15 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Marked {
-    list: Vec<PathBuf>,
+    list: Arc<Vec<PathBuf>>,
     set: HashSet<PathBuf>,
     total: Option<(Weak<Listing>, Option<u64>)>,
 }
 
 impl Marked {
+    /// Each draggable row shares one immutable selection until it changes.
+    pub(crate) fn drag_snapshot(&self) -> Arc<Vec<PathBuf>> { self.list.clone() }
+
     pub(crate) fn contains(&self, path: &Path) -> bool { self.set.contains(path) }
 
     /// Reuse only the exact directory snapshot. A folder or a missing entry
@@ -42,12 +45,12 @@ impl Marked {
 
     pub(crate) fn clear(&mut self) {
         self.total = None;
-        self.list.clear();
+        self.list = Arc::default();
         self.set.clear();
     }
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Path) -> bool) {
-        self.list.retain(|path| keep(path));
+        Arc::make_mut(&mut self.list).retain(|path| keep(path));
         if self.list.len() != self.set.len() { self.total = None; }
         self.set = self.list.iter().cloned().collect();
     }
@@ -55,7 +58,7 @@ impl Marked {
     /// Adds the paths not marked yet, at the end.
     pub(crate) fn extend(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         for path in paths {
-            if self.set.insert(path.clone()) { self.total = None; self.list.push(path); }
+            if self.set.insert(path.clone()) { self.total = None; Arc::make_mut(&mut self.list).push(path); }
         }
     }
 
@@ -63,10 +66,10 @@ impl Marked {
     pub(crate) fn toggle(&mut self, path: &Path) {
         self.total = None;
         if self.set.remove(path) {
-            self.list.retain(|p| p.as_os_str() != path.as_os_str());
+            Arc::make_mut(&mut self.list).retain(|p| p.as_os_str() != path.as_os_str());
         } else {
             self.set.insert(path.to_path_buf());
-            self.list.push(path.to_path_buf());
+            Arc::make_mut(&mut self.list).push(path.to_path_buf());
         }
     }
 
@@ -100,7 +103,7 @@ impl Marked {
                 if place.len() == self.list.len() { break; }
             }
         }
-        self.list.sort_by_cached_key(|p| place.get(p.as_path()).copied().unwrap_or(usize::MAX));
+        Arc::make_mut(&mut self.list).sort_by_cached_key(|p| place.get(p.as_path()).copied().unwrap_or(usize::MAX));
     }
 }
 
@@ -126,7 +129,7 @@ impl FromIterator<PathBuf> for Marked {
 }
 
 impl From<Marked> for Vec<PathBuf> {
-    fn from(marked: Marked) -> Self { marked.list }
+    fn from(marked: Marked) -> Self { Arc::unwrap_or_clone(marked.list) }
 }
 
 #[cfg(test)]
@@ -146,6 +149,16 @@ mod tests {
         assert_eq!(marked[0], PathBuf::from("/a/3"));
         marked.clear();
         assert!(marked.is_empty() && !marked.contains(Path::new("/a/1")));
+    }
+
+    #[test]
+    fn drag_snapshots_share_storage_but_survive_selection_changes() {
+        let mut marked: Marked = vec![PathBuf::from("first"), PathBuf::from("second")].into();
+        let snapshot = marked.drag_snapshot();
+        assert!(Arc::ptr_eq(&snapshot, &marked.drag_snapshot()));
+        marked.toggle(Path::new("first"));
+        marked.clear();
+        assert_eq!(snapshot.as_slice(), &[PathBuf::from("first"), PathBuf::from("second")]);
     }
 
     #[test]

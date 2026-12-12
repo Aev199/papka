@@ -20,6 +20,7 @@ struct Motion { tab_reorder: Reorder }
 struct Manual { pointer: Option<()>, transfer_modifier: bool }
 struct State {
     dock_hover: Option<()>, selection: usize, motion: Motion, manual_drag: Manual,
+    right_drag: Option<()>, drag_paths: Vec<usize>, drag_target: std::cell::RefCell<usize>,
     file_drag: bool, spring: Option<()>,
 }
 struct Window;
@@ -36,15 +37,18 @@ impl State {
     }
 }
 fn main() {
-    for hover in [None, Some(())] {
+    for (active, right) in [(true, None), (false, Some(())), (true, Some(()))] {
+        let hover = Some(());
         let mut state = State {
+            right_drag: right, drag_paths: vec![7], drag_target: 42.into(),
             dock_hover: hover, selection: 7, file_drag: true, spring: Some(()),
             motion: Motion { tab_reorder: Reorder { active: true } },
             manual_drag: Manual { pointer: Some(()), transfer_modifier: true },
         };
-        let mut cx = Context { active_drag: true, notified: false };
+        let mut cx = Context { active_drag: active, notified: false };
         state.escape(&mut Window, &mut cx);
         assert!(!cx.active_drag, "Escape must stop drag before mouse release can drop");
+        assert!(state.right_drag.is_none() && state.drag_paths.is_empty() && *state.drag_target.borrow()==0);
         assert!(state.dock_hover.is_none());
         assert!(!state.motion.tab_reorder.active && !state.file_drag);
         assert!(state.manual_drag.pointer.is_none() && !state.manual_drag.transfer_modifier);

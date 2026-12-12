@@ -174,7 +174,7 @@ impl Explorer {
                 let at = pointer_boundary(scroll, p.position, base.len(), first_file, columns, cell, tiles)?;
                 let selected = self.manual_drag.previews.get(&side)
                     .filter(|view|Arc::ptr_eq(&view.listing,listing) && Arc::ptr_eq(&view.base,base)
-                        && view.paths==self.drag_paths && !view.selected.is_empty())
+                        && view.paths.as_slice()==self.drag_paths.as_slice() && !view.selected.is_empty())
                     .map(|view|view.selected.clone())
                     .or_else(||selected_positions(listing,base,&self.drag_paths))?;
                 Some((at, selected, self.drag_paths.clone()))
@@ -240,7 +240,7 @@ impl Explorer {
         let Some((listing, base)) = self.folder_view(side, folder) else { return false; };
         if listing.truncated || base.len() > LIMIT { return false; }
         let Some(view) = self.manual_drag.previews.get(&side).filter(|view|
-            view.folder == folder && view.boundary.is_some() && view.paths == data.paths
+            view.folder == folder && view.boundary.is_some() && view.paths.as_slice() == data.paths.as_slice()
                 && Arc::ptr_eq(&view.listing, &listing) && Arc::ptr_eq(&view.base, &base)) else { return false; };
 
         // Merge the visible order into the complete one: hidden files retain

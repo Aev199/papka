@@ -99,7 +99,7 @@ struct ColumnResize {
 /// Internal drag-and-drop payload. Dropping only stages a path; no file
 /// operation takes place until the user explicitly clicks Copy here.
 #[derive(Clone)]
-struct FileDragInfo { paths: Vec<PathBuf>, source: Option<(GroupId, PathBuf)> }
+struct FileDragInfo { paths: std::sync::Arc<Vec<PathBuf>>, source: Option<(GroupId, PathBuf)> }
 
 struct FileDragPreview { name: String, position: Point<Pixels>, mode: Option<DropMode>, picked: std::time::Instant }
 
@@ -166,6 +166,8 @@ mod drop_word_tests {
         assert_eq!(drop_word(file, false, Path::new("/w/b"), false, true), Some("Перенос"));
         assert_eq!(drop_word(file, true, Path::new("/w/b"), false, false), Some("Извлечь"));
         assert_eq!(drop_word(Path::new("/w/a"), false, Path::new("/w/a"), true, false), None);
+        assert_eq!(drop_word(Path::new("/w/a"), false, Path::new("/w/a/nested"), true, false), None);
+        assert_eq!(drop_word(Path::new("/w/a"), false, Path::new("/w/abc"), true, false), Some("Копия"));
         // Into a folder inside an archive: refused, no word.
         let dir = std::env::temp_dir().join(format!("papka-drop-word-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -175,6 +177,12 @@ mod drop_word_tests {
     }
 }
 
+/// Reject the entire batch if even one source contains the destination.
+fn invalid_drop_target(paths: &[PathBuf], folder: &std::path::Path) -> bool {
+    use filemanager_core::path_utils::{is_inside, same_path};
+    paths.iter().any(|path| same_path(path, folder) || is_inside(folder, path))
+}
+
 /// The word for a drop of files starting with `first` into `folder`, as
 /// `drop_files` decides it: Ctrl copies, Shift moves, otherwise a move on
 /// the same drive and a copy across. Out of an archive: extracted. Into the
@@ -182,7 +190,7 @@ mod drop_word_tests {
 fn drop_word(first: &std::path::Path, from_archive: bool, folder: &std::path::Path, control: bool, shift: bool) -> Option<&'static str> {
     use filemanager_core::path_utils::same_path;
     // Staged items are spelled `\\?\C:\…`, the panes' folders are not.
-    if same_path(first, folder) || (!control && first.parent().is_some_and(|parent| same_path(parent, folder))) { return None; }
+    if filemanager_core::path_utils::is_inside(folder, first) || same_path(first, folder) || (!control && first.parent().is_some_and(|parent| same_path(parent, folder))) { return None; }
     // A folder inside an archive takes nothing.
     if filemanager_core::archive::is_inside(folder) { return None; }
     if from_archive { return Some("Извлечь"); }
@@ -421,7 +429,7 @@ struct Explorer {
     /// The active gpui drag carries files (not a tab).
     file_drag: bool,
     /// What that drag carries: a folder never springs open into itself.
-    drag_paths: Vec<PathBuf>,
+    drag_paths: std::sync::Arc<Vec<PathBuf>>,
     spring: Option<spring::Spring>,
     spring_generation: u64,
     /// The folder dragged files are over, for the word on their picture.
@@ -727,7 +735,7 @@ impl Explorer {
             cards: project_card::ProjectCards::new(window, cx),
             registry: inbox::Registry { due: true, ..Default::default() },
             hwnd: None,
-            right_drag: None, file_drag: false, drag_paths: Vec::new(), spring: None, spring_generation: 0, drag_target: Default::default(), edge_scroll: Default::default(), smooth: Default::default(), motion: Default::default(), dragging_out: false, about_open: false, updates: updates::Updates::load(workspaces.as_ref()), icons: icons::Icons::new(system_icons), feed: feed::Feed::new(), labels: labels::LabelState::open(),
+            right_drag: None, file_drag: false, drag_paths: Default::default(), spring: None, spring_generation: 0, drag_target: Default::default(), edge_scroll: Default::default(), smooth: Default::default(), motion: Default::default(), dragging_out: false, about_open: false, updates: updates::Updates::load(workspaces.as_ref()), icons: icons::Icons::new(system_icons), feed: feed::Feed::new(), labels: labels::LabelState::open(),
             menu_serial: 0,
             focus_handle,
             places: projects::arrange_places(&places::user_places(),
@@ -1140,7 +1148,7 @@ impl Explorer {
             if self.dragging_out { return; }
             if self.file_drag && cx.has_active_drag() && !self.drag_paths.is_empty()
                 && filemanager_core::shell_drag::mouse_button_down(false) {
-                let paths = self.drag_paths.clone();
+                let paths = self.drag_paths.to_vec();
                 self.drag_out(paths, window, cx);
             } else if let Some(paths) = self.right_drag.as_ref().filter(|drag| drag.active).map(|drag| drag.paths.clone()) {
                 if filemanager_core::shell_drag::mouse_button_down(true) { self.drag_out(paths, window, cx); }
@@ -1232,8 +1240,8 @@ impl Explorer {
 
     fn drop_files(&mut self, paths: &[PathBuf], folder: PathBuf, modifiers: gpui::Modifiers, cx: &mut Context<Self>) {
         // Released over the folder they came from: nothing to do.
-        if paths.is_empty() || paths.iter().any(|path| path == &folder)
-            || (!modifiers.control && paths.iter().all(|path| path.parent() == Some(folder.as_path()))) {
+        if paths.is_empty() || invalid_drop_target(paths, &folder)
+            || (!modifiers.control && paths.iter().all(|path| path.parent().is_some_and(|p| filemanager_core::path_utils::same_path(p, &folder)))) {
             return;
         }
         let copy = if modifiers.control { true } else if modifiers.shift { false }

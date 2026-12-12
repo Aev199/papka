@@ -10,6 +10,8 @@ public static class PapkaWindow {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr w);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern void mouse_event(int flags, int x, int y, int data, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, int flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr w, int state);
 }
 '@
@@ -177,6 +179,95 @@ while True:
         Assert-Folder $folder
         Assert-Names @('focus-a')
         Save-Frame '18-rapid-up' 1
+        # Coordinates below refer to the hosted Windows desktop at 96 DPI.
+        # Never inject pointer input on a local developer's desktop.
+        if ($env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+            function Point-At([int]$x, [int]$y) {
+                Assert-Focus
+                [Windows.Forms.Cursor]::Position = [Drawing.Point]::new($x,$y)
+                Start-Sleep -Milliseconds 80
+            }
+            function Mouse-Event([int]$flags) {
+                [PapkaWindow]::mouse_event($flags,0,0,0,[UIntPtr]::Zero)
+            }
+            function Drag-Row([int]$y,[int]$modifier,[bool]$cancel) {
+                Point-At 310 $y
+                $down = if ($cancel) { 8 } else { 2 }
+                try {
+                    Mouse-Event $down
+                    Start-Sleep -Milliseconds 90
+                    Point-At 333 $y
+                    if ($modifier) { [PapkaWindow]::keybd_event($modifier,0,0,[UIntPtr]::Zero) }
+                    Point-At 340 216
+                    Point-At 350 216
+                    if ($cancel) { [Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep -Milliseconds 100 }
+                    Assert-Focus
+                } finally {
+                    Mouse-Event ($down * 2)
+                    Start-Sleep -Milliseconds 100
+                    if ($modifier) { [PapkaWindow]::keybd_event($modifier,0,2,[UIntPtr]::Zero) }
+                }
+                Start-Sleep -Seconds 2
+            }
+            function Assert-Tabs([int]$count) {
+                $db = Join-Path $sample "$ProfileDirectory/workspaces.sqlite3"
+                $query = @'
+import pathlib,sqlite3,sys,time
+uri = pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
+for _ in range(30):
+    with sqlite3.connect(uri, uri=True) as db:
+        n = db.execute("SELECT COUNT(*) FROM workspace_tabs WHERE workspace_name='Default'").fetchone()[0]
+    if n == int(sys.argv[2]):
+        break
+    time.sleep(.4)
+else:
+    sys.exit(f"Expected {sys.argv[2]} tabs, got {n}")
+'@
+                python -c $query $db $count
+                if ($LASTEXITCODE -ne 0) { throw 'Tab count mismatch' }
+            }
+            $dwg = 'План ограждения.dwg'
+            $xls = 'Расчёт распорки.xlsx'
+            $target = Join-Path $folder 'Архив'
+            Send-Key '{END}'
+            Send-Key '{UP}'
+            Send-Key '{UP}'
+            Assert-Names @($dwg)
+            Send-Key '{F2}'
+            Send-Key '{ESC}'
+            Assert-Names @($dwg)
+            Drag-Row 239 0 $true
+            Assert-Names @($dwg)
+            Save-Frame '19-cancel-right' 1
+            if (Test-Path (Join-Path $target $dwg)) { throw 'Escape committed a transfer' }
+            Drag-Row 239 17 $false
+            Save-Frame '20-copy' 1
+            if (!(Test-Path (Join-Path $folder $dwg)) -or !(Test-Path (Join-Path $target $dwg))) {
+                throw 'Ctrl drag did not copy the drawing'
+            }
+            Drag-Row 263 16 $false
+            Save-Frame '21-move' 1
+            if ((Test-Path (Join-Path $folder $xls)) -or !(Test-Path (Join-Path $target $xls))) {
+                throw 'Shift drag did not move the spreadsheet'
+            }
+            [IO.File]::Move((Join-Path $target $xls), (Join-Path $folder $xls))
+            1..11 | ForEach-Object { Send-Key '^t' }
+            Assert-Tabs 12
+            Save-Frame '22-tabs' 1
+            Point-At 490 49
+            1..3 | ForEach-Object {
+                Assert-Focus
+                Mouse-Event 32
+                Mouse-Event 64
+                Start-Sleep -Milliseconds 350
+            }
+            Assert-Tabs 9
+            Save-Frame '23-tabs-after' 1
+            Point-At 690 400
+            1..8 | ForEach-Object { Send-Key '^w' }
+            Assert-Tabs 1
+            Assert-Folder $folder
+        }
     }
     Send-Key '{HOME}'
     Send-Key '+{DOWN}'
