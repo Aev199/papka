@@ -364,7 +364,7 @@ impl Explorer {
         let hold = keep.filter(|(_, index, id, _)| tabs.get(*index).is_some_and(|tab| tab.id() == *id)
             && self.motion.tab_reorder.target.is_none());
         if keep.is_some() && hold.is_none() { self.motion.close_slot = None; }
-        let reveal = (active_index,tabs.len());
+        let reveal = (active_index, tabs.len(), tabs[active_index].id(), tabs[active_index].pinned);
         let gap = self.motion.tab_gap(group);
         if self.tab_reveal.get(&group) != Some(&reveal) {
             if hold.is_none() {
@@ -3136,6 +3136,7 @@ impl Explorer {
         let card_summary = card.then(|| self.card_status()).flatten();
         let current = self.pane_path(self.active_side());
         let count = if card { None } else { self.folder_view(self.browser.active, &current).map(|(_, indices)| indices.len()) };
+        let manual_hint = self.manual_order_hint(self.active_side(), &current, count);
         let marked = self.marked.len();
         let multi = marked > 1 && !card && !self.search.active;
         let selection = if card { None } else if multi {
@@ -3312,7 +3313,7 @@ impl Explorer {
                 .on_click(cx.listener(|this, _, _, cx| this.set_view(true, false, cx))))
             .child(bar_button("bar-thumbs", "fm/grid.svg", "Миниатюры (Ctrl+3)", self.thumbs_view(self.active_side()))
                 .on_click(cx.listener(|this, _, _, cx| this.set_view(false, true, cx))))
-            .child(bar_button("bar-manual-order", "fm/move.svg", "Ручной порядок файлов (версии отдельно)", self.manual_orders.enabled(&self.pane_path(self.active_side())))
+            .child(bar_button("bar-manual-order", "fm/move.svg", manual_hint.unwrap_or("Ручной порядок файлов (версии отдельно)"), self.manual_orders.enabled(&self.pane_path(self.active_side())))
                 .on_click(cx.listener(|this, _, _, cx| {
                     let side=this.active_side();let enabled=!this.manual_orders.enabled(&this.pane_path(side));
                     this.set_manual_order(side, enabled, cx);

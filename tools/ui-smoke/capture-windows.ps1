@@ -229,6 +229,87 @@ else:
             $dwg = 'План ограждения.dwg'
             $xls = 'Расчёт распорки.xlsx'
             $target = Join-Path $folder 'Архив'
+            function Click-At([int]$x, [int]$y, [int]$button = 2) {
+                Point-At $x $y
+                Mouse-Event $button
+                Mouse-Event ($button * 2)
+                Start-Sleep -Milliseconds 500
+            }
+            # With a fresh profile the second enabled folder action is Create.
+            Click-At 380 370 8
+            Send-Key '{HOME}'
+            Send-Key '{DOWN}'
+            Send-Key '{RIGHT}'
+            Save-Frame '25-create-submenu' 1
+            Send-Key '{ESC}'
+            Save-Frame '26-parent-menu' 1
+            Send-Key '{ESC}'
+            Send-Key '{END}'
+            Assert-Names @('Узел крепления.pdf')
+
+            # Observe a drag with a stationary pointer, then cancel. Identify
+            # the new top row from the actual selection, not the scrollbar.
+            Open-TestFolder $large
+            Send-Key '{HOME}'
+            Assert-Names @('row-00001.txt')
+            Point-At 310 143
+            try {
+                Mouse-Event 2
+                Start-Sleep -Milliseconds 100
+                Point-At 334 143
+                Point-At 345 675
+                Point-At 355 679
+                Start-Sleep -Milliseconds 1300
+                Assert-Focus
+                [Windows.Forms.SendKeys]::SendWait('{ESC}')
+                Start-Sleep -Milliseconds 120
+            } finally { Mouse-Event 4 }
+            Save-Frame '27-edge-stopped' 1
+            Click-At 320 143
+            $atEdge = @(Copy-Selection)
+            if ($atEdge.Count -ne 1 -or [IO.Path]::GetFileName($atEdge[0]) -notmatch '^row-(\d+)\.txt$' -or [int]$Matches[1] -le 2) {
+                throw "Stationary drag did not scroll: $atEdge"
+            }
+            Write-Host "Top row after drag: $([IO.Path]::GetFileName($atEdge[0]))"
+            Open-TestFolder $folder
+            # Pin via the command palette, check the tab count and
+            # ensure Ctrl+W cannot remove a pinned tab when another exists.
+            function Toggle-Pin {
+                Send-Key '^k'
+                [Windows.Forms.Clipboard]::SetText('Закрепить')
+                Send-Key '^v'
+                Send-Key '{ENTER}'
+            }
+            Send-Key '^t'
+            Toggle-Pin
+            Send-Key '^w'
+            Save-Frame '28-pin-close' 1
+            Assert-Tabs 2
+            Toggle-Pin
+            Send-Key '^w'
+            Assert-Tabs 1
+            Assert-Folder $folder
+            # Move the drawing past the last row, then refresh and switch
+            # manual mode off. No file should be copied or renamed.
+            Click-At 1008 704
+            Point-At 310 239
+            try {
+                Mouse-Event 2
+                Start-Sleep -Milliseconds 100
+                Point-At 335 239
+                Point-At 347 320
+                Point-At 350 330
+                Start-Sleep -Milliseconds 400
+            } finally { Mouse-Event 4 }
+            Start-Sleep -Seconds 1
+            Send-Key '{F5}'
+            Start-Sleep -Seconds 2
+            Send-Key '{END}'
+            Save-Frame '29-manual-after-refresh' 1
+            Assert-Names @($dwg)
+            Click-At 1008 704
+            Send-Key '{END}'
+            Assert-Names @('Узел крепления.pdf')
             Send-Key '{END}'
             Send-Key '{UP}'
             Send-Key '{UP}'

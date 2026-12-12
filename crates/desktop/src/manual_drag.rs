@@ -145,10 +145,26 @@ impl Explorer {
         if let Err(error) = result { self.status = format!("Ручной порядок не сохранён: {error}"); }
     }
 
+    pub(crate) fn manual_order_hint(&self, side: GroupId, folder: &Path, count: Option<usize>) -> Option<&'static str> {
+        let filtered = (side == self.active_side() && !self.filter.is_empty())
+            || self.label_filter(side).is_some() || self.kinds.get(side).is_some();
+        order_blocker(filtered, self.dirs.cache.get(folder).is_some_and(|l| l.truncated), count)
+    }
+
     pub(crate) fn set_manual_order(&mut self, side: GroupId, enabled: bool, cx: &mut Context<Self>) {
         let folder = self.pane_path(side);
-        if filemanager_core::archive::is_inside(&folder) { return; }
         if self.manual_orders.enabled(&folder) == enabled { return; }
+        if enabled {
+            let count = self.folder_view(side, &folder).map(|(_, indices)| indices.len());
+            let reason = if filemanager_core::archive::is_inside(&folder) {
+                Some("В архиве ручной порядок недоступен")
+            } else { self.manual_order_hint(side, &folder, count) };
+            if let Some(reason) = reason {
+                self.status = reason.into();
+                cx.notify();
+                return;
+            }
+        }
         self.manual_orders.set_enabled(&folder, enabled);
         self.manual_drag.previews.remove(&side);
         self.manual_drag.pointer = None;
@@ -279,6 +295,26 @@ impl Explorer {
         cx.notify();
         true
     }
+}
+
+fn order_blocker(filtered: bool, truncated: bool, count: Option<usize>) -> Option<&'static str> {
+    if truncated { return Some("Для перестановки обновите неполный список клавишей F5"); }
+    if filtered { return Some("Для перестановки сбросьте фильтры"); }
+    match count {
+        None => Some("Дождитесь загрузки папки"),
+        Some(n) if n > LIMIT => Some("Ручной порядок доступен до 5 000 элементов"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn manual_order_reasons_match_preview_limits() {
+    assert!(order_blocker(false, false, None).is_some());
+    assert!(order_blocker(true, false, Some(2)).is_some());
+    assert!(order_blocker(false, true, Some(2)).is_some());
+    assert!(order_blocker(false, false, Some(LIMIT + 1)).is_some());
+    assert_eq!(order_blocker(false, false, Some(LIMIT)), None);
 }
 
 #[cfg(test)]

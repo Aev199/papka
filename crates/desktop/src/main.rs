@@ -512,7 +512,7 @@ struct Explorer {
     favorite_stars: bool,
     list_resize: Option<(GroupId, usize, Pixels, f32)>,
     tab_scroll: HashMap<GroupId, gpui::ScrollHandle>,
-    tab_reveal: HashMap<GroupId, (usize, usize)>,
+    tab_reveal: HashMap<GroupId, (usize, usize, u64, bool)>,
     dock_hover: Option<(GroupId, layout::DockZone)>,
     expanded_pane: Option<GroupId>,
     pane_bounds: HashMap<GroupId, Bounds<Pixels>>,

@@ -60,7 +60,7 @@ impl Explorer {
     /// moves (the window then draws the next frame), false at its end. Steps follow the
     /// frames: a timer of its own made the motion uneven on Windows.
     pub(crate) fn edge_scroll_frame(&mut self, cx: &gpui::App) -> bool {
-        if !self.dragging_files(cx) { self.edge_scroll.target = None; }
+        if !self.dragging_files(cx) { self.edge_scroll = EdgeScroll::default(); }
         let Some((handle, speed)) = self.edge_scroll.target.as_ref() else { return false };
         let now = std::time::Instant::now();
         // Speed is per 16 ms: a slow frame moves further, not slower.
@@ -70,7 +70,19 @@ impl Explorer {
         let lowest = -handle.max_offset().y;
         let moved = (offset.y - px(*speed * ticks)).clamp(lowest.min(px(0.)), px(0.));
         // At the end of the list there is nothing to draw until the pointer moves.
-        if moved == offset.y { return false; }
+        if moved == offset.y {
+            // A later move at the opposite edge must restart the frame loop.
+            self.edge_scroll = EdgeScroll::default();
+            return false;
+        }
+        // Moving content invalidates any stationary row's dwell timer.
+        // A right-button release must not offer a menu for an offscreen row.
+        self.spring = None;
+        if let Some(drag) = self.right_drag.as_mut() {
+            drag.target = None;
+            drag.claimed = false;
+        }
+        *self.drag_target.borrow_mut() = Default::default();
         offset.y = moved;
         handle.set_offset(offset);
         true
