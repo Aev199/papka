@@ -236,7 +236,8 @@ else:
                 Start-Sleep -Milliseconds 500
             }
             # With a fresh profile the second enabled folder action is Create.
-            Click-At 380 370 8
+            Click-At 330 370 8
+            Save-Frame '25a-before-keys' 1
             Send-Key '{HOME}'
             Send-Key '{DOWN}'
             Send-Key '{RIGHT}'
@@ -244,6 +245,26 @@ else:
             Send-Key '{ESC}'
             Save-Frame '26-parent-menu' 1
             Send-Key '{ESC}'
+            Save-Frame '26a-menu-closed' 1
+            # Check substantial changes in the empty list area. A leaked
+            # keystroke could move the row selection and leave no menu at all.
+            function Assert-MenuChange([string]$before, [string]$after) {
+                $a = [Drawing.Bitmap]::new((Join-Path $out "$before.png"))
+                $b = [Drawing.Bitmap]::new((Join-Path $out "$after.png"))
+                try {
+                    $changed = 0
+                    for ($y = 320; $y -lt 670; $y += 5) {
+                        for ($x = 230; $x -lt 1000; $x += 5) {
+                            if ($a.GetPixel($x,$y).ToArgb() -ne $b.GetPixel($x,$y).ToArgb()) { $changed++ }
+                        }
+                    }
+                    if ($changed -lt 150) { throw "No visible transition from $before to $after ($changed samples)" }
+                } finally { $a.Dispose(); $b.Dispose() }
+            }
+            Assert-MenuChange '25a-before-keys' '26a-menu-closed'
+            Assert-MenuChange '25-create-submenu' '26-parent-menu'
+            Assert-MenuChange '26-parent-menu' '26a-menu-closed'
+            Assert-Names @('focus-a')
             Send-Key '{END}'
             Assert-Names @('Узел крепления.pdf')
 

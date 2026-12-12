@@ -4481,7 +4481,10 @@ impl Render for Explorer {
         let mut root = div().relative().size_full().flex().flex_col().bg(rgb(WINDOW))
             .child(late_frame)
             .text_color(rgb(TEXT)).text_size(px(ui::BODY_TEXT))
-            .key_context("Filemanager")
+            // GPUI resolves bound actions before raw key listeners. While a
+            // menu owns the keyboard, Home/End, arrows, Enter and Escape
+            // must reach cascade_key without invoking the file-list actions.
+            .key_context(if self.context_menu.is_some() { "PapkaMenu" } else { "Filemanager" })
             .capture_key_down(cx.listener(|this,event:&gpui::KeyDownEvent,window,cx|{
                 this.name_tips.clear();
                 if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt
@@ -4700,7 +4703,7 @@ impl Render for Explorer {
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 // Only when the file panes have focus, never inside inputs.
                 let modifiers = event.keystroke.modifiers;
-                if this.interface_modal() || !this.focus_handle.is_focused(window) || this.card_covers_list()
+                if this.context_menu.is_some() || this.interface_modal() || !this.focus_handle.is_focused(window) || this.card_covers_list()
                     || modifiers.control || modifiers.alt || modifiers.platform {
                     return;
                 }
