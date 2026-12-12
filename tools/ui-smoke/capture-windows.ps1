@@ -17,6 +17,40 @@ public static class PapkaWindow {
     [DllImport("user32.dll")] public static extern void mouse_event(int flags, int x, int y, int data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, int flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr w, int state);
+    [DllImport("user32.dll")] private static extern bool OpenClipboard(IntPtr owner);
+    [DllImport("user32.dll")] private static extern bool CloseClipboard();
+    [DllImport("user32.dll")] private static extern IntPtr GetClipboardData(uint format);
+    [DllImport("kernel32.dll")] private static extern UIntPtr GlobalSize(IntPtr block);
+    [DllImport("kernel32.dll")] private static extern IntPtr GlobalLock(IntPtr block);
+    [DllImport("kernel32.dll")] private static extern bool GlobalUnlock(IntPtr block);
+
+    // One known test file, including the entire UNC parent. WinForms can
+    // return only a MAX_PATH prefix from GetFileDropList; read CF_HDROP
+    // directly and reject a truncated path or an unterminated DROPFILES.
+    public static string SingleFileDrop() {
+        for (int i = 0; !OpenClipboard(IntPtr.Zero); i++) {
+            if (i >= 10) throw new Exception("Clipboard busy");
+            System.Threading.Thread.Sleep(20);
+        }
+        try {
+            var block = GetClipboardData(15);
+            if (block == IntPtr.Zero) throw new Exception("No CF_HDROP");
+            ulong size = GlobalSize(block).ToUInt64();
+            if (size < 24 || size > 131072) throw new Exception("Invalid DROPFILES size");
+            var bytes = GlobalLock(block);
+            if (bytes == IntPtr.Zero) throw new Exception("Cannot read DROPFILES");
+            try {
+                int offset = Marshal.ReadInt32(bytes);
+                if (offset < 20 || offset % 2 != 0 || offset > (int)size - 4 || Marshal.ReadInt32(bytes,16) == 0)
+                    throw new Exception("Invalid UTF-16 DROPFILES header");
+                string list = Marshal.PtrToStringUni(IntPtr.Add(bytes,offset), ((int)size-offset)/2);
+                int end = list.IndexOf('\0');
+                if (end <= 0 || end + 1 >= list.Length || list[end+1] != '\0')
+                    throw new Exception("Expected one file and a double NUL");
+                return list.Substring(0,end);
+            } finally { GlobalUnlock(block); }
+        } finally { CloseClipboard(); }
+    }
 }
 '@
 [void][PapkaWindow]::SetProcessDPIAware()

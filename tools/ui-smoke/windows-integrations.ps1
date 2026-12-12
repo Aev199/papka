@@ -94,16 +94,25 @@ while ($long.Length -lt 270) { $long = Join-Path $long 'Проект-длинн�
 [void][IO.Directory]::CreateDirectory($long)
 [IO.File]::WriteAllText((Join-Path $long 'alpha.txt'),'a')
 $unc = '\\localhost\' + $long.Substring(0,1) + '$' + $long.Substring(2)
+function Assert-UncSelection([string]$leaf) {
+    [Windows.Forms.Clipboard]::Clear()
+    Send-Key '^c'
+    $actual = [PapkaWindow]::SingleFileDrop()
+    $expected = "$unc\$leaf"
+    $legacy = @([Windows.Forms.Clipboard]::GetFileDropList())
+    Write-Host "SMB $leaf path length: expected=$($expected.Length), CF_HDROP=$($actual.Length), WinForms=$($legacy[0].Length)"
+    if ($actual -ne $expected) { throw "CF_HDROP did not preserve the complete UNC path to $leaf" }
+}
 if ([IO.File]::Exists("$unc\alpha.txt")) {
     Open-TestFolder $unc
     Start-Sleep -Milliseconds 1200
     Send-Key '{HOME}'
-    Assert-Names @('alpha.txt')
+    Assert-UncSelection 'alpha.txt'
     [IO.File]::WriteAllText((Join-Path $long 'beta.txt'),'b')
     Send-Key '{F5}'
     Start-Sleep -Milliseconds 1400
     Send-Key '{END}'
-    Assert-Names @('beta.txt')
+    Assert-UncSelection 'beta.txt'
     Save-Window '48-loopback'
     Write-Host "SMB localhost: $($unc.Length) character UNC, external change and F5 verified"
 } else { Write-Warning 'SMB localhost not available; UNC acceptance not claimed' }
@@ -120,10 +129,19 @@ foreach ($width in 1200,804,640) {
     if (![PapkaWindow]::MoveWindow($window,0,0,$width,680,$true)) { throw 'Could not resize test window' }
     Start-Sleep -Milliseconds 800
     Assert-Names @('outbound.txt')
+    Send-Key '^i'
     Send-Key 'o'
     Send-Key 'ut'
     Save-Window "49-window-$width"
+    $display = [Windows.Forms.Screen]::PrimaryScreen.Bounds.Width
+    if ($width -gt $display) {
+        # Preserve the same layout and capture the clipped right edge too.
+        if (![PapkaWindow]::MoveWindow($window,($display-$width),0,$width,680,$true)) { throw 'Could not reveal right edge' }
+        Start-Sleep -Milliseconds 700
+        Save-Window "49-window-$width-right"
+    }
     Send-Key '{ESC}'
+    Send-Key '^i'
     Send-Key '{HOME}'
     Assert-Names @('outbound.txt')
     $rect = [PapkaWindow+Rect]::new()
@@ -155,6 +173,13 @@ function Test-Explorer {
         [void][PapkaWindow]::MoveWindow($other,460,0,560,680,$true)
         [void][PapkaWindow]::SetForegroundWindow($window)
         Start-Sleep -Milliseconds 800
+        # If the Shell retained focus, activate only the known Papka row.
+        if ([PapkaWindow]::GetForegroundWindow() -eq $other -and (Window-At 290 148) -eq $window) {
+            [Windows.Forms.Cursor]::Position = [Drawing.Point]::new(290,148)
+            Mouse-Event 2
+            Mouse-Event 4
+            Start-Sleep -Milliseconds 650
+        }
         if ([PapkaWindow]::GetForegroundWindow() -ne $window -or (Window-At 290 148) -ne $window -or (Window-At 904 359) -ne $other) {
             Write-Warning 'Explorer drop area not available; no input sent'; return
         }
@@ -175,11 +200,13 @@ function Test-Explorer {
         }
         Start-Sleep -Seconds 2
         $outbound = Join-Path $destination 'outbound.txt'
-        if (!(Test-Path $outbound)) { Write-Warning 'Explorer: outbound drop not observed'; return }
-        if ([IO.File]::ReadAllText($outbound) -ne 'papka-out' -or !(Test-Path (Join-Path $origin 'outbound.txt'))) {
-            throw 'External drop did not preserve the source'
+        $source = Join-Path $origin 'outbound.txt'
+        if (!(Test-Path $source) -or [IO.File]::ReadAllText($source) -ne 'papka-out') {
+            throw 'External drop changed the source'
         }
-        Write-Host 'Explorer: outbound copy verified'
+        if (!(Test-Path $outbound)) { Write-Warning 'Explorer: outbound drop not observed' }
+        elseif ([IO.File]::ReadAllText($outbound) -ne 'papka-out') { throw 'Wrong outbound content' }
+        else { Write-Host 'Explorer: outbound copy verified' }
         $inbound = Join-Path $destination 'inbound.txt'
         [IO.File]::WriteAllText($inbound,'explorer-in')
         [void][PapkaWindow]::SetForegroundWindow($other)
@@ -211,10 +238,11 @@ function Test-Explorer {
         }
         Start-Sleep -Seconds 2
         $received = Join-Path $origin 'inbound.txt'
-        if (!(Test-Path $received)) { Write-Warning 'Explorer: inbound drop not observed'; return }
-        if ([IO.File]::ReadAllText($received) -ne 'explorer-in' -or !(Test-Path $inbound)) {
-            throw 'Explorer copy changed the source or its content'
+        if (!(Test-Path $inbound) -or [IO.File]::ReadAllText($inbound) -ne 'explorer-in') {
+            throw 'Explorer copy changed the source'
         }
+        if (!(Test-Path $received)) { Write-Warning 'Explorer: inbound drop not observed'; return }
+        if ([IO.File]::ReadAllText($received) -ne 'explorer-in') { throw 'Wrong inbound content' }
         Write-Host 'Explorer: inbound copy verified'
     } finally {
         if ($view -and ([uri]$view.LocationURL).LocalPath.TrimEnd('\') -eq $destination) { $view.Quit() }
