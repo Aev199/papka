@@ -81,7 +81,7 @@ with sqlite3.connect(db, uri=True) as conn:
     Send-Key '^1'
     Send-Key '{DOWN}'
     Save-Frame '01-single' 1
-    function Assert-Folder([string]$expected) {
+    function Assert-Folder([string]$expected, [int]$slot = 0) {
         $db = Join-Path $sample "$ProfileDirectory/workspaces.sqlite3"
         $check = @'
 import os, pathlib, sqlite3, sys, time
@@ -89,15 +89,15 @@ uri = pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
 deadline = time.monotonic() + 15
 while True:
     with sqlite3.connect(uri, uri=True) as db:
-        row = db.execute("SELECT left_path FROM workspace_tabs WHERE workspace_name='Default' AND position=0").fetchone()
+        row = db.execute("SELECT left_path FROM workspace_tabs WHERE workspace_name='Default' AND position=?", (int(sys.argv[3]),)).fetchone()
     if row and os.path.samefile(row[0], sys.argv[2]):
         break
     if time.monotonic() >= deadline:
         sys.exit(f"Expected {sys.argv[2]}, received {row}")
     time.sleep(0.4)
 '@
-        python -c $check $db $expected
-        if ($LASTEXITCODE -ne 0) { throw 'Quick filter navigation failed' }
+        python -c $check $db $expected $slot
+        if ($LASTEXITCODE -ne 0) { throw "Wrong folder in tab $slot" }
     }
     # Backspace edits before the first arrow. The arrow keeps the two
     # matching folders visible and Enter opens the second one.
@@ -129,13 +129,13 @@ while True:
         for ($i = 1; $i -le 10000; $i++) {
             [IO.File]::WriteAllText((Join-Path $large ('row-{0:D5}.txt' -f $i)), '')
         }
-        function Open-TestFolder([string]$destination) {
+        function Open-TestFolder([string]$destination, [int]$slot = 0) {
             Send-Key '^l'
             Send-Key '^a'
             [Windows.Forms.Clipboard]::SetText($destination)
             Send-Key '^v'
             Send-Key '{ENTER}'
-            Assert-Folder $destination
+            Assert-Folder $destination $slot
         }
         function Assert-Names([string[]]$wanted) {
             $got = @(Copy-Selection | ForEach-Object { [IO.Path]::GetFileName($_) })
@@ -335,8 +335,93 @@ else:
             Send-Key '{UP}'
             Send-Key '{UP}'
             Assert-Names @($dwg)
+            function Switch-Window {
+                Assert-Focus
+                $other = [Windows.Forms.Form]::new()
+                try {
+                    $other.Text = 'Papka focus test'
+                    $other.StartPosition = 'CenterScreen'
+                    $other.Show()
+                    $other.Activate()
+                    [void][PapkaWindow]::SetForegroundWindow($other.Handle)
+                    [Windows.Forms.Application]::DoEvents()
+                    Start-Sleep -Milliseconds 500
+                    if ([PapkaWindow]::GetForegroundWindow() -ne $other.Handle) {
+                        throw 'Test window could not take foreground focus'
+                    }
+                    [void][PapkaWindow]::SetForegroundWindow($window)
+                } finally {
+                    $other.Close()
+                    $other.Dispose()
+                }
+                Start-Sleep -Milliseconds 600
+                Assert-Focus
+            }
             Send-Key '{F2}'
+            Send-Key '^a'
+            Send-Key 'draft.dwg'
+            Switch-Window
+            Save-Frame '30-rename-focus' 1
+            [Windows.Forms.Clipboard]::Clear()
+            Send-Key '^a'
+            Send-Key '^c'
+            if ([Windows.Forms.Clipboard]::GetText() -ne 'draft.dwg') { throw 'Rename draft lost after window switch' }
             Send-Key '{ESC}'
+            Assert-Names @($dwg)
+            if (!(Test-Path (Join-Path $folder $dwg)) -or (Test-Path (Join-Path $folder 'draft.dwg'))) {
+                throw 'Cancel unexpectedly renamed the fixture'
+            }
+            Send-Key ' '
+            Switch-Window
+            Save-Frame '31-preview-focus' 1
+            Send-Key '{ESC}'
+            Assert-Names @($dwg)
+
+            # Drag onto the parent segment in the hosted 1024x728 layout.
+            # Confirm both virtual-menu and direct Ctrl drops on disk.
+            $parent = Split-Path $folder
+            function Drop-OnParent([int]$button, [int]$rowY) {
+                Point-At 310 $rowY
+                try {
+                    Mouse-Event $button
+                    Start-Sleep -Milliseconds 100
+                    Point-At 345 $rowY
+                    if ($button -eq 2) { [PapkaWindow]::keybd_event(17,0,0,[UIntPtr]::Zero) }
+                    Point-At 634 85
+                    Point-At 640 85
+                    Assert-Focus
+                } finally {
+                    Mouse-Event ($button * 2)
+                    Start-Sleep -Milliseconds 150
+                    if ($button -eq 2) { [PapkaWindow]::keybd_event(17,0,2,[UIntPtr]::Zero) }
+                }
+            }
+            Drop-OnParent 8 239
+            Save-Frame '32-parent-drop-menu' 1
+            Send-Key '{HOME}'
+            Send-Key '{ENTER}'
+            Start-Sleep -Seconds 2
+            if (!(Test-Path (Join-Path $folder $dwg)) -or !(Test-Path (Join-Path $parent $dwg))) {
+                throw 'Right drag did not copy into the parent'
+            }
+            Drop-OnParent 2 263
+            Start-Sleep -Seconds 2
+            if (!(Test-Path (Join-Path $folder $xls)) -or !(Test-Path (Join-Path $parent $xls))) {
+                throw 'Ctrl drag did not copy into the parent'
+            }
+            try {
+                [PapkaWindow]::keybd_event(17,0,0,[UIntPtr]::Zero)
+                Click-At 638 85
+            } finally { [PapkaWindow]::keybd_event(17,0,2,[UIntPtr]::Zero) }
+            Assert-Tabs 2
+            Assert-Folder $parent 1
+            Save-Frame '33-parent-tab' 1
+            Send-Key '^w'
+            Assert-Tabs 1
+            Assert-Folder $folder
+            Send-Key '{END}'
+            Send-Key '{UP}'
+            Send-Key '{UP}'
             Assert-Names @($dwg)
             Drag-Row 239 0 $true
             Assert-Names @($dwg)
@@ -396,6 +481,38 @@ else:
             1..8 | ForEach-Object { Send-Key '^w' }
             Assert-Tabs 1
             Assert-Folder $folder
+            # Differently sized tabs must keep the first close target fixed.
+            $wide = Join-Path $sample 'Structural calculations and drawings'
+            [IO.Directory]::CreateDirectory($wide) | Out-Null
+            $position = 0
+            foreach ($dest in @($wide,$deep,$parent)) {
+                Send-Key '^t'
+                $position++
+                Open-TestFolder $dest $position
+            }
+            Send-Key '^{TAB}'
+            Save-Frame '34-tab-widths' 1
+            $strip = [Drawing.Bitmap]::new((Join-Path $out '34-tab-widths.png'))
+            try {
+                $closeX = 0
+                foreach ($x in 230..420) {
+                    $pixel = $strip.GetPixel($x,33)
+                    if ($pixel.B -gt 200 -and $pixel.B -gt $pixel.R + 70) { $closeX = $x - 3 }
+                }
+                if ($closeX -lt 300) { throw 'First tab did not regain focus' }
+            } finally { $strip.Dispose() }
+            Point-At $closeX 50
+            1..3 | ForEach-Object {
+                Assert-Focus
+                Mouse-Event 2
+                Mouse-Event 4
+                Start-Sleep -Milliseconds 350
+            }
+            Save-Frame '35-tab-remaining' 1
+            Assert-Tabs 1
+            Assert-Folder $parent
+            Point-At 500 400
+            Open-TestFolder $folder
         }
     }
     Send-Key '{HOME}'

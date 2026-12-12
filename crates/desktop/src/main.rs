@@ -648,7 +648,7 @@ impl Explorer {
                     window.focus(&handle, cx);
                 }
                 // Clicking elsewhere ends in-place renaming without changes.
-                InputEvent::Blur if this.renaming && !this.transfers.busy => {
+                InputEvent::Blur if window.is_window_active() && this.renaming && !this.transfers.busy => {
                     this.renaming = false;
                     cx.notify();
                 }
@@ -843,7 +843,23 @@ impl Explorer {
                 // Alt+Tab while dragging files: Explorer's drag goes on into
                 // the program brought forward, so ours does too.
                 cx.observe_window_activation(window, |this, window, cx| {
-                    if !window.is_window_active() { this.drag_out_on_deactivate(window, cx); }
+                    if !window.is_window_active() {
+                        this.drag_out_on_deactivate(window, cx);
+                        // A button released in another application will not
+                        // necessarily deliver a matching mouse-up here.
+                        if this.file_drag || this.right_drag.is_some() || this.dock_hover.is_some()
+                            || this.motion.tab_reorder.target.is_some() {
+                            cx.stop_active_drag(window);
+                            this.clear_file_drag();
+                            this.right_drag = None;
+                            this.dock_hover = None;
+                            this.motion.tab_reorder.clear();
+                            cx.notify();
+                        }
+                    } else if this.renaming && !this.rename_input.focus_handle(cx).is_focused(window) {
+                        let handle = this.rename_input.focus_handle(cx);
+                        window.focus(&handle, cx);
+                    }
                 }),
                 search_subscription, address_subscription, rename_subscription, folder_subscription, version_subscription,
                 workspace_subscription,
@@ -1158,6 +1174,16 @@ impl Explorer {
         let _ = (window, cx);
     }
 
+    fn clear_file_drag(&mut self) {
+        self.file_drag = false;
+        self.drag_paths = Default::default();
+        self.manual_drag.pointer = None;
+        self.manual_drag.transfer_modifier = false;
+        self.spring = None;
+        self.edge_scroll = Default::default();
+        *self.drag_target.borrow_mut() = Default::default();
+    }
+
     fn drag_out(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         if Self::any_in_archive(&paths) {
             if !self.dragging_out {
@@ -1171,8 +1197,7 @@ impl Explorer {
             if self.dragging_out || paths.is_empty() { return; }
             let Some(hwnd) = window_hwnd(window) else { return };
             cx.stop_active_drag(window);
-            self.manual_drag.pointer = None;
-            self.manual_drag.transfer_modifier = false;
+            self.clear_file_drag();
             self.right_drag = None;
             self.dragging_out = true;
             cx.notify();

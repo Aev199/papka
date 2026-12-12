@@ -1176,6 +1176,10 @@ impl Explorer {
                         this.drop_into(data.paths(), path.clone(), true, cx);
                     }}))
                     .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if let Some(drag) = this.right_drag.as_mut().filter(|drag| drag.active && !drag.claimed) {
+                            drag.target = Some(target.clone());
+                            drag.claimed = true;
+                        }
                         this.drag_over(crate::DropAt::Folder(target.clone()), cx);
                         if !last { this.spring_hover(crate::spring::SpringTarget::Folder(side, target.clone()), cx); }
                     }))
@@ -4611,10 +4615,11 @@ impl Render for Explorer {
                     cx.notify();
                 } else { this.move_marquee(event,cx); }
             }))
-            .on_mouse_up(MouseButton::Left,cx.listener(|this,_,_,cx| {this.dock_hover=None;this.motion.tab_reorder.clear();this.file_drag=false;this.drag_paths=Default::default();this.manual_drag.pointer=None;this.motion.layout.drag=None;this.finish_column_resize();this.finish_list_resize();this.finish_marquee(cx);cx.notify();}))
-            .on_mouse_up_out(MouseButton::Left,cx.listener(|this,_,_,cx| {this.dock_hover=None;this.motion.tab_reorder.clear();this.file_drag=false;this.drag_paths=Default::default();this.manual_drag.pointer=None;this.motion.layout.drag=None;this.finish_column_resize();this.finish_list_resize();this.finish_marquee(cx);cx.notify();}))
+            .on_mouse_up(MouseButton::Left,cx.listener(|this,_,_,cx| {this.dock_hover=None;this.motion.tab_reorder.clear();this.clear_file_drag();this.motion.layout.drag=None;this.finish_column_resize();this.finish_list_resize();this.finish_marquee(cx);cx.notify();}))
+            .on_mouse_up_out(MouseButton::Left,cx.listener(|this,_,_,cx| {this.dock_hover=None;this.motion.tab_reorder.clear();this.clear_file_drag();this.motion.layout.drag=None;this.finish_column_resize();this.finish_list_resize();this.finish_marquee(cx);cx.notify();}))
             .on_mouse_up(MouseButton::Right,cx.listener(|this,event: &gpui::MouseUpEvent,window,cx| {
                 let Some(drag)=this.right_drag.take() else {return};
+                this.clear_file_drag();
                 if !drag.active && event.modifiers.shift {
                     // Shift+right click: straight to the Explorer menu, with its extended verbs.
                     this.explorer_menu(drag.paths,true,window,cx);
@@ -4626,7 +4631,7 @@ impl Render for Explorer {
                 }
                 cx.notify();
             }))
-            .on_mouse_up_out(MouseButton::Right,cx.listener(|this,_,_,cx| {this.right_drag=None;cx.notify();}))
+            .on_mouse_up_out(MouseButton::Right,cx.listener(|this,_,_,cx| {this.right_drag=None;this.clear_file_drag();cx.notify();}))
             // Mouse Back/Forward buttons, as in Explorer: they act on the pane under the cursor.
             .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Back),cx.listener(|this,event: &MouseDownEvent,_,cx| this.mouse_history(event,false,cx)))
             .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Forward),cx.listener(|this,event: &MouseDownEvent,_,cx| this.mouse_history(event,true,cx)))
