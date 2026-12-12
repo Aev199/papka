@@ -254,6 +254,21 @@ else:
             1..11 | ForEach-Object { Send-Key '^t' }
             Assert-Tabs 12
             Save-Frame '22-tabs' 1
+            # The active indicator is inset 10 px on each side of a tab
+            # at least 96 px wide. A clipped final tab used to show only 31 px.
+            $tabsImage = [Drawing.Bitmap]::new((Join-Path $out '22-tabs.png'))
+            try {
+                $visible = 0
+                foreach ($y in 32..36) {
+                    $accent = 0
+                    for ($x = 225; $x -lt $tabsImage.Width - 55; $x++) {
+                        $pixel = $tabsImage.GetPixel($x,$y)
+                        if ($pixel.B -gt 200 -and $pixel.B -gt $pixel.R + 70) { $accent++ }
+                    }
+                    $visible = [Math]::Max($visible,$accent)
+                }
+                if ($visible -lt 72) { throw "Active tab clipped, only $visible px visible" }
+            } finally { $tabsImage.Dispose() }
             Point-At 490 49
             1..3 | ForEach-Object {
                 Assert-Focus
@@ -363,7 +378,17 @@ else:
     Send-Key 'z'
     Send-Key 'zempty'
     Save-Frame '13-filter-empty' 4
-    Send-Key '{ESC}'
+    if ($ProfileDirectory -eq 'Papka-Test' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+        Point-At 620 434
+        Mouse-Event 2
+        Mouse-Event 4
+        Start-Sleep -Milliseconds 700
+        Send-Key '{END}'
+        Assert-Names @('Узел крепления.pdf')
+        Save-Frame '24-filter-reset' 4
+    } else {
+        Send-Key '{ESC}'
+    }
     Send-Key '{F11}'
     Save-Frame '14-final' 4
 } finally { if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }; $app.Dispose() }

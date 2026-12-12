@@ -365,12 +365,24 @@ impl Explorer {
             && self.motion.tab_reorder.target.is_none());
         if keep.is_some() && hold.is_none() { self.motion.close_slot = None; }
         let reveal = (active_index,tabs.len());
+        let gap = self.motion.tab_gap(group);
         if self.tab_reveal.get(&group) != Some(&reveal) {
-            if hold.is_none() { scroll.scroll_to_item(active_index); }
-            self.tab_reveal.insert(group,reveal);
+            if hold.is_none() {
+                // During a close the shrinking spacer occupies a child index.
+                let child = active_index + usize::from(gap.is_some_and(|(i, _)| i <= active_index));
+                scroll.scroll_to_item(child);
+            }
+            // A growing tab can be visible at its initial width but clipped
+            // once its title and close button reach their final positions.
+            // Commit the reveal only when layout stops changing.
+            if gap.is_none() && self.motion.tab_opening(group, active_index).is_none() {
+                self.tab_reveal.insert(group,reveal);
+            } else {
+                self.tab_reveal.remove(&group);
+                self.motion.late_frame.set(true);
+            }
         }
         let wheel = scroll.clone();
-        let gap = self.motion.tab_gap(group);
         let widths=(0..tabs.len()).map(|i|crate::motion::tab_place(&scroll,i).map_or(120.,|(_,w)|w)).collect::<Vec<_>>();
         let (tab_offsets,extra_width,reordering)=self.motion.tab_reorder.sample(group,&widths,std::time::Instant::now(),crate::theme::animations());
         if reordering {self.motion.late_frame.set(true);}
