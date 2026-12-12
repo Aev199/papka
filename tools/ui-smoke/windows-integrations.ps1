@@ -35,7 +35,8 @@ try {
             Write-Host "Shell thumbnail: $($image.Width)x$($image.Height), content verified"
         } finally { $image.Dispose() }
     } else { Write-Warning "Shell PNG provider unavailable (exit $($worker.ExitCode)); no visual pass claimed" }
-} finally { $worker.Dispose() }
+} catch { Record-CheckFailure "Shell image check: $($_.Exception.Message)" }
+finally { $worker.Dispose() }
 
 # Public CAD fixtures are data only. Pin both revision and bytes, never
 # commit the files, and never fall back to a synthetic image for this check.
@@ -77,7 +78,7 @@ if ($ready) {
             Start-Sleep -Milliseconds 120
             $frame = Trace-Since $startFrame | Where-Object key -eq '0' | Select-Object -Last 1
         } until (($frame -and [int]$frame.preview -ge 2) -or $clock.ElapsedMilliseconds -gt 8000)
-        if (!$frame -or [int]$frame.preview -ne $entry.kind) { throw "Wrong preview for $($entry.name)" }
+        if (!$frame -or [int]$frame.preview -ne $entry.kind) { Record-CheckFailure "Wrong preview for $($entry.name)" }
         Start-Sleep -Milliseconds 650
         Save-Window "47-$($entry.name)"
         Write-Host "Native DWG: $($entry.name) preview=$($frame.preview)"
@@ -97,13 +98,15 @@ $unc = '\\localhost\' + $long.Substring(0,1) + '$' + $long.Substring(2)
 function Assert-UncSelection([string]$leaf) {
     [Windows.Forms.Clipboard]::Clear()
     Send-Key '^c'
-    $actual = [PapkaWindow]::SingleFileDrop()
+    try { $actual = [PapkaWindow]::SingleFileDrop() }
+    catch { Record-CheckFailure "CF_HDROP for $leaf failed: $($_.Exception.Message)"; return }
     $expected = "$unc\$leaf"
     $legacy = @([Windows.Forms.Clipboard]::GetFileDropList())
     Write-Host "SMB $leaf path length: expected=$($expected.Length), CF_HDROP=$($actual.Length), WinForms=$($legacy[0].Length)"
-    if ($actual -ne $expected) { throw "CF_HDROP did not preserve the complete UNC path to $leaf" }
+    if ($actual -ne $expected) { Record-CheckFailure "CF_HDROP did not preserve the complete UNC path to $leaf" }
 }
 if ([IO.File]::Exists("$unc\alpha.txt")) {
+    $beforeUNC = $checkFailures.Count
     Open-TestFolder $unc
     Start-Sleep -Milliseconds 1200
     Send-Key '{HOME}'
@@ -114,7 +117,9 @@ if ([IO.File]::Exists("$unc\alpha.txt")) {
     Send-Key '{END}'
     Assert-UncSelection 'beta.txt'
     Save-Window '48-loopback'
-    Write-Host "SMB localhost: $($unc.Length) character UNC, external change and F5 verified"
+    if ($checkFailures.Count -eq $beforeUNC) {
+        Write-Host "SMB localhost: $($unc.Length) character UNC, external change and F5 verified"
+    }
 } else { Write-Warning 'SMB localhost not available; UNC acceptance not claimed' }
 
 # Return to a local folder. Only this one file is exposed to Explorer.

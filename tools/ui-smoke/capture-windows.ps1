@@ -68,6 +68,40 @@ $start.Environment['LOCALAPPDATA'] = $sample
 if ($ProfileDirectory -eq 'Papka-Test' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
     $start.Environment['PAPKA_UI_TRACE'] = '1'
 }
+# Keep independent evidence when a pixel comparison fails. Safety and
+# navigation preconditions (focus, coordinates, selected files) stay fatal.
+$checkFailures = [Collections.Generic.List[string]]::new()
+function Record-CheckFailure([string]$message) {
+    $checkFailures.Add($message)
+    Write-Warning $message
+}
+function Assert-TabCloseFrame($held, $away, [int]$closeX) {
+    # The surviving RD tab may display its OWN tooltip or no tooltip at
+    # all. At 96 DPI the RD path (~500 px) fits to the right of the mouse;
+    # the closed deep path (~680 px) wraps to the left over the sidebar.
+    $changed = 0
+    for ($x = 568; $x -le 650; $x += 2) {
+        for ($y = 68; $y -le 88; $y += 2) {
+            if ($held.GetPixel($x,$y).ToArgb() -ne $away.GetPixel($x,$y).ToArgb()) { $changed++ }
+        }
+    }
+    $first = -1
+    $width = 0
+    for ($x = 8; $x -lt $held.Width - 8; $x += 4) {
+        $column = 0
+        for ($y = 68; $y -le 88; $y += 4) {
+            if ($held.GetPixel($x,$y).ToArgb() -ne $away.GetPixel($x,$y).ToArgb()) { $column++ }
+        }
+        if ($column -ge 4) {
+            if ($first -eq -1) { $first = $x }
+            $width += 4
+        }
+    }
+    Write-Host "Tab close: changed samples $changed/462, tooltip x=$first width=$width"
+    $absent = $changed -le 100 -and $width -le 8
+    $current = $changed -gt 400 -and $first -ge $closeX -and $first -le $closeX+24 -and $width -ge 448 -and $width -le 556
+    if (!$absent -and !$current) { Record-CheckFailure "Unexpected or stale tab tooltip: x=$first width=$width" }
+}
 $app = [Diagnostics.Process]::Start($start)
 try {
     $deadline = (Get-Date).AddSeconds(45)
@@ -478,7 +512,7 @@ else:
                             if ($a.GetPixel($x,$y).ToArgb() -ne $b.GetPixel($x,$y).ToArgb()) { $changed++ }
                         }
                     }
-                    if ($changed -lt 150) { throw "No visible transition from $before to $after ($changed samples)" }
+                    if ($changed -lt 150) { Record-CheckFailure "No visible transition from $before to $after ($changed samples)" }
                 } finally { $a.Dispose(); $b.Dispose() }
             }
             Assert-MenuChange '25a-before-keys' '26a-menu-closed'
@@ -673,7 +707,7 @@ else:
                     }
                     $visible = [Math]::Max($visible,$accent)
                 }
-                if ($visible -lt 72) { throw "Active tab clipped, only $visible px visible" }
+                if ($visible -lt 72) { Record-CheckFailure "Active tab clipped, only $visible px visible" }
                 # Locate a solid horizontal run inside a grey folder glyph.
                 # After a reveal, the old fixed x may fall between two tabs.
                 $tabX = 0
@@ -737,16 +771,8 @@ else:
             Save-Window '35b-pointer-away'
             $held = [Drawing.Bitmap]::new((Join-Path $out '35-tab-remaining.png'))
             $away = [Drawing.Bitmap]::new((Join-Path $out '35b-pointer-away.png'))
-            try {
-                $changed = 0
-                for ($x = 568; $x -le 650; $x += 2) {
-                    for ($y = 68; $y -le 88; $y += 2) {
-                        if ($held.GetPixel($x,$y).ToArgb() -ne $away.GetPixel($x,$y).ToArgb()) { $changed++ }
-                    }
-                }
-                Write-Host "Tab close: changed breadcrumb samples $changed/462"
-                if ($changed -gt 100) { throw 'A closed tab still covers the RD breadcrumb' }
-            } finally { $held.Dispose(); $away.Dispose() }
+            try { Assert-TabCloseFrame $held $away $closeX }
+            finally { $held.Dispose(); $away.Dispose() }
             # Synthetic AC1032 preview section, not an editable CAD model.
             # Solid teal background and white strokes let the check detect
             # an actual decoded picture instead of an error message.
@@ -786,7 +812,7 @@ else:
                         if ($color.R -lt 40 -and $color.G -gt 125 -and $color.B -gt 120) { $hits++ }
                     }
                 }
-                if ($hits -lt 100) { throw "Embedded DWG preview missing ($hits samples)" }
+                if ($hits -lt 100) { Record-CheckFailure "Embedded DWG preview missing ($hits samples)" }
             } finally { $shot.Dispose() }
             Send-Key '{ESC}'
             # Actual operations in a disposable, sorted folder. The watcher
@@ -1026,7 +1052,7 @@ else:
                 }
             }
             Write-Host "Empty XLSX tile: $green green samples"
-            if ($green -lt 25) { throw 'The empty workbook tile lost its sheet icon' }
+            if ($green -lt 25) { Record-CheckFailure 'The empty workbook tile lost its sheet icon' }
         } finally { $tiles.Dispose() }
         Click-At 62 504
         Assert-Project 'Beta' 1 0
@@ -1057,6 +1083,7 @@ else:
         Save-Frame '46-no-motion-up' 1
         . (Join-Path $PSScriptRoot 'windows-integrations.ps1')
     }
+    if ($checkFailures.Count) { throw ($checkFailures -join '; ') }
 } catch {
     if ($ProfileDirectory -eq 'Papka-Test' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
         try { Read-Trace | Select-Object -Last 14 | Write-Host } catch { }
