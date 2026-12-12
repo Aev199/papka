@@ -27,6 +27,9 @@ $start = [Diagnostics.ProcessStartInfo]::new((Resolve-Path $Executable).Path)
 $start.UseShellExecute = $false
 $start.Environment['USERPROFILE'] = $folder
 $start.Environment['LOCALAPPDATA'] = $sample
+if ($ProfileDirectory -eq 'Papka-Test' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+    $start.Environment['PAPKA_UI_TRACE'] = '1'
+}
 $app = [Diagnostics.Process]::Start($start)
 try {
     $deadline = (Get-Date).AddSeconds(45)
@@ -64,6 +67,9 @@ with sqlite3.connect(db, uri=True) as conn:
         if ($panes -ne $expectedPanes) { throw "Expected $expectedPanes panes, session contains $panes" }
 
         Start-Sleep -Seconds 1
+        Save-Window $name
+    }
+    function Save-Window([string]$name) {
         Assert-Focus
         $rect = [PapkaWindow+Rect]::new()
         if (![PapkaWindow]::GetWindowRect($window,[ref]$rect)) { throw 'Cannot locate Papka window' }
@@ -235,16 +241,175 @@ else:
                 Mouse-Event ($button * 2)
                 Start-Sleep -Milliseconds 500
             }
+            function Switch-Window {
+                Assert-Focus
+                $other = [Windows.Forms.Form]::new()
+                try {
+                    $other.Text = 'Papka focus test'
+                    $other.StartPosition = 'CenterScreen'
+                    $other.Show()
+                    $other.Activate()
+                    [void][PapkaWindow]::SetForegroundWindow($other.Handle)
+                    [Windows.Forms.Application]::DoEvents()
+                    Start-Sleep -Milliseconds 500
+                    if ([PapkaWindow]::GetForegroundWindow() -ne $other.Handle) {
+                        throw 'Test window could not take foreground focus'
+                    }
+                    [void][PapkaWindow]::SetForegroundWindow($window)
+                } finally {
+                    $other.Close()
+                    $other.Dispose()
+                }
+                Start-Sleep -Milliseconds 600
+                Assert-Focus
+            }
+            # Read only complete numeric records from the isolated GUI process.
+            # Event 0 counts Explorer::render, 1 is sampled before key dispatch.
+            $trace = Join-Path $sample 'Papka-Test/ui-frames.csv'
+            function Read-Trace {
+                # The process keeps its writer open throughout the run.
+                $stream = [IO.File]::Open($trace, 'Open', 'Read', 'ReadWrite')
+                $reader = [IO.StreamReader]::new($stream)
+                try { $reader.ReadToEnd().Split("`n", [StringSplitOptions]::RemoveEmptyEntries) }
+                finally { $reader.Dispose() }
+            }
+            function Trace-Count { @(Read-Trace).Count }
+            function Trace-Since([int]$first) {
+                $lines = @(Read-Trace)
+                if ($lines.Length -gt $first) {
+                    $lines[$first..($lines.Length - 1)] | Where-Object { $_ -match '^\d+(,-?\d+){10}$' } |
+                        ConvertFrom-Csv -Header ms,key,view,morph,glide,y,edge,effects,icons,reflow,menu
+                }
+            }
+            function Assert-Idle([string]$label) {
+                Assert-Focus
+                Start-Sleep -Milliseconds 3000
+                $first = Trace-Count
+                Start-Sleep -Milliseconds 1600
+                $idle = @(Trace-Since $first | Where-Object key -eq '0')
+                Write-Host "$label idle renders in 1600 ms: $($idle.Count)"
+                if ($idle.Count -gt 4) { throw "$label kept repainting while idle" }
+                # Prove both process and probe are still live.
+                $first = Trace-Count
+                Send-Key '{HOME}'
+                if (!(Trace-Since $first | Where-Object key -eq '0')) { throw 'No fresh render after Home' }
+            }
+            function Assert-MenuDepth([int]$expected) {
+                $last = Trace-Since ([Math]::Max(0,(Trace-Count) - 10)) | Where-Object key -eq '0' | Select-Object -Last 1
+                if (!$last -or [int]$last.menu -ne $expected) { throw "Expected menu depth $expected, got $($last.menu)" }
+            }
+            function Test-Modes([bool]$animated) {
+                Send-Key '^1'
+                Send-Key '{HOME}'
+                Assert-Names @('row-00001.txt')
+                $first = Trace-Count
+                Assert-Focus
+                [Windows.Forms.SendKeys]::SendWait('^3')
+                Start-Sleep -Milliseconds 50
+                Send-Key '{RIGHT}'
+                Assert-Names @('row-00002.txt')
+                $rows = @(Trace-Since $first)
+                $tile = @($rows | Where-Object { $_.view -eq '2' -and $_.key -eq '0' })
+                if (!$tile.Count -or [int]$tile[0].effects -ne [int]$animated) { throw 'No thumbnail render in requested configuration' }
+                if ($animated -and !($rows | Where-Object { $_.key -eq '1' -and $_.morph -eq '1' })) {
+                    throw 'Right was not delivered during the morph'
+                }
+                if ($tile[-1].morph -ne '0') { throw 'Morph survived selection input' }
+                $command = $rows | Where-Object key -eq '1' | Select-Object -First 1
+                $arrow = $rows | Where-Object { $_.key -eq '1' -and $_.view -eq '2' } | Select-Object -First 1
+                Write-Host "Tiles effects=$animated, first render +$([int]$tile[0].ms - [int]$command.ms) ms, next input +$([int]$arrow.ms - [int]$command.ms) ms"
+                Send-Key '^2'
+                Assert-Names @('row-00002.txt')
+                Send-Key '^1'
+                Send-Key '+{DOWN}'
+                Assert-Names @('row-00002.txt','row-00003.txt')
+                Send-Key '{F5}'
+                Start-Sleep -Seconds 1
+                Assert-Names @('row-00002.txt','row-00003.txt')
+                $frames = @(Trace-Since $first | Where-Object key -eq '0')
+                foreach ($mode in '0','1','2') {
+                    if (!($frames | Where-Object view -eq $mode)) { throw "Mode $mode never rendered" }
+                }
+                if (!$animated -and ($frames | Where-Object { $_.morph -eq '1' -or $_.glide -eq '1' -or $_.reflow -eq '1' })) {
+                    throw 'Animations were not disabled'
+                }
+                Assert-Focus
+                [Windows.Forms.SendKeys]::SendWait('^3^2^1{END}')
+                Start-Sleep -Milliseconds 600
+                Assert-Names @('row-10000.txt')
+                Send-Key '{HOME}'
+            }
+            function Test-Edge([bool]$tiles) {
+                if ($tiles) { Send-Key '^3' } else { Send-Key '^1' }
+                Send-Key '{HOME}'
+                $top = if ($tiles) { 110 } else { 135 }
+                $first = Trace-Count
+                Point-At 293 165
+                try {
+                    Mouse-Event 2
+                    Start-Sleep -Milliseconds 100
+                    Point-At 320 165
+                    # Start at the blocked top and leave it without releasing.
+                    Point-At 325 $top
+                    Start-Sleep -Milliseconds 250
+                    Point-At 330 679
+                    Point-At 336 679
+                    Start-Sleep -Milliseconds 850
+                    Point-At 330 350
+                    $down = Trace-Count
+                    Point-At 330 $top
+                    Point-At 335 $top
+                    Start-Sleep -Milliseconds 1400
+                    Point-At 330 350
+                    $up = Trace-Count
+                    Point-At 330 679
+                    Point-At 340 679
+                    Start-Sleep -Milliseconds 850
+                    Assert-Focus
+                    [Windows.Forms.SendKeys]::SendWait('{ESC}')
+                    Start-Sleep -Milliseconds 140
+                } finally { Mouse-Event 4 }
+                Start-Sleep -Milliseconds 500
+                $descend = @(Trace-Since $first | Select-Object -First ($down - $first) | Where-Object edge -eq '1')
+                $ascend = @(Trace-Since $down | Select-Object -First ($up - $down) | Where-Object edge -eq '1')
+                $restart = @(Trace-Since $up | Where-Object edge -eq '1')
+                if (!$descend.Count -or !$ascend.Count -or !$restart.Count) { throw "Missing drag direction in tiles=$tiles" }
+                $low = [int]$descend[-1].y
+                $high = [int]$ascend[-1].y
+                $again = [int]$restart[-1].y
+                Write-Host "Drag tiles=$tiles, y: $low -> $high -> $again"
+                if ($low -lt 80 -or $high -ge $low -or $again -le $high) { throw "Drag failed to reverse or restart in tiles=$tiles" }
+                $stop = Trace-Count
+                Start-Sleep -Milliseconds 450
+                if (Trace-Since $stop | Where-Object edge -eq '1') { throw 'Esc did not stop drag scrolling' }
+                if ($tiles) { Save-Frame '38-tile-drag' 1 } else { Save-Frame '37-list-drag' 1 }
+                # Stay clear of the six-pixel inter-row gap at an arbitrary offset.
+                $clickY = if ($tiles -and (($again + 59) % 154) -gt 135) { 211 } else { 169 }
+                Click-At 294 $clickY
+                $pointed = @(Copy-Selection)
+                if ($pointed.Count -ne 1 -or [IO.Path]::GetFileName($pointed[0]) -notmatch '^row-(\d+)\.txt$' -or [int]$Matches[1] -le 2) {
+                    throw "Unexpected row at final offset: $pointed"
+                }
+                Write-Host "After reversed drag: $([IO.Path]::GetFileName($pointed[0]))"
+                Send-Key '{HOME}'
+            }
             # With a fresh profile the second enabled folder action is Create.
             Click-At 330 370 8
             Save-Frame '25a-before-keys' 1
             Send-Key '{HOME}'
             Send-Key '{DOWN}'
             Send-Key '{RIGHT}'
+            Assert-MenuDepth 2
+            Switch-Window
+            Assert-MenuDepth 2
+            Send-Key '{END}'
+            Send-Key '{HOME}'
             Save-Frame '25-create-submenu' 1
             Send-Key '{ESC}'
+            Assert-MenuDepth 1
             Save-Frame '26-parent-menu' 1
             Send-Key '{ESC}'
+            Assert-MenuDepth 0
             Save-Frame '26a-menu-closed' 1
             # Check substantial changes in the empty list area. A leaked
             # keystroke could move the row selection and leave no menu at all.
@@ -292,6 +457,23 @@ else:
                 throw "Stationary drag did not scroll: $atEdge"
             }
             Write-Host "Top row after drag: $([IO.Path]::GetFileName($atEdge[0]))"
+            Point-At 455 355
+            Test-Modes $true
+            $wheel = Trace-Count
+            [PapkaWindow]::mouse_event(2048,0,0,-720,[UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 65
+            Send-Key '{END}'
+            Assert-Names @('row-10000.txt')
+            $wheelRows = @(Trace-Since $wheel)
+            if (!($wheelRows | Where-Object { $_.key -eq '1' -and $_.glide -eq '1' })) { throw 'End missed the wheel glide' }
+            if ($wheelRows[-1].glide -ne '0' -or [int]$wheelRows[-1].y -lt 200000) { throw 'End did not override the glide' }
+            Save-Frame '39-wheel-end' 1
+            Test-Edge $false
+            Test-Edge $true
+            Point-At 460 389
+            Assert-Idle 'Tiles 10000'
+            Send-Key '^1'
+            Assert-Idle 'List 10000'
             Open-TestFolder $folder
             # Pin via the command palette, check the tab count and
             # ensure Ctrl+W cannot remove a pinned tab when another exists.
@@ -335,28 +517,6 @@ else:
             Send-Key '{UP}'
             Send-Key '{UP}'
             Assert-Names @($dwg)
-            function Switch-Window {
-                Assert-Focus
-                $other = [Windows.Forms.Form]::new()
-                try {
-                    $other.Text = 'Papka focus test'
-                    $other.StartPosition = 'CenterScreen'
-                    $other.Show()
-                    $other.Activate()
-                    [void][PapkaWindow]::SetForegroundWindow($other.Handle)
-                    [Windows.Forms.Application]::DoEvents()
-                    Start-Sleep -Milliseconds 500
-                    if ([PapkaWindow]::GetForegroundWindow() -ne $other.Handle) {
-                        throw 'Test window could not take foreground focus'
-                    }
-                    [void][PapkaWindow]::SetForegroundWindow($window)
-                } finally {
-                    $other.Close()
-                    $other.Dispose()
-                }
-                Start-Sleep -Milliseconds 600
-                Assert-Focus
-            }
             Point-At 490 380
             Send-Key '{F2}'
             Send-Key '^a'
@@ -555,6 +715,42 @@ else:
                 if ($hits -lt 100) { throw "Embedded DWG preview missing ($hits samples)" }
             } finally { $shot.Dispose() }
             Send-Key '{ESC}'
+            # Actual operations in a disposable, sorted folder. The watcher
+            # may supply another listing, but must not restart the same move.
+            Send-Key '^n'
+            Send-Key '^a'
+            Send-Key 'zzz.txt'
+            Send-Key '{ENTER}'
+            Start-Sleep -Seconds 2
+            Assert-Names @('zzz.txt')
+            if (!(Test-Path (Join-Path $wide 'zzz.txt'))) { throw 'Create failed' }
+            Send-Key '{F2}'
+            Send-Key '^a'
+            Send-Key 'aaa.txt'
+            $beforeRename = Trace-Count
+            Send-Key '{ENTER}'
+            Start-Sleep -Seconds 2
+            Assert-Names @('aaa.txt')
+            if (!(Test-Path (Join-Path $wide 'aaa.txt')) -or (Test-Path (Join-Path $wide 'zzz.txt'))) { throw 'Rename failed' }
+            $moved = $false
+            $moves = 0
+            foreach ($r in (Trace-Since $beforeRename | Where-Object key -eq '0')) {
+                if (!$moved -and $r.reflow -eq '1') { $moves++ }
+                $moved = $r.reflow -eq '1'
+            }
+            Write-Host "Rename reflows: $moves"
+            if ($moves -ne 1 -or $moved) { throw 'Expected exactly one completed relocation' }
+            Save-Frame '40-rename-sorted' 1
+            Send-Key '+{DOWN}'
+            Assert-Names @('aaa.txt','Preview.dwg')
+            Send-Key '{HOME}'
+            Assert-Names @('aaa.txt')
+            Send-Key '{DELETE}'
+            Send-Key '{ENTER}'
+            Start-Sleep -Seconds 2
+            if ((Test-Path (Join-Path $wide 'aaa.txt')) -or !(Test-Path $drawing)) { throw 'Unexpected delete target' }
+            Assert-Names @('Preview.dwg')
+            Save-Frame '41-delete-neighbour' 1
             Open-TestFolder $folder
         }
     }
@@ -665,4 +861,117 @@ else:
     }
     Send-Key '{F11}'
     Save-Frame '14-final' 4
+    if ($ProfileDirectory -eq 'Papka-Test' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+        Point-At 510 310
+        Assert-Idle 'Four panes'
+        # Use the exact same binary, with a separate blank test profile. The
+        # app reads the two settings on startup through its usual SQLite path.
+        $app.Kill()
+        $app.WaitForExit()
+        $app.Dispose()
+        $sample = Join-Path $env:RUNNER_TEMP ('Papka-NoMotion-' + [guid]::NewGuid())
+        $data = New-Item -ItemType Directory -Force (Join-Path $sample 'Papka-Test')
+        $db = Join-Path $data.FullName 'workspaces.sqlite3'
+        $trace = Join-Path $data.FullName 'ui-frames.csv'
+        $seed = @'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE app_values(name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    db.executemany("INSERT INTO app_values VALUES (?, '0')", [('animations',), ('system_icons',)])
+    db.execute("CREATE TABLE app_flags(name TEXT PRIMARY KEY)")
+    db.execute("INSERT INTO app_flags VALUES ('tour_seen')")
+'@
+        python -c $seed $db
+        if ($LASTEXITCODE -ne 0) { throw 'Could not initialize isolated reduced-motion profile' }
+        $start.Environment['LOCALAPPDATA'] = $sample
+        $app = [Diagnostics.Process]::Start($start)
+        $deadline = (Get-Date).AddSeconds(45)
+        do {
+            Start-Sleep -Milliseconds 250
+            $app.Refresh()
+            if ($app.HasExited) { throw 'Papka exited in the second profile' }
+            $window = $app.MainWindowHandle
+        } until ($window -ne [IntPtr]::Zero -or (Get-Date) -gt $deadline)
+        if ($window -eq [IntPtr]::Zero) { throw 'No reduced-motion window' }
+        [void][PapkaWindow]::ShowWindow($window, 3)
+        [void][PapkaWindow]::SetForegroundWindow($window)
+        Start-Sleep -Seconds 3
+        Send-Key '^1'
+        Send-Key '{END}'
+        Assert-Names @('Узел крепления.pdf')
+        Save-Frame '42-no-motion-icons' 1
+        $off = Trace-Since 0 | Select-Object -Last 1
+        if (!$off -or $off.effects -ne '0' -or $off.icons -ne '0') { throw 'Preferences ignored' }
+        # Stable sidebar geometry before any navigation or recent folders.
+        function Assert-Project([string]$name, [int]$tabs, [int]$mode) {
+            $query = @'
+import pathlib, sqlite3, sys, time
+uri = pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
+for _ in range(20):
+    with sqlite3.connect(uri, uri=True) as db:
+        project = db.execute("SELECT project FROM pane_projects WHERE workspace_name='Default'").fetchone()
+        active = db.execute("SELECT active_tab FROM workspace_groups WHERE workspace_name='Default'").fetchone()
+        tabs = db.execute("SELECT pinned,view_mode FROM workspace_tabs WHERE workspace_name='Default' ORDER BY position").fetchall()
+    if ((project or ('-',))[0] == sys.argv[2] and len(tabs) == int(sys.argv[3]) and active == (len(tabs)-1,)
+        and tabs[0][0] == 1 and tabs[-1][1] == int(sys.argv[4])):
+        break
+    time.sleep(.35)
+else:
+    sys.exit(f"Unexpected project, active tab or pin: {project}, {active}, {tabs}")
+'@
+            python -c $query $db $name $tabs $mode
+            if ($LASTEXITCODE -ne 0) { throw "Project mismatch: $name" }
+        }
+        function New-TestProject([string]$name) {
+            Click-At 195 448
+            Send-Key '^a'
+            Send-Key $name
+            Send-Key '{ENTER}'
+        }
+        Toggle-Pin
+        New-TestProject 'Alpha'
+        Assert-Project 'Alpha' 1 0
+        Send-Key '^t'
+        Send-Key '^3'
+        New-TestProject 'Beta'
+        Assert-Project 'Beta' 2 2
+        Send-Key '^w'
+        Assert-Project 'Beta' 1 0
+        Click-At 62 475
+        Assert-Project 'Alpha' 2 2
+        Save-Frame '43-project-alpha' 1
+        Click-At 62 504
+        Assert-Project 'Beta' 1 0
+        Save-Frame '44-project-beta' 1
+        # Locate the project close button relative to the first tab line.
+        $strip = [Drawing.Bitmap]::new((Join-Path $out '44-project-beta.png'))
+        try {
+            $projectX = 0
+            foreach ($x in 240..460) {
+                $pixel = $strip.GetPixel($x,33)
+                if ($pixel.B -gt 200 -and $pixel.B -gt $pixel.R + 70) { $projectX = $x - 26; break }
+            }
+            if ($projectX -lt 250) { throw 'Project close button not located' }
+        } finally { $strip.Dispose() }
+        Click-At $projectX 49
+        Assert-Project '-' 1 0
+        Assert-Names @('Узел крепления.pdf')
+        Save-Frame '45-project-return' 1
+        Toggle-Pin
+        Open-TestFolder $large
+        Start-Sleep -Seconds 2
+        Test-Modes $false
+        Assert-Idle 'List without effects'
+        Open-TestFolder $deep
+        Send-Key '{BACKSPACE 7}'
+        Assert-Folder $folder
+        Assert-Names @('focus-a')
+        Save-Frame '46-no-motion-up' 1
+    }
+} catch {
+    if ($ProfileDirectory -eq 'Papka-Test' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+        try { Read-Trace | Select-Object -Last 14 | Write-Host } catch { }
+        try { Save-Window 'failure' } catch { }
+    }
+    throw
 } finally { if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }; $app.Dispose() }
