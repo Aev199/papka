@@ -23,6 +23,7 @@ pub(super) fn check_pane_chrome(cx:&mut App) {
             }).unwrap();
             let entity = explorer.unwrap();
             cx.update_window(handle.into(),|_,win,cx| {
+                check_disclosures(win,cx,&entity);
                 let first = entity.read(cx).active_side();
                 let single = entity.read(cx).pane_chrome(first);
                 assert_eq!(single.header,theme::themed(theme::SURFACE));
@@ -66,4 +67,29 @@ pub(super) fn check_pane_chrome(cx:&mut App) {
             }).unwrap();
         }
     }
+}
+
+/// The disclosure rail must not move under the add button as the eye or
+/// pointer travels down the sidebar. Keep the established command target.
+fn check_disclosures(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
+    draw(win,cx);
+    let keys = ["Места","Избранное","Проекты","Диски"];
+    let rail = keys.map(|key|rect(key).center().x);
+    let plus = rect("save-workspace");
+    println!("sidebar turns={rail:?} plus={:?}",plus.center().x);
+    assert_eq!(rail,[px(24.);4]);
+    assert!(RECTS.with_borrow(|r| r["section-label"].iter().all(|text|
+        text.left()==px(40.) && text.size.width>=px(110.))));
+    assert!(plus.contains(&gpui::point(px(195.),plus.center().y)));
+    assert_eq!(plus.center().x,rect("favorite-add").center().x);
+    for key in ["Избранное","Проекты"] {
+        let before = rect(key);
+        click(key,win,cx);
+        assert!(entity.read(cx).collapsed.contains(key));
+        assert_eq!(rect(key),before);
+        assert!(!entity.read(cx).saving_workspace);
+        click(key,win,cx);
+        assert!(!entity.read(cx).collapsed.contains(key));
+    }
+    assert_eq!(rect("save-workspace"),plus);
 }

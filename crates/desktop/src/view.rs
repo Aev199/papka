@@ -1435,9 +1435,12 @@ impl Explorer {
             .rounded_sm().cursor_pointer().group("section")
             .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).font_weight(gpui::FontWeight::SEMIBOLD)
             .hover(|style| style.text_color(rgb(TEXT)))
-            .child(div().flex_1().child(key))
-            .child(crate::disclosure_motion::chevron(SharedString::from(format!("section-turn-{key}")).into(), !folded,
-                svg().path("fm/chevron-right.svg").size(px(12.)).text_color(rgb(TEXT_DIM))))
+            // Align turns with place icons and labels with place names.
+            // The optional + stays in its own, stable command column.
+            .child(chrome_control(key).relative().flex_none().size(px(ui::STATUS_BUTTON_SIZE)).flex().items_center().justify_center()
+                .child(crate::disclosure_motion::chevron(SharedString::from(format!("section-turn-{key}")).into(), !folded,
+                    svg().path("fm/chevron-right.svg").size(px(12.)).text_color(rgb(TEXT_DIM)))))
+            .child(chrome_control("section-label").relative().flex_1().min_w_0().truncate().child(key))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_section(key, cx)))
     }
 
