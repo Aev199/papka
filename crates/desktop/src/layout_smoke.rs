@@ -168,6 +168,35 @@ fn check_status(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, width
     }
     entity.update(cx, |ui,cx| { ui.filter_open = false; cx.notify(); });
     draw(win,cx);
+    // Windows frame 55: all three filters, a marked group, and actual
+    // Ctrl+C feedback. Also exercise the harder case with transfer controls.
+    let mut jobs = Default::default();
+    for copying in [false,true] {
+        entity.update(cx,|ui,_|std::mem::swap(&mut jobs,&mut ui.transfers));
+        win.focus(&entity.read(cx).focus_handle.clone(),cx);
+        draw(win,cx);
+        let keys = ["quick-filter-chip","kind-filter-clear","label-filter-clear","status-count",
+            "status-selection","status-message","status-indicators","bar-new-folder"];
+        let baseline = keys.map(rect);
+        send_key(win,cx,"ctrl-c");
+        assert_eq!(clipboard::read_files().unwrap().unwrap().paths.len(),3);
+        let label = entity.read(cx).status.clone();
+        assert!(label.contains("буфер") && label.ends_with(": 3"),"{label}");
+        let run = gpui::TextRun {len:label.len(),font:win.text_style().font(),color:gpui::black(),
+            background_color:None,underline:None,strikethrough:None,letter_spacing:None};
+        let needed = win.text_system().shape_line(label.into(),px(ui_tokens::SECONDARY_TEXT),&[run],None).width;
+        let notice = rect("status-message");
+        let selected = rect("status-selection");
+        println!("notice {width} copying={copying} bytes={:?} message={:?}/{needed:?} indicators={:?}",
+            selected.size.width,notice.size.width,rect("status-indicators").size.width);
+        assert!(notice.size.width+px(1.) >= needed, "clipboard notice is clipped");
+        assert!(notice.left()-selected.right() >= px(8.));
+        assert_eq!(keys.map(rect),baseline);
+        if copying { assert_eq!(rect("cancel-copy"),before[8]); }
+        entity.update(cx,|ui,_|ui.status.clear());
+        draw(win,cx);
+        assert_eq!(keys.map(rect),baseline);
+    }
     let mut clear = ["quick-filter-chip", "kind-filter-clear", "label-filter-clear"];
     if light { clear.reverse(); }
     for (i, &key) in clear.iter().enumerate() {

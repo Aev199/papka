@@ -3512,7 +3512,12 @@ impl Explorer {
             .when(separate_count, |bar| bar.child(chrome_control("status-divider")
                 .relative().flex_none().w(px(1.)).h(px(12.)).mx(px(layout.divider_margin()))
                 .when(detail, |line| line.bg(rgb(BORDER_STRONG)))))
-            .when_some(selection, |this, text| this.child(chrome_control("status-selection").flex_1().min_w_0()
+            // A group has a short byte total, not a long file name. Give
+            // it its natural width and a fixed reading gap so a notice can
+            // use the rest without shifting the controls when it clears.
+            .when_some(selection, |this, text| this.child(chrome_control("status-selection").min_w_0()
+                .when(multi,|label|label.flex_none().mr(px(8.-layout.gap)))
+                .when(!multi,|label|label.flex_1())
                 .max_w(px(ui::status_selection_width(width))).truncate().text_color(rgb(TEXT)).child(text.clone())
                 .tooltip(move|window,cx|Tooltip::new(text.clone()).build(window,cx))))
             .child({
@@ -3530,7 +3535,8 @@ impl Explorer {
             if watching { details.push("Наблюдение".to_owned()); }
             if let Some(summary) = &lab { details.push(format!("{summary} · Motion Lab: интервалы render и построение UI, не FPS. Нажмите для сброса.")); }
             let tip = details.join(" · ");
-            bar = bar.child(chrome_control("status-indicators").flex().flex_1().items_center().gap_1().min_w_0().max_w(px(layout.indicators)).overflow_hidden()
+            bar = bar.child(chrome_control("status-indicators").flex().when(!multi,|lane|lane.flex_1())
+                .items_center().gap_1().min_w_0().max_w(px(layout.indicators)).overflow_hidden()
                 .when(staged != 0, |row| row.child(small_icon("fm/inbox.svg", ACCENT))
                     .child(div().min_w_0().truncate().child(staged.to_string())))
                 .when(watching, |row| row.child(small_icon("fm/eye-watch.svg", SUCCESS)))

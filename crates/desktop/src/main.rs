@@ -1071,7 +1071,7 @@ impl Explorer {
         let copied = result.is_ok() && !cut;
         self.status = match result {
             Ok(()) if cut => format!("Вырезано: {} — вставьте в папке назначения (Ctrl+V)", paths.len()),
-            Ok(()) => format!("Скопировано в буфер: {}", paths.len()),
+            Ok(()) => format!("В буфере: {}", paths.len()),
             Err(error) => format!("Буфер обмена недоступен: {error}"),
         };
         self.clipboard_notice = self.clipboard_notice.wrapping_add(1);
