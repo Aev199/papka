@@ -571,6 +571,12 @@ mod tests {
         assert_eq!(store.project_identity(project).unwrap(),identity);
     }
 
+    // Windows TEMP may use an 8.3 alias (RUNNER~1); the workspace stores
+    // a canonical directory. Compare the entire normalized path, not a suffix.
+    fn expected_workspace_path(path: &Path) -> PathBuf {
+        crate::path_utils::normalize_extended_path(&fs::canonicalize(path).unwrap())
+    }
+
     #[test]
     fn deleting_a_project_commits_or_rolls_back_the_return_session_with_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -597,15 +603,15 @@ mod tests {
         assert!(error.to_string().contains("failure at last step"));
         let saved = store.load_session().unwrap().unwrap();
         assert_eq!(saved.project_group(name),Some(group));
-        assert_eq!(saved.active_pane().path,folder);
-        assert_eq!(store.load_project(name).unwrap().unwrap().active_pane().path,folder);
+        assert_eq!(saved.active_pane().path,expected_workspace_path(&folder));
+        assert_eq!(store.load_project(name).unwrap().unwrap().active_pane().path,expected_workspace_path(&folder));
         assert_eq!(store.value(&card).unwrap().as_deref(),Some("notes"));
         assert_eq!(store.project_identity(name).unwrap(),id);
 
         conn.execute_batch("DROP TRIGGER blocked").unwrap();
         store.delete_project(name,&id.0,Some(&window)).unwrap();
         let saved = store.load_session().unwrap().unwrap();
-        assert_eq!(saved.active_pane().path,dir.path());
+        assert_eq!(saved.active_pane().path,expected_workspace_path(dir.path()));
         assert!(saved.project_group(name).is_none());
         assert!(store.load_project(name).unwrap().is_none());
         assert!(store.value(&card).unwrap().is_none());
@@ -633,7 +639,7 @@ mod tests {
         let result = store.create_project_session(&next,outgoing.as_slice());
         assert_eq!(result.unwrap_err().kind(),io::ErrorKind::AlreadyExists);
         assert_eq!(other.project_identity("Новый").unwrap(),id);
-        assert_eq!(other.load_project("Новый").unwrap().unwrap().active_pane().path,folder);
+        assert_eq!(other.load_project("Новый").unwrap().unwrap().active_pane().path,expected_workspace_path(&folder));
         assert_eq!(other.load_project("Текущий").unwrap().unwrap().tab_count(),1);
         assert_eq!(other.load_session().unwrap().unwrap().project_group("Текущий"),Some(side));
         let outgoing = window.start_project(side,"Другое имя").unwrap();
