@@ -102,7 +102,9 @@ pub(super) fn check_reopen_visit(win: &mut Window, cx: &mut App, entity: &Entity
 // them. A plain right press should not navigate until the original row is
 // known to still exist in this pane.
 pub(super) fn check_entry_release(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,root:&Path) {
-    let (folder,[first,_,last]) = drawings(root,"right-release");
+    let (folder,[first,middle,last]) = drawings(root,"right-release");
+    let last_row = || RECTS.with_borrow(|r| r["list-entry-name"].iter()
+        .max_by(|a,b|a.bottom().partial_cmp(&b.bottom()).unwrap()).unwrap().center());
     let parked = root.join("outside.dwg");
     let refresh = |cx:&mut App| entity.update(cx,|ui,_| {
         let request = ui.dirs.begin(&folder,true).unwrap();
@@ -117,7 +119,7 @@ pub(super) fn check_entry_release(win:&mut Window,cx:&mut App,entity:&Entity<Exp
     for action in ["remove","filter","offline","keep"] {
         send_key(win,cx,"home");
         assert_eq!(entity.read(cx).selection(),[first.clone()]);
-        let position = RECTS.with_borrow(|r|r["list-entry-name"].iter().max_by(|a,b|a.bottom().partial_cmp(&b.bottom()).unwrap()).unwrap().center());
+        let position = last_row();
         win.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
             button:MouseButton::Right,position,click_count:1,..Default::default()
         }),cx);
@@ -151,6 +153,41 @@ pub(super) fn check_entry_release(win:&mut Window,cx:&mut App,entity:&Entity<Exp
             if action=="remove" { std::fs::rename(&parked,&last).unwrap(); refresh(cx); }
             else if action=="offline" { refresh(cx); }
             else { entity.update(cx,|ui,cx|ui.set_kind_filter(None,cx)); }
+            draw(win,cx);
+        }
+    }
+
+    // Once the menu is open it belongs to its original batch, never to
+    // the neighbour the list picks after an external rename. "Copy" uses
+    // the Linux process-local clipboard, not a Windows shell handler.
+    for changed in ["last","member","none"] {
+        send_key(win,cx,if changed=="member" {"ctrl-a"} else {"home"});
+        let position = last_row();
+        press_at(win,cx,MouseButton::Right,position);
+        entity.update(cx,|ui,_| {
+            let menu = ui.context_menu.as_mut().unwrap();
+            assert!(matches!(&menu.target,MenuTarget::Entry(path) if path==&last));
+            menu.keyboard.focused=Some("m-copy".into());
+        });
+        draw(win,cx);
+        clipboard::write_files(std::slice::from_ref(&folder),false).unwrap();
+        let moved = if changed=="member" {&first} else {&last};
+        if changed!="none" { std::fs::rename(moved,&parked).unwrap(); }
+        refresh(cx);
+        draw(win,cx);
+        if let Some(menu) = entity.read(cx).context_menu.as_ref() {
+            assert_eq!(menu.keyboard.selected().unwrap().key,"m-copy");
+            send_key(win,cx,"enter");
+        }
+        let files = clipboard::read_files().unwrap().unwrap();
+        if changed=="none" {
+            assert_eq!(files.paths,[last.clone()],"valid menu was dismissed");
+        } else {
+            assert_eq!(files.paths,[folder.clone()],"{changed}: old menu copied a different selection");
+            let expected = if changed=="member" {vec![middle.clone(),last.clone()]} else {vec![middle.clone()]};
+            assert_eq!(entity.read(cx).selection(),expected);
+            std::fs::rename(&parked,moved).unwrap();
+            refresh(cx);
             draw(win,cx);
         }
     }

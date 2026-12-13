@@ -718,9 +718,18 @@ impl Explorer {
         let Some(cursor) = self.selected.as_ref().filter(|p| p.parent() == Some(folder)) else { return };
         let was = position_of(&old, &before, cursor);
         let now = position_of(&listing, &order, cursor);
+        let original_marks = self.marked.len();
         if !self.marked.is_empty() {
             let visible: std::collections::HashSet<_> = order.iter().map(|&i| listing.entries[i].path.as_path()).collect();
             self.marked.retain(|path| visible.contains(path));
+        }
+        // Menu actions such as Copy read the live selection on dispatch.
+        // A disappearing row must not rebind them to the next file or a
+        // reduced batch. Preserve the menu across an unrelated refresh.
+        let retargeted = original_marks != self.marked.len() || (original_marks == 0 && now.is_none());
+        if retargeted && matches!(self.context_menu.as_ref().map(|menu| &menu.target),
+            Some(crate::MenuTarget::Entry(path)) if path.parent() == Some(folder)) {
+            self.context_menu = None;
         }
         if now.is_none() {
             // Keep a surviving mark, then the next row, or the last one if
