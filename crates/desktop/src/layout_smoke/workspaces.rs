@@ -280,6 +280,38 @@ pub(super) async fn check_card_visits(cx:&mut gpui::AsyncApp,handle:gpui::AnyWin
         assert!(ui.cards.shown_in(side));
         (side,other,ui.browser.tab_count())
     }));
+    cx.update_window(handle,|_,win,cx| {
+        draw(win,cx);
+        win.focus(&entity.read(cx).focus_handle.clone(),cx);
+        let before = entity.read(cx).pane_path(side);
+        send_key(win,cx,"ctrl-l");
+        let ui = entity.read(cx);
+        assert!(ui.cards.shown_in(side));
+        assert!(ui.address_editing.is_none(),"Ctrl+L activated the invisible address bar behind a project card");
+        assert!(!ui.address_input.focus_handle(cx).is_focused(win));
+        assert_eq!(ui.pane_path(side),before);
+        assert_eq!(ui.browser.tab_count(),count);
+        entity.update(cx,|ui,cx|ui.focus_group(other,cx));
+        draw(win,cx);
+        win.focus(&entity.read(cx).focus_handle.clone(),cx);
+        send_key(win,cx,"ctrl-l");
+        let ui = entity.read(cx);
+        assert_eq!(ui.address_editing,Some(other),"a card elsewhere must not suppress the visible address");
+        assert!(ui.address_input.focus_handle(cx).is_focused(win));
+        assert!(ui.cards.shown_in(side));
+        send_key(win,cx,"escape");
+        let ui=entity.read(cx);
+        assert!(ui.cards.shown_in(side),"Esc in a sibling's address dismissed the project card");
+        assert!(ui.address_editing.is_none() && ui.focus_handle.is_focused(win));
+        entity.update(cx,|ui,cx|ui.focus_group(side,cx));
+        draw(win,cx);
+        assert!(entity.read(cx).cards.shown_in(side));
+        send_key(win,cx,"escape");
+        assert!(!entity.read(cx).cards.shown_in(side),"Esc no longer closes the active card");
+        entity.update(cx,|ui,cx|ui.toggle_project_card(side,cx));
+        draw(win,cx);
+        assert!(entity.read(cx).cards.shown_in(side));
+    }).unwrap();
     let pending = cx.update(|cx|entity.update(cx,|ui,cx| {
         let task = ui.card_visit(file.clone(),cx).unwrap();
         ui.close_project_card(cx);

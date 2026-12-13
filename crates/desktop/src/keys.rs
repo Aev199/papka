@@ -1278,7 +1278,8 @@ impl Explorer {
             cx.notify();
             return;
         }
-        if self.dismiss_project_card(cx) {return;}
+        // A card in another pane must not consume Esc from this pane's editor.
+        if self.card_covers_list() && self.dismiss_project_card(cx) {return;}
         if std::mem::take(&mut self.about_open) {cx.notify();return;}
         if std::mem::take(&mut self.updates.dialog) {cx.notify();return;}
         if self.feed.editing.take().is_some() {
