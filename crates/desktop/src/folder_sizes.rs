@@ -27,6 +27,37 @@ pub(crate) struct FolderSizes {
 }
 
 impl FolderSizes {
+    pub(crate) fn selected_details(
+        &self,
+        listing: &filemanager_core::browser::Listing,
+        marked: &filemanager_core::marked::Marked,
+    ) -> Option<(usize,usize,String)> {
+        // The same measurements as the file list. Do not start a recursive
+        // walk just because the inspector is open, especially on a share.
+        let (mut files, mut folders) = (0,0);
+        let mut bytes = 0u64;
+        let mut complete = true;
+        for entry in listing.entries.iter().filter(|e| marked.contains(&e.path)) {
+            if entry.is_directory {
+                folders += 1;
+                if let Some(Some(size)) = self.known.get(&entry.path) {
+                    complete &= size.complete;
+                    bytes = bytes.checked_add(size.bytes)?;
+                } else {
+                    complete = false;
+                }
+            } else {
+                files += 1;
+                bytes = bytes.checked_add(entry.size)?;
+            }
+            if files + folders == marked.len() { break; }
+        }
+        if files + folders != marked.len() { return None; }
+        let size = filemanager_core::format::format_size(bytes);
+        let shown = if complete { size } else if bytes > 0 { format!("≥ {size}") } else { "—".into() };
+        Some((files,folders,shown))
+    }
+
     fn enqueue(&mut self, path: PathBuf, explicit: bool) {
         if explicit {
             self.requested.insert(path.clone());
@@ -191,6 +222,34 @@ impl Explorer {
 mod tests {
     use super::*;
     fn path(name: &str) -> PathBuf { PathBuf::from("root").join(name) }
+
+    #[test]
+    fn inspector_distinguishes_empty_files_from_uncounted_folders() {
+        use filemanager_core::browser::{Entry,Listing};
+        let entry = |name:&str,is_directory:bool,size:u64| Entry {
+            name:name.into(),path:path(name),is_directory,is_symlink:false,size,modified:None,hidden:false,
+        };
+        let listing = Listing { entries:vec![
+            entry("A",true,0), entry("B",true,0), entry("plan.dwg",false,7),
+            entry("x.txt",false,0), entry("y.txt",false,0),
+        ], truncated:false };
+        let pair=|a:&str,b:&str| vec![path(a),path(b)].into();
+        let mut state=FolderSizes::default();
+        let folders=pair("A","B");
+        assert_eq!(state.selected_details(&listing,&folders),Some((0,2,"—".into())));
+        assert_eq!(state.selected_details(&listing,&pair("x.txt","y.txt")),Some((2,0,"0 Б".into())));
+        assert_eq!(state.selected_details(&listing,&pair("plan.dwg","A")),Some((1,1,"≥ 7 Б".into())));
+        assert_eq!(state.selected_details(&listing,&pair("plan.dwg","missing")),None);
+        state.known.insert(path("A"),Some(FolderSize{bytes:10,complete:true,..Default::default()}));
+        state.known.insert(path("B"),None);
+        assert_eq!(state.selected_details(&listing,&folders),Some((0,2,"≥ 10 Б".into())));
+        state.known.insert(path("B"),Some(FolderSize{bytes:50,complete:false,..Default::default()}));
+        assert_eq!(state.selected_details(&listing,&folders),Some((0,2,"≥ 60 Б".into())));
+        state.known.insert(path("B"),Some(FolderSize{bytes:50,complete:true,..Default::default()}));
+        assert_eq!(state.selected_details(&listing,&folders),Some((0,2,"60 Б".into())));
+        assert_eq!(state.selected_details(&listing,&pair("plan.dwg","A")),Some((1,1,"17 Б".into())));
+        assert!(state.queue.is_empty() && state.running.is_empty());
+    }
 
     #[test]
     fn bounded_workers_and_explicit_priority() {

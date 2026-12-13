@@ -3148,25 +3148,22 @@ impl Explorer {
         }
 
         if self.marked.len() > 1 {
-            let mut files = 0usize;
-            let mut folders = 0usize;
-            let mut bytes = 0u64;
-            if let Some(folder) = self.marked[0].parent().map(Path::to_path_buf) {
-                if let Some((listing, _)) = self.folder_view(self.browser.active, &folder) {
-                    let marked:std::collections::HashSet<_>=self.marked.iter().collect();
-                    for entry in listing.entries.iter().filter(|e| marked.contains(&e.path)) {
-                        if entry.is_directory { folders += 1 } else { files += 1; bytes = bytes.saturating_add(entry.size); }
-                    }
-                }
-            }
+            let summary = self.marked[0].parent()
+                .and_then(|folder| self.dirs.cache.get(folder))
+                .and_then(|listing| self.sizes.selected_details(listing,&self.marked));
+            let (files,folders,size) = summary.map(|(f,d,s)|(f.to_string(),d.to_string(),s))
+                .unwrap_or_else(|| ("—".into(),"—".into(),"—".into()));
+            let incomplete = size == "—" || size.starts_with('≥');
             return panel
                 .child(div().flex().items_center().gap_2()
                     .child(icon("fm/layers.svg", TEXT_MUTED))
                     .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(format!("Выбрано: {}", self.marked.len()))))
                 .child(div().flex().flex_col().gap_1p5()
-                    .child(property("Файлов", files.to_string()))
-                    .child(property("Папок", folders.to_string()))
-                    .child(property("Размер", format!("{} (без папок)", format_size(bytes))))
+                    .child(property("Файлов", files))
+                    .child(property("Папок", folders))
+                    .child(chrome_control("group-size").child(property("Размер",size))
+                        .when(incomplete,|row|row.tooltip(|window,cx|
+                            Tooltip::new("Размер известен не для всех элементов. Знак ≥ означает нижнюю границу.").build(window,cx))))
                     .child(div().flex().items_center().gap_2()
                         .child(caption("Метка"))
                         .child(self.label_picker("group-label", self.marked.to_vec(), cx))))

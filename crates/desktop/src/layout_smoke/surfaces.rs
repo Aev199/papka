@@ -26,6 +26,12 @@ pub(super) fn check(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
             assert!(entity.read(cx).thumbs_view(side));
             let shell = rect("inspector-shell");
             assert_eq!(shell.size.width,px(width));
+            if n == 2 {
+                let value=rect("group-size");
+                assert!(value.left() >= shell.left()+px(8.) && value.right() <= shell.right()-px(8.));
+                assert!(value.size.height <= px(24.),"the size of two files should fit on one line");
+                assert!(value.bottom() < rect("choose-label").top());
+            }
             let dots = RECTS.with_borrow(|r|r["choose-label"].clone());
             assert_eq!(dots.len(),Label::ALL.len());
             assert!(dots.windows(2).all(|pair|pair[0].right()<pair[1].left()));
