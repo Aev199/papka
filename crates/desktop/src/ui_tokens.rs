@@ -80,6 +80,16 @@ impl StatusLayout {
     pub fn divider_margin(&self) -> f32 {
         (4. - self.gap).max(0.)
     }
+
+    /// Without a transfer, reuse its toggle, two buttons and outer gaps.
+    /// Give the longer type name priority without losing the label, and
+    /// never move controls in response to a toast or progress update.
+    pub fn filter_captions(&self, copying: bool) -> (f32, f32) {
+        if copying || self.chip == 0. { return (self.chip, self.chip); }
+        let available = 2. * self.chip + self.transfer + 2. * STATUS_BUTTON_SIZE + 3. * 4.;
+        let kind = (available - 64.).min(128.);
+        (kind, (available - kind).min(128.))
+    }
 }
 
 pub(crate) fn status_layout(width: f32) -> StatusLayout {
@@ -200,7 +210,12 @@ mod tests {
             // field, type menu, two reset buttons and the colour swatch.
             let commands = 6. * STATUS_BUTTON_SIZE + 6. * 2. + 9. + 8. + 4.;
             let transfer = layout.transfer + 2. * STATUS_BUTTON_SIZE + 3. * 4.;
-            let filters = layout.input + 2. * layout.chip + 3. * STATUS_BUTTON_SIZE + 12.;
+            let (kind, label) = layout.filter_captions(true);
+            let (idle_kind, idle_label) = layout.filter_captions(false);
+            assert_eq!((kind,label),(layout.chip,layout.chip));
+            assert!(idle_kind >= kind && idle_label >= label);
+            assert!(idle_kind + idle_label <= kind + label + transfer);
+            let filters = layout.input + kind + label + 3. * STATUS_BUTTON_SIZE + 12.;
             let divider = 1. + 2. * layout.divider_margin();
             let free = width - commands - transfer - filters - divider - 8. * layout.gap;
             assert!(free >= if width < 600. {90.} else if width < 1200. {112.} else {170.}, "{width}: {free}");

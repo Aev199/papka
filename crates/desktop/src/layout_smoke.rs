@@ -106,6 +106,33 @@ fn check_status(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, width
         "status-count", "status-selection", "transfer-status", "pause-copy", "cancel-copy",
         "bar-new-folder", "bar-manual-order"];
     let before = controls.map(rect);
+    // Compare with the same filters and no transfer to occupy the right
+    // lane (Windows GUI frame 55). A toast must not move a reset button.
+    let busy = entity.update(cx, |ui,_| std::mem::take(&mut ui.transfers));
+    draw(win,cx);
+    let fixed = ["kind-filter-clear","label-filter-clear","status-count","bar-new-folder","bar-manual-order"];
+    let idle = fixed.map(rect);
+    assert!(idle.windows(2).all(|p|p[0].right()<=p[1].left()));
+    assert_eq!(&idle[3..], &before[9..]);
+    if width>=804 {
+        for (chip,button,name,prefix) in [
+            ("kind-filter-chip","kind-filter-clear",Kind::Drawings.name(),4.),
+            ("label-filter","label-filter-clear",Label::Obsolete.name(),16.),
+        ] {
+            let run = gpui::TextRun {len:name.len(),font:win.text_style().font(),color:gpui::black(),
+                background_color:None,underline:None,strikethrough:None,letter_spacing:None};
+            let needed = win.text_system().shape_line(name.into(),px(ui_tokens::SECONDARY_TEXT),&[run],None).width;
+            let shown = rect(button).left()-rect(chip).left()-px(prefix);
+            println!("filter {width} {name}: space {shown:?} text {needed:?}");
+            assert!(shown+px(1.)>=needed,"status caption is unnecessarily clipped");
+        }
+    }
+    let message = entity.update(cx,|ui,_|std::mem::take(&mut ui.status));
+    draw(win,cx);
+    assert_eq!(fixed.map(rect),idle);
+    entity.update(cx,|ui,_| {ui.transfers=busy;ui.status=message;});
+    draw(win,cx);
+    assert_eq!(controls.map(rect),before);
     let info = rect("status-information");
     for r in &before[..6] {
         assert!(r.left() >= info.left() && r.size.width > px(0.) && r.right() <= info.right(), "{r:?} vs {info:?}");

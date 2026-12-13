@@ -3355,6 +3355,7 @@ impl Explorer {
 
     fn status_bar(&mut self, width: f32, edge_moving: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let layout = ui::status_layout(width);
+        let (kind_caption, label_caption) = layout.filter_captions(self.transfers.copying);
         let compact = ui::compact_status(width);
         // The project card covers the list: the bar speaks of the card.
         let card = self.card_covers_list();
@@ -3440,7 +3441,7 @@ impl Explorer {
             .when_some(self.kinds.get(self.browser.active).filter(|_| !card), |this, kind| this.child(
                 chrome_control("kind-filter-chip").flex_none().h(px(ui::STATUS_BUTTON_SIZE)).flex().items_center()
                     .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(HOVER)).text_color(rgb(TEXT))
-                    .when(layout.chip > 0., |chip| chip.child(div().pl_1().max_w(px(layout.chip)).truncate().child(kind.name())))
+                    .when(kind_caption > 0., |chip| chip.child(div().pl_1().max_w(px(kind_caption)).truncate().child(kind.name())))
                     .tooltip(move |window,cx| Tooltip::new(format!("Тип: {} · Показать файлы всех типов", kind.name())).build(window,cx))
                     .child(chrome_control("kind-filter-clear").flex_none().size(px(ui::STATUS_BUTTON_SIZE)).rounded(px(ui::CONTROL_RADIUS)).flex().items_center().justify_center()
                         .cursor_pointer().hover(|style| style.bg(rgb(PRESSED)))
@@ -3450,7 +3451,7 @@ impl Explorer {
                 chrome_control("label-filter").flex_none().h(px(ui::STATUS_BUTTON_SIZE)).pl_1().flex().items_center()
                     .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(HOVER)).text_color(rgb(TEXT))
                     .child(div().flex_none().size(px(8.)).rounded_full().bg(gpui::rgb(crate::labels::color(label))))
-                    .when(layout.chip > 0., |chip| chip.child(div().pl_1().max_w(px(layout.chip)).truncate().child(label.name())))
+                    .when(label_caption > 0., |chip| chip.child(div().pl_1().max_w(px(label_caption)).truncate().child(label.name())))
                     .tooltip(move |window,cx| Tooltip::new(format!("Метка: {} · Снять фильтр по метке", label.name())).build(window,cx))
                     .child(chrome_control("label-filter-clear").flex_none().size(px(ui::STATUS_BUTTON_SIZE)).rounded(px(ui::CONTROL_RADIUS)).flex().items_center().justify_center()
                         .cursor_pointer().hover(|style| style.bg(rgb(PRESSED)))
