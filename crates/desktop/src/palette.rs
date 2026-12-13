@@ -188,6 +188,17 @@ mod tests {
         (x.max(y)+0.05)/(x.min(y)+0.05)
     }
     #[test]
+    fn the_current_menu_command_has_a_visible_focus_rail() {
+        for light in [false,true] {
+            for scheme in 0..ACCENT_SCHEMES.len() {
+                let mark = resolve_with(light,scheme,ACCENT);
+                for bg in [RAISED,HOVER] {
+                    assert!(contrast(mark,resolve(light,bg)) >= 3.);
+                }
+            }
+        }
+    }
+    #[test]
     fn unavailable_arrows_are_visible_but_not_mistaken_for_enabled_commands() {
         for light in [false,true] {
             let disabled = resolve(light,ICON_DISABLED);

@@ -61,4 +61,72 @@ pub(super) fn check(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
         ui.click_entry(side,&folder,files[0].clone(),Default::default(),cx);
     });
     draw(win,cx);
+    check_menu_focus(win,cx,entity);
+}
+
+/// Exercise the same folder menu path as native frames 25 and 26.
+fn check_menu_focus(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
+    let before = entity.read(cx).selection();
+    let mark = || RECTS.with_borrow(|r| {
+        let all = r.get("menu-target").map(Vec::as_slice).unwrap_or_default();
+        assert_eq!(all.len(),1,"only the command receiving Enter should have a focus rail");
+        all[0]
+    });
+    entity.update(cx,|ui,cx| {
+        let folder = ui.pane_path(ui.active_side());
+        win.focus(&ui.focus_handle,cx);
+        ui.open_menu(gpui::point(px(108.),px(72.)), MenuTarget::Folder(folder),cx);
+    });
+    draw(win,cx);
+    send_key(win,cx,"home");
+    let first = mark();
+    send_key(win,cx,"down");
+    let parent = mark();
+    assert_eq!(parent.left(),first.left());
+    assert!(parent.top()>first.top());
+    send_key(win,cx,"right");
+    let child = mark();
+    assert!(child.left()>parent.left()+px(300.));
+    send_key(win,cx,"down");
+    assert_eq!(mark().top()-child.top(),px(ui_tokens::MENU_ROW_HEIGHT));
+    send_key(win,cx,"home");
+    assert_eq!(mark(),child);
+    send_key(win,cx,"escape");
+    assert_eq!(mark(),parent);
+    send_key(win,cx,"down");
+    let paste = mark();
+    send_key(win,cx,"down"); // Skip disabled empty staging area.
+    assert!(mark().top()-paste.top()>=px(2.*ui_tokens::MENU_ROW_HEIGHT));
+    send_key(win,cx,"escape");
+    assert!(entity.read(cx).context_menu.is_none());
+    assert!(RECTS.with_borrow(|r| !r.contains_key("menu-target")));
+    assert_eq!(entity.read(cx).selection(),before);
+
+    // A snapshot of a nested shell menu: exercise Papka's renderer and keys
+    // without asking Explorer to discover or execute an extension.
+    if win.viewport_size().width>=px(1024.) {
+        use filemanager_core::shell_items::Item;
+        entity.update(cx,|ui,cx| {
+            let file = before[0].clone();
+            ui.open_menu(gpui::point(px(24.),px(20.)),MenuTarget::Entry(file.clone()),cx);
+            let inner = Item::submenu("Раздел",vec![Item::command("Элемент",1)]);
+            ui.context_menu.as_mut().unwrap().shell = crate::shell_actions::ShellActions::Ready {
+                token:1, paths:vec![file], items:vec![Item::submenu("Группа",vec![inner])], loading:Default::default(),
+            };
+        });
+        draw(win,cx);
+        send_key(win,cx,"end");
+        let outer = mark();
+        send_key(win,cx,"right");
+        let middle = mark();
+        send_key(win,cx,"right");
+        assert!(mark().left()>middle.left() && middle.left()>outer.left());
+        send_key(win,cx,"left");
+        assert_eq!(mark(),middle);
+        send_key(win,cx,"escape");
+        assert_eq!(mark(),outer);
+        send_key(win,cx,"escape");
+        assert!(entity.read(cx).context_menu.is_none());
+        assert_eq!(entity.read(cx).selection(),before);
+    }
 }

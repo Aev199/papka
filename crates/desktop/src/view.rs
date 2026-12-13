@@ -259,6 +259,15 @@ pub(crate) fn focus_mark() -> Div {
         .child(div().w(px(ui::FOCUS_MARK_WIDTH)).h(px(ui::FOCUS_MARK_HEIGHT)).rounded(px(ui::FOCUS_MARK_WIDTH / 2.)).bg(rgb(ACCENT)))
 }
 
+/// Parent menus retain the hover tint. Only the current command gets the
+/// same accent marker used for focus elsewhere in Papka.
+pub(crate) fn mark_menu_target(row: Stateful<Div>) -> Stateful<Div> {
+    let mark = focus_mark();
+    #[cfg(all(test, target_os = "linux"))]
+    let mark = mark.child(crate::layout_smoke::probe("menu-target"));
+    row.relative().child(mark)
+}
+
 /// Square ghost button with an icon and a tooltip.
 pub(crate) fn icon_button(
     id: impl Into<ElementId>,
@@ -3864,6 +3873,8 @@ impl Explorer {
         if alpha < 1. && !phase.closing { self.motion.late_frame.set(true); }
         let level = if matches!(kind, CascadeKind::ShellChild(..)) { 2 } else { 1 };
         let scroll = menu.keyboard.child_scroll(kind);
+        let receives_enter = menu.cascade.nested.as_ref().or(menu.cascade.open.as_ref())
+            .is_some_and(|current| current.kind == kind);
         let mut panel = div().id(("cascade-menu", serial as usize * 3 + level)).occlude().w(px(width)).max_h(px(height))
             .overflow_y_scroll().track_scroll(&scroll).p_1().flex().flex_col().rounded(px(ui::PANEL_RADIUS))
             .bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG));
@@ -3873,6 +3884,7 @@ impl Explorer {
                 .flex().items_center().gap_2().rounded(px(ui::CONTROL_RADIUS))
                 .text_size(px(ui::BODY_TEXT)).text_color(rgb(if enabled { TEXT } else { TEXT_DIM }))
                 .when(chosen && enabled, |row| row.bg(rgb(HOVER)))
+                .when(chosen && enabled && receives_enter, mark_menu_target)
                 .when(enabled, |row| row.cursor_pointer().hover(|row| row.bg(rgb(HOVER))))
                 .child(small_icon(glyph, if enabled { TEXT_MUTED } else { TEXT_DIM }))
                 .child(div().flex_1().min_w_0().truncate().child(label));

@@ -98,6 +98,7 @@ impl MenuRow for Stateful<Div> {
         let hover_key = key.clone();
         let anchors = menu.cascade.anchors.clone();
         self.when(chosen, |row| row.bg(rgb(HOVER)))
+            .when(chosen && menu.cascade.open.is_none(), crate::view::mark_menu_target)
             .on_prepaint(move |rect, _, _| {
                 let rect = Rect { x: f32::from(rect.origin.x), y: f32::from(rect.origin.y),
                     w: f32::from(rect.size.width), h: f32::from(rect.size.height) };
