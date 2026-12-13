@@ -395,6 +395,33 @@ fn check_delete_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, 
     let marker = files.join("Занято.txt");
     draw(win,cx);
     assert_eq!(entity.read(cx).selection(),[marker.clone()]);
+    let other=files.join("Пояснение.txt");
+    let original=files.parent().unwrap().join("delete-original.txt");
+    for group in [false,true] {
+        let replacement=files.parent().unwrap().join(format!("delete-replacement-{group}.txt"));
+        entity.update(cx,|ui,_| {
+            ui.dirs.cache.insert(files.to_owned(),Arc::new(browser::scan_directory(files,100).unwrap()));
+            ui.marked=if group {vec![other.clone(),marker.clone()].into()} else {Default::default()};
+            ui.selected=Some(marker.clone());
+        });
+        draw(win,cx);
+        std::fs::rename(&marker,&original).unwrap();
+        std::fs::write(&marker,"different drawing at the selected path").unwrap();
+        send_key(win,cx,"delete");
+        let ui=entity.read(cx);
+        assert!(ui.confirm_recycle.is_none(),"armed a delete for a file that replaced the selection");
+        assert!(ui.status.contains("изменил") && !ui.transfers.busy,"{}",ui.status);
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(),"different drawing at the selected path");
+        assert_eq!(std::fs::read_to_string(&original).unwrap(),"original");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(),"");
+        std::fs::rename(&marker,&replacement).unwrap();
+        std::fs::rename(&original,&marker).unwrap();
+    }
+    entity.update(cx,|ui,cx| {
+        ui.dirs.cache.insert(files.to_owned(),Arc::new(browser::scan_directory(files,100).unwrap()));
+        ui.click_entry(ui.active_side(),files,marker.clone(),Default::default(),cx);
+    });
+    draw(win,cx);
     send_key(win,cx,"delete");
     assert!(entity.read(cx).confirm_recycle.is_some());
     let origin=rect("delete-origin");

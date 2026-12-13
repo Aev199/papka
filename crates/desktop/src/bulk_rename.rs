@@ -24,21 +24,7 @@ impl Explorer {
             cx.notify();
             return;
         }
-        // Keep display order for {n}. Scan each cached listing at most once;
-        // never read the filesystem or keep a whole large listing alive here.
-        let mut wanted: HashMap<_,_> = paths.iter().enumerate().map(|(i,p)|(p,i)).collect();
-        let mut entries = vec![None; paths.len()];
-        let folders: HashSet<_> = paths.iter().filter_map(|path| path.parent()).collect();
-        for folder in folders {
-            let Some(listing) = self.dirs.cache.get(folder) else { continue };
-            for entry in &listing.entries {
-                if let Some(i) = wanted.remove(&entry.path) {
-                    entries[i] = Some(entry.clone());
-                    if wanted.is_empty() { break; }
-                }
-            }
-        }
-        let Some(sources) = entries.into_iter().collect::<Option<Vec<_>>>() else {
+        let Some(sources) = self.listed_sources(&paths) else {
             self.status = "Список изменился. Обновите папку и выберите элементы заново.".into();
             cx.notify();
             return;

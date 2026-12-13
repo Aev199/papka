@@ -1851,6 +1851,24 @@ impl Explorer {
         }
     }
 
+    fn listed_sources(&self, paths: &[PathBuf]) -> Option<Vec<browser::Entry>> {
+        // Keep display order for {n}. Scan each cached listing at most once;
+        // never read the filesystem or keep a whole large listing alive here.
+        let mut wanted: HashMap<_,_> = paths.iter().enumerate().map(|(i,p)|(p,i)).collect();
+        let mut entries = vec![None; paths.len()];
+        let folders: HashSet<_> = paths.iter().filter_map(|path| path.parent()).collect();
+        for folder in folders {
+            let Some(listing) = self.dirs.cache.get(folder) else { continue };
+            for entry in &listing.entries {
+                if let Some(i) = wanted.remove(&entry.path) {
+                    entries[i] = Some(entry.clone());
+                    if wanted.is_empty() { break; }
+                }
+            }
+        }
+        entries.into_iter().collect()
+    }
+
     fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.transfers.busy || self.transfers.copying {
             self.status = "Дождитесь завершения текущей операции".into();
@@ -2249,13 +2267,26 @@ impl Explorer {
             return;
         }
 
-        let mut prepared = Vec::with_capacity(paths.len());
-        for path in paths {
-            let action = if filemanager_core::path_utils::has_recycle_bin(&path) { Action::Recycle } else { Action::Delete };
-            match Plan::prepare(action, &path, None) {
-                Ok(plan) => prepared.push((path,plan)),
+        let Some(sources) = self.listed_sources(&paths) else {
+            self.status = "Список изменился. Обновите папку и выберите элементы заново.".into();
+            cx.notify();
+            return;
+        };
+        let mut prepared = Vec::with_capacity(sources.len());
+        for entry in sources {
+            match Plan::prepare_listed_removal(&entry) {
+                Ok(Some(plan)) => prepared.push((entry.path,plan)),
+                Ok(None) => {
+                    self.selected = None;
+                    self.marked.clear();
+                    self.anchor = None;
+                    self.refresh_parent_of(&entry.path,cx);
+                    self.status = format!("Элемент «{}» изменился. Удаление отменено, выберите заново.", entry.name);
+                    cx.notify();
+                    return;
+                }
                 Err(error) => {
-                    self.status = format!("Удаление невозможно ({}): {error}", browser::display_name(&path));
+                    self.status = format!("Удаление невозможно ({}): {error}", entry.name);
                     cx.notify();
                     return;
                 }

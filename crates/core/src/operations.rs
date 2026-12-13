@@ -370,12 +370,21 @@ impl Plan {
     /// distinguish replacements with identical length and modification time.
     pub fn prepare_listed_rename(entry: &crate::browser::Entry, destination: &Path) -> io::Result<Option<Self>> {
         let plan = Self::prepare(Action::Rename, &entry.path, Some(destination))?;
-        let stamp = &plan.stamp;
-        if entry.is_symlink || entry.is_directory != stamp.is_dir
-            || (!stamp.is_dir && (entry.size != stamp.size || entry.modified != stamp.modified)) {
-            return Ok(None);
-        }
-        Ok(Some(plan))
+        Ok(plan.matches_listed(entry).then_some(plan))
+    }
+
+    /// No confirmation may be shown for a different source than the row
+    /// selected. The queue will revalidate this plan again at execution.
+    pub fn prepare_listed_removal(entry: &crate::browser::Entry) -> io::Result<Option<Self>> {
+        let action = if crate::path_utils::has_recycle_bin(&entry.path) { Action::Recycle } else { Action::Delete };
+        let plan = Self::prepare(action, &entry.path, None)?;
+        Ok(plan.matches_listed(entry).then_some(plan))
+    }
+
+    fn matches_listed(&self, entry: &crate::browser::Entry) -> bool {
+        let stamp = &self.stamp;
+        !entry.is_symlink && entry.is_directory == stamp.is_dir
+            && (stamp.is_dir || (entry.size == stamp.size && entry.modified == stamp.modified))
     }
 
     pub fn prepare_new_document(parent: &Path, destination: &Path, data: Arc<[u8]>) -> io::Result<Self> {
@@ -1530,6 +1539,24 @@ mod tests {
         assert!(queue.run_all_audited(&CopyControl::default(), &journal)[0].1.is_ok());
         assert_eq!(fs::read(&dest).unwrap(), b"recorded bytes");
         assert_eq!(journal.mark_interrupted().unwrap(), 0);
+    }
+
+    #[test]
+    fn delete_preflight_is_bound_to_the_selected_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("A.dwg");
+        fs::write(&path, "original").unwrap();
+        let listed = crate::browser::scan_directory(dir.path(), 2).unwrap().entries.remove(0);
+        let initial = Plan::prepare_listed_removal(&listed).unwrap().unwrap();
+        assert!(matches!(initial.action, Action::Delete | Action::Recycle));
+        let mut stale = listed.clone();
+        stale.modified = None;
+        assert!(listed.modified.is_some());
+        assert!(Plan::prepare_listed_removal(&stale).unwrap().is_none());
+        fs::write(&path, "different contents").unwrap();
+        assert!(Plan::prepare_listed_removal(&listed).unwrap().is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "different contents");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
