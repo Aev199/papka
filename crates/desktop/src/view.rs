@@ -45,6 +45,22 @@ const LIST_GAP: f32 = 8.;
 const LIST_ICON: f32 = 24.;
 const LIST_RIGHT: f32 = 20.;
 const LIST_HEADER_HEIGHT: f32 = 28.;
+
+/// Keep the filename and all saved widths fixed. If even a complete short
+/// date cannot fit, move the metadata as a unit just past the viewport.
+/// The existing horizontal scroll still reaches every column and divider.
+#[derive(Clone, Copy)]
+struct ModifiedColumn { inset: f32, compact: bool, hidden: bool }
+
+fn modified_column(pane: f32, widths: [f32;4]) -> ModifiedColumn {
+    let room = (pane - LIST_LEFT - widths[0] - LIST_GAP).max(0.);
+    let hidden = room < 56.;
+    ModifiedColumn {
+        inset: if hidden { room } else { 0. },
+        compact: widths[1] < 112. || (!hidden && room < 112.),
+        hidden,
+    }
+}
 const LABEL_TARGET: f32 = 18.;
 type ColumnRows = (std::sync::Arc<browser::Listing>, std::sync::Arc<Vec<usize>>);
 
@@ -317,6 +333,19 @@ fn status_count(count: Option<usize>, marked: usize, width: f32, bytes: Option<&
 #[cfg(test)]
 mod status_tests {
     use super::status_count;
+
+    #[test]
+    fn narrow_tables_keep_the_name_and_defer_metadata_only_when_necessary() {
+        for name in [40., 108., 260., 1600.] {
+            for spare in -20..=160 {
+                let date = super::modified_column(name + super::LIST_LEFT + super::LIST_GAP + spare as f32,
+                    [name,140.,110.,90.]);
+                assert_eq!(date.hidden, spare < 56);
+                assert_eq!(date.compact, (56..112).contains(&spare));
+                assert_eq!(date.inset, if date.hidden {spare.max(0) as f32} else {0.});
+            }
+        }
+    }
 
     #[test]
     fn compressed_counts_keep_group_and_total_without_inventing_a_denominator() {
@@ -1985,7 +2014,8 @@ impl Explorer {
             // the pane scrolls sideways, header and rows together.
             let widths = self.list_widths_for(side);
             let scroll = self.list_scroll_handles.entry(side).or_default().clone();
-            let table_width = px(LIST_LEFT + crate::layout::list_dividers(&widths)[3] + LIST_GAP * 4. + LIST_RIGHT);
+            let inset = modified_column(pane_width, widths).inset;
+            let table_width = px(LIST_LEFT + crate::layout::list_dividers(&widths)[3] + LIST_GAP * 4. + LIST_RIGHT + inset);
             let table = div().w(table_width).min_w_full().h_full().flex().flex_col()
                 .child(self.list_header(side, cx));
             // Scroll real rows with their headings. Empty, loading and
@@ -2099,13 +2129,15 @@ impl Explorer {
         let right = space.min(LIST_GAP);
         let left = (space - right).min(LIST_ICON);
         let cell = |index: usize, cell: Stateful<Div>| cell.w(px(widths[index])).flex_none().overflow_hidden();
+        let modified = modified_column(self.pane_width_for(side),widths);
         let dividers = crate::layout::list_dividers(&widths);
         let grip = crate::layout::LIST_GRIP;
         // As in Explorer: the divider on a column's right edge sizes that
         // column alone, the ones to its right move along; a double click
         // fits it to its contents.
         let grips = (0..4).map(|index| {
-            let x = LIST_LEFT + dividers[index] + LIST_GAP * index as f32 + LIST_GAP / 2.;
+            let x = LIST_LEFT + dividers[index] + LIST_GAP * index as f32 + LIST_GAP / 2.
+                + if index==0 {0.} else {modified.inset};
             div().id(("list-resize", index)).absolute().top_0().bottom_0().left(px(x - grip)).w(px(grip * 2.))
                 .cursor_col_resize().flex().items_center().justify_center()
                 .child(div().w(px(1.)).h(px(12.)).bg(rgb(BORDER)))
@@ -2125,7 +2157,9 @@ impl Explorer {
         div().relative().h(px(LIST_HEADER_HEIGHT)).flex_none().flex().items_center().gap(px(LIST_GAP)).pl(px(LIST_LEFT))
             .border_b_1().border_color(rgb(BORDER)).text_size(px(ui::SECONDARY_TEXT)).bg(rgb(SURFACE))
             .child(cell(0, header("sort-name", "Имя", SortKey::Name, cx).pl(px(left)).pr(px(right))))
-            .child(cell(1, header("sort-modified", "Изменён", SortKey::Modified, cx)))
+            .child(cell(1, header("sort-modified", if modified.compact {"Дата"} else {"Изменён"}, SortKey::Modified, cx)
+                .ml(px(modified.inset)).when(modified.compact, |title| title.px_1()
+                    .tooltip(|window,cx|Tooltip::new("Изменён · сортировка по дате и времени").build(window,cx)))))
             .child(cell(2, header("sort-kind", "Тип", SortKey::Kind, cx)))
             .child(cell(3, header("sort-size", "Размер", SortKey::Size, cx).justify_end()))
             .children(grips)
@@ -2769,10 +2803,22 @@ impl Explorer {
         };
         if list_mode {
             let widths = self.list_widths_for(side);
-            // Cells never wrap: a narrow column cuts its text with "…".
+            let date = modified_column(self.pane_width_for(side), widths);
+            let caption = entry.modified.map(|time| if date.compact {
+                filemanager_core::format::format_short_date(time)
+            } else { format_time(time) }).unwrap_or_default();
+            let text = div().min_w_0().truncate().child(caption);
+            #[cfg(all(test, target_os = "linux"))]
+            let text = text.relative().child(crate::layout_smoke::probe("modified-text"));
+            let hint = |time| move |window:&mut Window,cx:&mut gpui::App|
+                Tooltip::new(format!("Изменён: {}",format_time(time))).build(window,cx);
             row = row
-                .child(div().w(px(widths[1])).flex_none().px_2().truncate().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(metadata_text))
-                    .child(entry.modified.map(format_time).unwrap_or_default()))
+                .when_some(entry.modified.filter(|_|date.hidden),|row,time| row.tooltip(hint(time)))
+                .child(div().id("modified").w(px(widths[1])).flex_none().ml(px(date.inset))
+                    .flex().items_center().px_2().when(date.compact, |cell|cell.px_1())
+                    .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(metadata_text))
+                    .when_some(entry.modified.filter(|_|date.compact),|cell,time|cell.tooltip(hint(time)))
+                    .child(text))
                 .child(div().w(px(widths[2])).flex_none().px_2().truncate().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(metadata_text))
                     .child(kind_label(entry)))
                 .child(div().w(px(widths[3])).flex_none().px_2().flex().justify_end().text_size(px(ui::SECONDARY_TEXT))

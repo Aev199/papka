@@ -25,6 +25,11 @@ pub fn format_time(time: SystemTime) -> String {
     DateTime::<Local>::from(time).format("%d.%m.%Y %H:%M").to_string()
 }
 
+/// Same local calendar as the full timestamp, never a sliced year.
+pub fn format_short_date(time: SystemTime) -> String {
+    DateTime::<Local>::from(time).format("%d.%m.%y").to_string()
+}
+
 pub fn kind_label(entry: &Entry) -> String {
     if entry.is_directory {
         return "Папка".into();
@@ -48,6 +53,14 @@ pub fn items_label(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_date_keeps_both_year_digits_in_local_time() {
+        use chrono::TimeZone;
+        let time = Local.with_ymd_and_hms(2026,12,13,17,32,0).unwrap().into();
+        assert_eq!(format_time(time), "13.12.2026 17:32");
+        assert_eq!(format_short_date(time), "13.12.26");
+    }
 
     #[test]
     fn sizes() {

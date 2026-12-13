@@ -29,6 +29,7 @@ pub(super) fn check_pane_chrome(cx:&mut App) {
                 if height==480 { return; }
                 check_disclosures(win,cx,&entity);
                 check_name_header(win,cx,&entity);
+                if width==860 { check_modified_column(win,cx,&entity); }
                 check_navigation_buttons(win,cx,&entity);
                 check_path_strip(win,cx,&entity);
                 check_sidebar_homonyms(win,cx,&entity);
@@ -169,6 +170,67 @@ fn check_name_header(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
     assert_eq!(entity.read(cx).sort_for(side),sort);
     assert_eq!(rect("sort-name").left(), rect("list-entry-name").left());
     entity.update(cx,|ui,_| { ui.pane_list_widths.insert(side,widths); });
+}
+
+/// Windows #43, frame 55: the Inspector leaves ~340 px for the table.
+/// The name stays in place; no fraction of the year should touch the edge.
+fn check_modified_column(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
+    use filemanager_core::sort::SortKey;
+    let side = entity.read(cx).active_side();
+    let widths = crate::layout::LIST_DEFAULT;
+    // Double-click fit writes the previous fixture's width into this
+    // profile. Reproduce frame 55 first, then a hand-resized pair.
+    let original = entity.update(cx,|ui,_|ui.pane_list_widths.insert(side,widths));
+    let initial = entity.read(cx).motion.layout.inspector_width;
+    let name_x = rect("list-entry-name").left();
+    for inspector in [300.,340.,220.,300.] {
+        entity.update(cx,|ui,_| {
+            ui.show_inspector=true;
+            ui.motion.layout.inspector_width=inspector;
+        });
+        draw(win,cx);
+        let pane = rect("focused-nav");
+        entity.update(cx,|ui,_| { ui.pane_measured_widths.insert(side, f32::from(pane.size.width)); });
+        draw(win,cx);
+        let title = rect("sort-modified");
+        let date = rect("modified-text");
+        println!("modified at {:?}: title={title:?} date={date:?} viewport={:?}",pane.size.width,pane.right());
+        assert_eq!(rect("list-entry-name").left(),name_x);
+        assert_eq!(entity.read(cx).list_widths_for(side),widths);
+        if inspector==340. {
+            assert!(title.left()>=pane.right() && date.left()>=pane.right());
+            // Keep the entire column available by scrolling the actual table.
+            let scroll = entity.read(cx).list_scroll_handles[&side].clone();
+            scroll.set_offset(gpui::point(px(-170.),px(0.)));
+            draw(win,cx);
+            assert!(rect("modified-text").right()<pane.right());
+            scroll.set_offset(Default::default());
+            draw(win,cx);
+        } else {
+            assert!(title.right()<=pane.right() && date.right()<=pane.right(),"partially visible date");
+            if inspector==300. { assert!((px(40.)..=px(54.)).contains(&date.size.width)); }
+            else { assert!(date.size.width>=px(80.)); }
+            let before = entity.read(cx).sort_for(side);
+            click("sort-modified",win,cx);
+            assert_eq!(entity.read(cx).sort_for(side),before.toggled(SortKey::Modified));
+            assert_eq!(rect("list-entry-name").left(),name_x);
+        }
+    }
+    let manual = [214.,80.,110.,90.];
+    entity.update(cx,|ui,_| {ui.pane_list_widths.insert(side,manual);});
+    draw(win,cx);
+    assert_eq!(entity.read(cx).list_widths_for(side),manual);
+    assert_eq!(rect("list-entry-name").left(),name_x);
+    assert_eq!(rect("sort-modified").left(),rect("modified-text").left());
+    assert!(rect("modified-text").right()<rect("focused-nav").right());
+    entity.update(cx,|ui,_| {
+        ui.pane_list_widths.remove(&side);
+        if let Some(saved)=original {ui.pane_list_widths.insert(side,saved);}
+        ui.show_inspector=false;
+        ui.motion.layout.inspector_width=initial;
+        ui.pane_measured_widths.remove(&side);
+    });
+    draw(win,cx);
 }
 
 fn check_path_strip(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
