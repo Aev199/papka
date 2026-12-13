@@ -281,10 +281,28 @@ fn check_empty_list(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
         assert!(action.left()>=pane.left() && action.right()<=pane.right());
         assert!(f32::from(action.center().x - pane.center().x).abs()<=1.);
     }
+    // Paste a long name, with spaces where an unbounded label could wrap.
+    let reset = rect("empty-action");
+    entity.update(cx,|ui,cx| {
+        ui.filter = "План ограждения котлована. Сечение 01. ".repeat(6);
+        cx.notify();
+    });
+    draw(win,cx);
+    println!("filter details: pane={:?} reset y={:?}->{:?}",pane.size.width,reset.center().y,rect("empty-action").center().y);
+    assert_eq!(rect("empty-action"), reset, "a long query moved the filter reset");
+    entity.update(cx,|ui,cx| {
+        ui.set_kind_filter(Some(Kind::Drawings),cx);
+        ui.set_label_filter(Some(Label::Obsolete),cx);
+    });
+    draw(win,cx);
+    let detail = rect("empty-detail");
+    assert!(detail.left()>=pane.left()+px(6.) && detail.right()<=pane.right()-px(6.));
+    assert!(detail.size.height<=px(22.) && detail.bottom()<reset.top());
+    assert_eq!(rect("empty-action"),reset);
     click("empty-action",win,cx);
     entity.update(cx,|ui,cx| {
         assert_eq!(ui.pane_path(side),folder);
-        assert!(ui.filter.is_empty());
+        assert!(ui.filter.is_empty() && ui.kinds.get(side).is_none() && ui.label_filter(side).is_none());
         assert!(!ui.folder_view(side,&folder).unwrap().1.is_empty());
         ui.pane_list_widths.insert(side,normal);
         cx.notify();

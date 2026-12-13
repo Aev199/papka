@@ -2181,24 +2181,31 @@ impl Explorer {
                     else { (!self.show_hidden).then_some("Показать скрытые") };
                 let retry = listing.truncated;
                 let empty = listing.entries.is_empty();
+                let (glyph,title,detail) = if retry {
+                    (icon("fm/alert.svg", WARNING), "Не удалось показать содержимое",
+                        Some("Папка прочитана не полностью".to_string()))
+                } else if empty {
+                    (icon("fm/folder-fill.svg", TEXT_MUTED), "Папка пуста", None)
+                } else if filtered {
+                    let mut terms = Vec::new();
+                    if quick { terms.push(format!("Имя содержит «{}»", self.filter)); }
+                    if let Some(kind) = self.kinds.get(side) { terms.push(format!("Тип: {}", kind.name())); }
+                    if let Some(label) = self.label_filter(side) { terms.push(format!("Метка: {}", label.name())); }
+                    (icon("fm/filter.svg", TEXT_MUTED), "Нет совпадений", Some(terms.join(" · ")))
+                } else {
+                    (icon("fm/eye-off.svg", TEXT_MUTED), "Только скрытые файлы", None)
+                };
                 return column.child(
-                    div().flex_1().flex().flex_col().items_center().justify_center().gap_2()
-                        .text_color(rgb(TEXT_DIM)).text_size(px(ui::SECONDARY_TEXT))
-                        .child(if listing.truncated { icon("fm/alert.svg", WARNING) } else { icon("fm/folder-fill.svg", BORDER_STRONG) })
-                        .child(if listing.truncated {
-                            "Не удалось показать содержимое. Папка прочитана не полностью".to_string()
-                        } else if listing.entries.is_empty() {
-                            "Папка пуста".to_string()
-                        } else if let Some(kind) = self.kinds.get(side) {
-                            format!("Нет файлов «{}»", kind.name())
-                        } else if let Some(label) = self.label_filter(side) {
-                            format!("Нет файлов с меткой «{}»", label.name())
-                        } else if side == self.active_side() && !self.filter.is_empty() && folder == self.pane_path(side) {
-                            format!("Нет имён, содержащих «{}»", self.filter)
-                        } else {
-                            "Только скрытые файлы".to_string()
-                        })
-                        .when_some(action, |body, label| body.child(text_button("empty-action", label, ButtonKind::Ghost)
+                    div().flex_1().min_w_0().min_h_0().px_2().flex().flex_col().items_center().justify_center().gap_2()
+                        .text_color(rgb(TEXT_MUTED)).text_size(px(ui::SECONDARY_TEXT))
+                        .child(glyph)
+                        .child(div().max_w_full().text_center().text_size(px(ui::BODY_TEXT))
+                            .font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(title))
+                        // A pasted name must not wrap and push the recovery action away.
+                        .when_some(detail, |body, text| body.child(chrome_control("empty-detail")
+                            .relative().min_w_0().max_w_full().truncate().child(text.clone())
+                            .tooltip(move |window,cx| Tooltip::new(text.clone()).build(window,cx))))
+                        .when_some(action, |body, label| body.child(text_button("empty-action", label, ButtonKind::Ghost).max_w_full()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 if retry {
