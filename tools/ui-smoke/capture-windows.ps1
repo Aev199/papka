@@ -91,6 +91,22 @@ function Find-ParentCrumbX([int[]]$columns) {
     }
     return [int](($rd[0] + $rd[1])/2)
 }
+function Find-FilterResetY($frame, [int]$centerX) {
+    # At 96 DPI the light reset button has two 1 px horizontal edges.
+    # Its title and detail can change height. Never click a guessed row.
+    $edges = @(foreach ($y in 300..560) {
+        $background = [int]$frame.GetPixel(($centerX + 100),$y).G
+        $solid = $true
+        for ($x = $centerX - 48; $x -le $centerX + 48; $x += 4) {
+            if ($background - [int]$frame.GetPixel($x,$y).G -lt 30) { $solid = $false; break }
+        }
+        if ($solid) { $y }
+    })
+    if ($edges.Count -ne 2 -or $edges[1] - $edges[0] -ne 27) {
+        throw "Cannot identify the 28 px filter reset button in frame 13: edges $edges"
+    }
+    return [int](($edges[0] + $edges[1] + 1) / 2)
+}
 function Assert-TabCloseFrame($held, $away, [int]$closeX) {
     # The surviving RD tab may display its OWN tooltip or no tooltip at
     # all. At 96 DPI the RD path (~500 px) fits to the right of the mouse;
@@ -977,7 +993,13 @@ else:
     Send-Key 'zempty'
     Save-Frame '13-filter-empty' 4
     if ($ProfileDirectory -eq 'Papka-Test' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
-        Point-At 620 434
+        $empty = [Drawing.Bitmap]::new((Join-Path $out '13-filter-empty.png'))
+        try {
+            $resetX = [int](($empty.Width + 220) / 2) # Visible pane, excluding the sidebar.
+            $resetY = Find-FilterResetY $empty $resetX
+        } finally { $empty.Dispose() }
+        Write-Host "Filter reset: x=$resetX y=$resetY"
+        Point-At $resetX $resetY
         Mouse-Event 2
         Mouse-Event 4
         Start-Sleep -Milliseconds 700
