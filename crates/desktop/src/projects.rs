@@ -231,8 +231,16 @@ impl Explorer {
     }
     fn set_favorites(&mut self,paths: Vec<PathBuf>,cx: &mut Context<Self>) {
         let result=self.workspaces.as_ref().ok_or_else(||io::Error::other("База избранного недоступна"))
-            .and_then(|store|store.save_favorites(&paths));
-        match result {Ok(())=>self.favorites=paths,Err(e)=>self.status=format!("Избранное не сохранено: {e}")}
+            .and_then(|store|store.save_favorites_from(&self.favorites,&paths));
+        const CHANGED: &str = "Избранное изменилось. Проверьте обновлённый список и повторите действие.";
+        match result {
+            Ok(saved) => {
+                if saved != paths { self.status = CHANGED.into(); }
+                else if self.status == CHANGED { self.status.clear(); }
+                self.favorites = saved;
+            }
+            Err(e) => self.status = format!("Избранное не сохранено: {e}"),
+        }
         self.context_menu=None;cx.notify();
     }
     pub(crate) fn toggle_favorite(&mut self,path: &Path,cx: &mut Context<Self>) {

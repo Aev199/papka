@@ -51,6 +51,24 @@ fn favorites_order_and_deduplication() {
     store.save_favorites(&[b.clone(),a.clone()]).unwrap(); assert_eq!(store.favorites().unwrap(),vec![b,a]);
 }
 #[test]
+fn guarded_favorites_do_not_replace_unread_pins_or_leave_a_partial_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let store = WorkspaceStore::open(&db).unwrap();
+    let [a,b,c] = ["A","B","C"].map(|name|dir.path().join(name));
+    let before = [a.clone(),b.clone()];
+    store.save_favorites(&before).unwrap();
+    // An empty fallback after a failed read is not permission to clear A/B.
+    assert_eq!(store.save_favorites_from(&[],std::slice::from_ref(&c)).unwrap(),before);
+    assert_eq!(store.favorites().unwrap(),before);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TRIGGER fail_pin BEFORE INSERT ON favorites
+        WHEN NEW.position = 1 BEGIN SELECT RAISE(ABORT,'test second pin'); END;").unwrap();
+    assert!(store.save_favorites_from(&before,&[c,b]).is_err());
+    assert_eq!(store.favorites().unwrap(),before);
+}
+
+#[test]
 fn project_opens_in_one_pane_and_survives_restart() {
     let dir=tempfile::tempdir().unwrap(); folders(dir.path(),&["left","right","a","a2","changed"]);
     let store=WorkspaceStore::open(dir.path().join("db")).unwrap();

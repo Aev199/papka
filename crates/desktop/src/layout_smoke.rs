@@ -634,7 +634,12 @@ fn check_search_reveal(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>
 }
 
 fn check_sidebar(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, height: usize, other: &std::path::Path) {
-    entity.update(cx, |ui,cx| { ui.zone.clear(); ui.transfers = Default::default(); cx.notify(); });
+    let db = other.with_file_name(format!("sidebar-{height}.sqlite"));
+    let store = WorkspaceStore::open(&db).unwrap();
+    entity.update(cx, |ui,cx| {
+        ui.workspaces = Some(WorkspaceStore::open(&db).unwrap());
+        ui.zone.clear(); ui.transfers = Default::default(); cx.notify();
+    });
     draw(win,cx);
     // The old 96-DPI command points must still dispatch to the same
     // target with Places open or folded; no change to the Windows script.
@@ -665,6 +670,27 @@ fn check_sidebar(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, heig
     draw(win,cx);
     press_at(win,cx,MouseButton::Left,gpui::point(px(195.),px(102.)));
     assert_eq!(entity.read(cx).favorites.len(),1);
+    let current = entity.read(cx).favorites[0].clone();
+    assert_eq!(store.favorites().unwrap(),[current.clone()]);
+    // Another window added a pin since this sidebar rendered. The stale
+    // remove must not wipe the other pin or silently apply a new order.
+    let third = other.with_file_name("third");
+    let changed = [other.to_owned(),current.clone(),third.clone()];
+    store.save_favorites(&changed).unwrap();
+    entity.update(cx,|ui,cx|ui.toggle_favorite(&current,cx));
+    assert_eq!(store.favorites().unwrap(),changed,"lost an unseen favorite");
+    assert_eq!(entity.read(cx).favorites,changed);
+    assert!(entity.read(cx).status.contains("Избранное изменилось"));
+    // The refreshed sidebar can be edited immediately. Order alone matters.
+    let reordered = [current.clone(),third.clone(),other.to_owned()];
+    store.save_favorites(&reordered).unwrap();
+    entity.update(cx,|ui,cx|ui.move_favorite(0,1,cx));
+    assert_eq!(entity.read(cx).favorites,reordered);
+    assert_eq!(store.favorites().unwrap(),entity.read(cx).favorites);
+    entity.update(cx,|ui,cx|ui.toggle_favorite(other,cx));
+    assert_eq!(store.favorites().unwrap(),[current,third]);
+    assert!(!entity.read(cx).status.contains("Избранное изменилось"));
+    draw(win,cx);
     click("operation-review",win,cx);
     assert!(entity.read(cx).operation_review);
     click("operation-review",win,cx);

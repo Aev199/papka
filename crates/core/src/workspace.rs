@@ -232,18 +232,38 @@ impl WorkspaceStore {
     }
 
     pub fn favorites(&self) -> io::Result<Vec<PathBuf>> {
-        let conn = self.connection()?;
+        Self::read_favorites(&self.connection()?)
+    }
+    fn read_favorites(conn: &Connection) -> io::Result<Vec<PathBuf>> {
         let mut stmt = conn.prepare("SELECT path FROM favorites ORDER BY position").map_err(db_error)?;
         stmt.query_map([], |r| r.get::<_,String>(0).map(PathBuf::from)).map_err(db_error)?
             .collect::<Result<Vec<_>,_>>().map_err(db_error)
     }
+    /// Replace a complete list. Interactive edits use save_favorites_from
+    /// so that an older sidebar cannot overwrite a newer list.
     pub fn save_favorites(&self, paths: &[PathBuf]) -> io::Result<()> {
         let mut conn = self.connection()?; let tx = conn.transaction().map_err(db_error)?;
+        Self::write_favorites(&tx,paths)?;
+        tx.commit().map_err(db_error)
+    }
+    /// Apply an edit only to the exact ordered list the user saw. Return
+    /// what is really stored, including a concurrent edit or deduplication.
+    pub fn save_favorites_from(&self, shown: &[PathBuf], paths: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
+        let current = Self::read_favorites(&tx)?;
+        if current != shown { return Ok(current); }
+        Self::write_favorites(&tx,paths)?;
+        let saved = Self::read_favorites(&tx)?;
+        tx.commit().map_err(db_error)?;
+        Ok(saved)
+    }
+    fn write_favorites(tx: &Connection, paths: &[PathBuf]) -> io::Result<()> {
         tx.execute("DELETE FROM favorites", []).map_err(db_error)?;
         for (i,path) in paths.iter().enumerate() {
             tx.execute("INSERT OR IGNORE INTO favorites(position,path) VALUES(?1,?2)",params![i as i64,path.to_string_lossy()]).map_err(db_error)?;
         }
-        tx.commit().map_err(db_error)
+        Ok(())
     }
     /// Saves the window and every project open in its panes, plus projects
     /// just closed or replaced (`outgoing`), in one transaction.
