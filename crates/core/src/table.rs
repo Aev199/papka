@@ -44,12 +44,9 @@ fn read_csv(path: &Path, max_rows: usize, max_columns: usize) -> io::Result<Tabl
     let partial = bytes.len() == LIMIT && file.read(&mut [0u8])? != 0;
     let text = decode(&bytes,partial);
     let delimiter = if extension(path) == "tsv" { '\t' } else { guess_delimiter(&text) };
-    let (mut rows, mut cut) = parse_csv(&text, delimiter, max_rows, partial);
-    if partial && rows.is_empty() {
+    let (rows, cut) = parse_csv(&text, delimiter, max_rows, max_columns, partial);
+    if partial && max_rows > 0 && max_columns > 0 && rows.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "первая строка не помещается в предпросмотр"));
-    }
-    for row in &mut rows {
-        if row.len() > max_columns { row.truncate(max_columns); cut = true; }
     }
     Ok(Table { sheets: vec![String::new()], sheet: 0, rows, cut })
 }
@@ -84,7 +81,20 @@ fn guess_delimiter(text: &str) -> char {
 }
 
 /// Fields with quotes, doubled quotes and line breaks inside quotes.
-fn parse_csv(text: &str, delimiter: char, max_rows: usize, partial: bool) -> (Vec<Vec<String>>, bool) {
+fn parse_csv(text: &str, delimiter: char, max_rows: usize, max_columns: usize, partial: bool) -> (Vec<Vec<String>>, bool) {
+    if max_rows == 0 || max_columns == 0 { return (Vec::new(), partial || !text.is_empty()); }
+    let mut cut = partial;
+    // Keep scanning quotes in omitted columns (they can include line
+    // breaks), but never allocate a slot per hidden cell. Vec::truncate
+    // after parsing retained all of that storage for the entire preview.
+    let mut finish_cell = |row: &mut Vec<String>, field: &mut String| {
+        if row.len() < max_columns {
+            row.push(std::mem::take(field));
+        } else {
+            field.clear();
+            cut = true;
+        }
+    };
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
@@ -103,11 +113,11 @@ fn parse_csv(text: &str, delimiter: char, max_rows: usize, partial: bool) -> (Ve
             '"' if field.is_empty() => quoted = true,
             '\r' => {}
             '\n' => {
-                row.push(std::mem::take(&mut field));
+                finish_cell(&mut row, &mut field);
                 rows.push(std::mem::take(&mut row));
-                if rows.len() == max_rows { return (rows, partial || chars.peek().is_some()); }
+                if rows.len() == max_rows { return (rows, cut || chars.peek().is_some()); }
             }
-            c if c == delimiter => row.push(std::mem::take(&mut field)),
+            c if c == delimiter => finish_cell(&mut row, &mut field),
             _ => field.push(c),
         }
     }
@@ -115,10 +125,10 @@ fn parse_csv(text: &str, delimiter: char, max_rows: usize, partial: bool) -> (Ve
     // Never show the prefix of a number or a quoted field as a real value.
     if partial { return (rows,true); }
     if !field.is_empty() || !row.is_empty() {
-        row.push(field);
+        finish_cell(&mut row, &mut field);
         rows.push(row);
     }
-    (rows, false)
+    (rows, cut)
 }
 
 fn read_sheet(path: &Path, sheet: usize, max_rows: usize, max_columns: usize) -> io::Result<Table> {
@@ -241,6 +251,35 @@ mod tests {
         let table = read(&path,0,200,30).unwrap();
         assert_eq!(table.rows[1],["1","Р"]);
         assert!(!table.cut);
+    }
+
+    #[test]
+    fn wide_csv_does_not_keep_an_allocation_for_every_hidden_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Матрица.csv");
+        let mut input = String::from("Марка;Длина;Описание\nБ1;4,5;");
+        input.push_str(&";".repeat(65_536));
+        input.push_str("\"скрытая\nстрока\";\"\"\"А\"\"\"\nБ2;7,25;хвост");
+        std::fs::write(&path,input).unwrap();
+        let table = read(&path,0,200,2).unwrap();
+        assert!(table.cut);
+        assert_eq!(table.rows.len(),3);
+        assert_eq!(table.rows[1],["Б1","4,5"]);
+        assert_eq!(table.rows[2],["Б2","7,25"]);
+        let retained = table.rows[1].capacity();
+        println!("wide CSV: allocated {retained} cell slots for two visible columns");
+        assert!(retained<=8,"kept storage for {retained} cells instead of 2");
+        let single = read(&path,0,1,2).unwrap();
+        assert!(single.cut);
+        assert_eq!(single.rows.len(),1);
+
+        std::fs::write(&path,"A;B;C\n1;2;3\n").unwrap();
+        let limited = read(&path,0,2,2).unwrap();
+        assert!(limited.cut,"lost the column limit at an exact row boundary");
+        assert_eq!(limited.rows[1],["1","2"]);
+        assert!(!read(&path,0,2,3).unwrap().cut);
+        let empty = read(&path,0,0,3).unwrap();
+        assert!(empty.cut && empty.rows.is_empty());
     }
 
     #[test]
