@@ -705,10 +705,10 @@ impl Explorer {
             // An inline F2 field has no host once its row disappears. Drop
             // the target before a queued Enter, but leave a submitted rename
             // to its worker; its own successful move also removes the source.
-            if !edit.submitted && self.selected.as_ref() == Some(&edit.source)
-                && edit.source.parent() == Some(folder)
+            if !edit.submitted && self.selected.as_ref() == Some(&edit.source.path)
+                && edit.source.path.parent() == Some(folder)
                 && let Some(listing) = self.dirs.cache.get(folder)
-                && entry_at(listing, &edit.source).is_none() {
+                && entry_at(listing, &edit.source.path).is_none() {
                 self.selected = None;
                 self.marked.clear();
                 self.anchor = None;

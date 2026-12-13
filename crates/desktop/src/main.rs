@@ -356,7 +356,7 @@ impl PendingDelete {
 
 struct InlineRename {
     tab: u64,
-    source: PathBuf,
+    source: browser::Entry,
     submitted: bool,
 }
 
@@ -1832,8 +1832,8 @@ impl Explorer {
     fn dismiss_stale_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(edit) = &self.renaming else { return };
         if self.browser.active_tab().id() == edit.tab && !self.search.active
-            && self.selected.as_ref() == Some(&edit.source)
-            && (self.marked.is_empty() || (self.marked.len() == 1 && self.marked.contains(&edit.source))) { return; }
+            && self.selected.as_ref() == Some(&edit.source.path)
+            && (self.marked.is_empty() || (self.marked.len() == 1 && self.marked.contains(&edit.source.path))) { return; }
         self.renaming = None;
         if self.rename_input.focus_handle(cx).is_focused(window) {
             window.focus(&self.focus_handle,cx);
@@ -1860,10 +1860,13 @@ impl Explorer {
         };
         let current = browser::display_name(path);
         // As Explorer: a file's name is selected without its extension.
-        let is_file = self.dirs.cache.get(path.parent().unwrap_or(path))
-            .and_then(|listing| listing.entries.iter().find(|e| &e.path == path).map(|e| !e.is_directory))
-            .unwrap_or(false);
-        let stem = current.rfind('.').filter(|dot| is_file && *dot > 0);
+        let Some(source) = self.dirs.cache.get(path.parent().unwrap_or(path))
+            .and_then(|listing| listing.entries.iter().find(|e| &e.path == path)).cloned() else {
+            self.status = "Элемент не найден в списке. Обновите папку.".into();
+            cx.notify();
+            return;
+        };
+        let stem = current.rfind('.').filter(|dot| !source.is_directory && *dot > 0);
         self.rename_input.update(cx, |input, cx| {
             input.set_value(current.clone(), window, cx);
             match stem {
@@ -1871,7 +1874,7 @@ impl Explorer {
                 None => input.select_all(window, cx),
             }
         });
-        self.renaming = Some(InlineRename { tab:self.browser.active_tab().id(), source:path.clone(), submitted:false });
+        self.renaming = Some(InlineRename { tab:self.browser.active_tab().id(), source, submitted:false });
         let focus = self.rename_input.focus_handle(cx);
         window.focus(&focus, cx);
         cx.notify();
@@ -1886,7 +1889,8 @@ impl Explorer {
             cx.notify();
             return;
         }
-        let source = edit.source.clone();
+        let listed = edit.source.clone();
+        let source = listed.path.clone();
         let origin = edit.tab;
         let name = self.rename_input.read(cx).value().to_string();
         // Accept the original spelling without creating a job or consuming
@@ -1914,20 +1918,20 @@ impl Explorer {
         self.status = "Переименование…".into();
         if let Some(edit) = &mut self.renaming { edit.submitted = true; }
         cx.notify();
-        let original = source.clone();
         let task = cx.background_spawn(async move {
             // Includes metadata and canonicalization; the source may be on SMB.
-            let plan = Plan::prepare(Action::Rename, &original, Some(&dest))?;
+            let Some(plan) = Plan::prepare_listed_rename(&listed, &dest)? else { return Ok(None) };
             let mut queue = OperationQueue::default();
             queue.submit(plan);
-            queue.run_all_audited(&CopyControl::default(), &audit).remove(0).1
+            queue.run_all_audited(&CopyControl::default(), &audit).remove(0).1.map(Some)
         });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |this, cx| {
                 this.transfers.busy = false;
                 this.start_queued(cx);
-                if this.rename_pending() {
+                let pending = this.rename_pending();
+                if pending {
                     if result.is_ok() {
                         this.renaming = None;
                         this.interface_focus_pending = true;
@@ -1936,7 +1940,17 @@ impl Explorer {
                     }
                 }
                 match result {
-                    Ok(receipt) => {
+                    Ok(None) => {
+                        this.refresh_parent_of(&source,cx);
+                        if pending && this.browser.active_tab().id()==origin && !this.search.active
+                            && this.selected.as_ref()==Some(&source) && this.marked.len()<=1 {
+                            this.selected=None;
+                            this.marked.clear();
+                            this.anchor=None;
+                        }
+                        this.status = "Элемент изменился. Переименование отменено, выберите его заново.".into();
+                    }
+                    Ok(Some(receipt)) => {
                         // A rename has one parent, hence a single refresh. A
                         // watcher echo must not repeat the relocation.
                         this.refresh_parent_of(&receipt.source, cx);

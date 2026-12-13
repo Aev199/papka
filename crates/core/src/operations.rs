@@ -365,6 +365,19 @@ impl Plan {
         Self::prepare_inner(action, source, destination, false)
     }
 
+    /// Bind the worker preflight to the row visible when F2 was pressed.
+    /// None means the source changed before preparation. A listing cannot
+    /// distinguish replacements with identical length and modification time.
+    pub fn prepare_listed_rename(entry: &crate::browser::Entry, destination: &Path) -> io::Result<Option<Self>> {
+        let plan = Self::prepare(Action::Rename, &entry.path, Some(destination))?;
+        let stamp = &plan.stamp;
+        if entry.is_symlink || entry.is_directory != stamp.is_dir
+            || (!stamp.is_dir && (entry.size != stamp.size || entry.modified != stamp.modified)) {
+            return Ok(None);
+        }
+        Ok(Some(plan))
+    }
+
     pub fn prepare_new_document(parent: &Path, destination: &Path, data: Arc<[u8]>) -> io::Result<Self> {
         if data.len() > crate::shell_new::MAX_TEMPLATE_BYTES { return Err(invalid("Template too large")); }
         let mut plan = Self::prepare(Action::CreateFile, parent, Some(destination))?;
@@ -1517,6 +1530,29 @@ mod tests {
         assert!(queue.run_all_audited(&CopyControl::default(), &journal)[0].1.is_ok());
         assert_eq!(fs::read(&dest).unwrap(), b"recorded bytes");
         assert_eq!(journal.mark_interrupted().unwrap(), 0);
+    }
+
+    #[test]
+    fn inline_rename_preflight_rejects_a_change_since_the_listing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("Ведомость.dwg");
+        let dest = tmp.path().join("Архив.dwg");
+        fs::write(&path,"old").unwrap();
+        let listed = crate::browser::scan_directory(tmp.path(),10).unwrap().entries.remove(0);
+        assert!(Plan::prepare_listed_rename(&listed,&dest).unwrap().is_some());
+        // Simulate a same-size edit without relying on filesystem time granularity.
+        let mut older = listed.clone();
+        older.modified = Some(std::time::UNIX_EPOCH);
+        assert!(Plan::prepare_listed_rename(&older,&dest).unwrap().is_none());
+        fs::write(&path,"replacement").unwrap();
+        assert!(Plan::prepare_listed_rename(&listed,&dest).unwrap().is_none());
+        fs::rename(&path,tmp.path().join("second.dwg")).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(Plan::prepare_listed_rename(&listed,&dest).unwrap().is_none());
+        let now = crate::browser::scan_directory(tmp.path(),10).unwrap();
+        let folder = now.entries.iter().find(|e| e.is_directory).unwrap();
+        assert!(Plan::prepare_listed_rename(folder,&dest).unwrap().is_some());
+        assert!(path.is_dir() && !dest.exists());
     }
 
     #[test]

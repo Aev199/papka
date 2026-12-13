@@ -193,7 +193,41 @@ async fn check_rename(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindowHandle, en
         send_key(win,cx,"escape");
     }).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(),"");
-    assert_eq!(std::fs::read_to_string(files.join("Занято.txt")).unwrap(),"original");
+    let marker = files.join("Занято.txt");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(),"original");
+
+    // Submit before any refreshed listing is delivered. The filesystem
+    // under the same path now contains another file, not the F2 source.
+    let parked = files.parent().unwrap().join("rename-original.txt");
+    let replacement = files.parent().unwrap().join("rename-new.txt");
+    let dest = files.join("Цель-подмены.txt");
+    cx.update_window(handle,|_,win,cx| {
+        assert_eq!(entity.read(cx).selected.as_ref(),Some(&marker));
+        send_key(win,cx,"f2");
+        assert!(input.focus_handle(cx).is_focused(win));
+        input.update(cx,|edit,cx|edit.replace_all("Цель-подмены.txt",win,cx));
+        std::fs::rename(&marker,&parked).unwrap();
+        std::fs::write(&marker,"new drawing at same path").unwrap();
+        send_key(win,cx,"enter");
+    }).unwrap();
+    assert!(cx.update(|cx|entity.read(cx).transfers.busy));
+    wait_for_operation(cx,entity).await;
+    cx.update_window(handle,|_,win,cx| {
+        draw(win,cx);
+        let ui=entity.read(cx);
+        assert!(ui.status.contains("изменился"),"same-path replacement reached the operation queue: {}",ui.status);
+        assert!(ui.renaming.is_none() && ui.selection().is_empty());
+        assert_eq!(ui.operation_journal.as_ref().unwrap().recent(5).unwrap().len(),2);
+        assert!(!dest.exists());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(),"new drawing at same path");
+        assert_eq!(std::fs::read_to_string(&parked).unwrap(),"original");
+        std::fs::rename(&marker,&replacement).unwrap();
+        std::fs::rename(&parked,&marker).unwrap();
+        entity.update(cx,|ui,cx|{
+            ui.dirs.cache.insert(files.to_owned(),Arc::new(browser::scan_directory(files,100).unwrap()));
+            ui.click_entry(ui.active_side(),files,marker.clone(),Default::default(),cx);
+        });
+    }).unwrap();
 }
 
 fn check_delete_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, files: &std::path::Path) {
