@@ -135,7 +135,14 @@ pub fn breadcrumb_layout(width: f32, depth: usize) -> (usize, f32, f32) {
     let start = depth - count;
     let prefix = if show_ancestors(width, depth, start) { 20. } else { 0. };
     let names = (width - prefix - 24. * count as f32).max(0.);
-    let current = if count == 1 { names } else { (names * 0.45).max(64.) }.min(BREADCRUMB_MAX);
+    let current = match count {
+        1 => names,
+        // In a compact split the pair is often «РД › <drawing folder>».
+        // Favour the current name, but keep at least a third and 44 px
+        // for its parent. A short leaf still returns any unused space.
+        2 => (names * 2. / 3.).min(names - 44.),
+        _ => (names * 0.45).max(64.),
+    }.min(BREADCRUMB_MAX);
     let ancestor = if count > 1 { ((names - current) / (count - 1) as f32).min(BREADCRUMB_MAX) } else { 0. };
     (start, ancestor, current)
 }
@@ -143,6 +150,21 @@ pub fn breadcrumb_layout(width: f32, depth: usize) -> (usize, f32, f32) {
 #[cfg(test)]
 mod breadcrumb_tests {
     use super::breadcrumb_layout;
+    #[test]
+    fn a_pair_prioritizes_the_leaf_without_losing_its_parent() {
+        for depth in [2, 3, 7, 30] {
+            for width in 150..680 {
+                let width = width as f32;
+                let (start, parent, leaf) = breadcrumb_layout(width, depth);
+                if depth - start != 2 { continue; }
+                let names = width - if start > 0 { 68. } else { 48. };
+                assert!(leaf >= 64. && parent >= 44. && parent * 2. + 0.01 >= leaf);
+                assert!(parent + leaf <= names + 0.01);
+                assert!(leaf >= (names * 0.45).max(64.).min(super::BREADCRUMB_MAX));
+            }
+        }
+    }
+
     #[test]
     fn tight_paths_keep_the_leaf_then_its_parent_within_the_available_width() {
         assert_eq!(breadcrumb_layout(80., 12), (11, 0., 56.));

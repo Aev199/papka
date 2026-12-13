@@ -225,6 +225,13 @@ fn check_compact_path(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
     assert!(strip.left()>=pane.left() && strip.right()<=pane.right());
     assert!(leaf.left()>=strip.left() && leaf.right()+px(20.)<=strip.right());
     assert!(leaf.size.width>=px(64.) && leaf.size.width<=px(220.));
+    if pane.size.width==px(400.) {
+        // 318 px already fits 98 px of this exact name. A short parent
+        // must not make it substantially less legible in the wider pane.
+        let parent = rect("path-ancestor");
+        assert!(parent.size.width>=px(28.) && parent.right()<leaf.left());
+        assert!(leaf.size.width>=px(100.),"the current folder shrank to {:?}",leaf.size.width);
+    }
     click("path-leaf",win,cx);
     assert_eq!(entity.read(cx).address_editing,Some(side));
     send_key(win,cx,"escape");
