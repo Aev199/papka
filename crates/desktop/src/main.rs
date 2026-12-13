@@ -344,13 +344,17 @@ struct PendingDelete {
     plans: Vec<(PathBuf, Plan)>,
     tab: u64,
     permanent: usize,
+    origin: Option<(String,String)>,
     approve: bool,
     ticket: Arc<()>,
 }
 impl PendingDelete {
     fn new(tab: u64, plans: Vec<(PathBuf, Plan)>) -> Self {
         let permanent = plans.iter().filter(|(_,plan)| plan.action == Action::Delete).count();
-        Self { plans, tab, permanent, approve: permanent == 0, ticket: Arc::new(()) }
+        let origin = plans.first().and_then(|(p,_)| p.parent())
+            .filter(|folder| plans.iter().all(|(p,_)| p.parent() == Some(*folder)))
+            .map(messages::deletion_origin);
+        Self { plans, tab, permanent, origin, approve: permanent == 0, ticket: Arc::new(()) }
     }
 }
 

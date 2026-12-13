@@ -3177,7 +3177,8 @@ impl Explorer {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.inspector_targets(tab,&stage) { this.stage(cx); }
                         })))
-                    .child(text_button("group-recycle", "В Корзину", ButtonKind::Ghost)
+                    .child(text_button("group-recycle", "Удалить…", ButtonKind::Ghost)
+                        .tooltip(|window,cx| Tooltip::new("Сначала появится подтверждение. Если Корзина недоступна, удаление будет безвозвратным.").build(window,cx))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.inspector_targets(tab,&recycle) { this.recycle(cx); }
                         }))))
@@ -4799,7 +4800,12 @@ impl Explorer {
         else if let Some(target)=&self.project_to_delete {Some(DeleteProject(target.clone()))}
         else if self.saving_workspace {Some(Project{count:self.browser.active_group().tabs.len(),error:self.project_error.clone()})}
         else {self.confirm_recycle.as_ref().map(|pending|Delete{
-            what:match pending.plans.as_slice(){[(path,_) ]=>format!("«{}»",browser::display_name(path)),many=>format!("Элементов: {} («{}» и другие)",many.len(),many.first().map(|(p,_)|browser::display_name(p)).unwrap_or_default())},
+            what:match pending.plans.as_slice(){
+                [(path,_)]=>format!("«{}»",browser::display_name(path)),
+                [(first,_),(second,_)]=>format!("«{}» и «{}»",browser::display_name(first),browser::display_name(second)),
+                many=>format!("Элементов: {} («{}» и другие)",many.len(),many.first().map(|(p,_)|browser::display_name(p)).unwrap_or_default()),
+            },
+            origin:pending.origin.clone(),
             permanent:pending.permanent,total:pending.plans.len(),approve:pending.approve,ticket:pending.ticket.clone(),
         })}
     }
@@ -4826,12 +4832,17 @@ impl Explorer {
                 .child("Сохранённые вкладки, карточка с заметками и идентификатор проекта будут удалены безвозвратно.")
                 .child("Папка проекта и файлы на диске останутся.")
                 .into_any_element(),"Удалить проект",ButtonKind::Danger),
-            Delete{what,permanent,total,..}=>{
+            Delete{what,origin,permanent,total,..}=>{
                 let (title,note,confirm)=if *permanent==0 {("Удалить в Корзину?","Объект можно будет восстановить из Корзины Windows.".to_owned(),"В Корзину")}
                     else if permanent==total {("Удалить безвозвратно?","Здесь нет Корзины Windows (сетевая папка или съёмный диск). Удалённое нельзя будет восстановить, Ctrl+Z не поможет.".to_owned(),"Удалить навсегда")}
                     else {("Удалить?",format!("{permanent} из {total} — в папках без Корзины Windows: они будут удалены безвозвратно. Остальные — в Корзину."),"Удалить")};
                 (title,div().flex().flex_col().gap_1().text_size(px(ui::BODY_TEXT))
                     .child(div().text_color(rgb(TEXT)).child(what.clone()))
+                    .child(chrome_control("delete-origin").min_w_0().truncate().text_color(rgb(TEXT_MUTED))
+                        .text_size(px(ui::SECONDARY_TEXT))
+                        .child(origin.as_ref().map(|(label,_)|label.clone()).unwrap_or_else(||"Из разных папок".into()))
+                        .when_some(origin.clone(),|row,(_,full)|row.tooltip(move |window,cx|
+                            Tooltip::new(full.clone()).build(window,cx))))
                     .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(if *permanent==0{TEXT_MUTED}else{DANGER})).child(note)).into_any_element(),confirm,ButtonKind::Danger)
             }
         };

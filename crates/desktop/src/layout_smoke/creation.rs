@@ -397,6 +397,9 @@ fn check_delete_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, 
     assert_eq!(entity.read(cx).selection(),[marker.clone()]);
     send_key(win,cx,"delete");
     assert!(entity.read(cx).confirm_recycle.is_some());
+    let origin=rect("delete-origin");
+    assert!(origin.bottom()<rect("dialog-cancel").top());
+    assert!(origin.left()>=px(0.) && origin.right()<=win.viewport_size().width);
     win.dispatch_event(PlatformInput::KeyDown(gpui::KeyDownEvent {
         keystroke:gpui::Keystroke::parse("delete").unwrap(), is_held:true, prefer_character_input:false,
     }),cx);
@@ -421,6 +424,7 @@ fn check_delete_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, 
         });
         draw(win,cx);
         assert!(!entity.read(cx).confirm_recycle.as_ref().unwrap().approve);
+        assert!(rect("delete-origin").bottom()<rect("dialog-confirm").top());
         send_key(win,cx,"delete");
         match action {
             "click" => click("dialog-confirm",win,cx),

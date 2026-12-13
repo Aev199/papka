@@ -99,16 +99,39 @@ pub fn status_labels(text: &str) -> (String,String) {
     };
     let address = readable_paths(path);
     let full = format!("{OPENED_FOLDER}{address}");
-    let mut parts = address.rsplit(['\\','/']).filter(|s| !s.is_empty());
-    let caption = match (parts.next(),parts.next(),parts.next()) {
-        (Some(leaf),Some(parent),Some(_)) => format!("Открыта: {leaf} · {parent}"),
-        _ => full.clone(), // drive or share root, or an already short address
-    };
+    let caption = folder_tail(&address).map_or_else(|| full.clone(),|tail|format!("Открыта: {tail}"));
     (caption,full)
+}
+
+fn folder_tail(address: &str) -> Option<String> {
+    let mut parts = address.rsplit(['\\','/']).filter(|s| !s.is_empty());
+    match (parts.next(),parts.next(),parts.next()) {
+        (Some(leaf),Some(parent),Some(_)) => Some(format!("{leaf} · {parent}")),
+        _ => None, // drive or share root, or an already short address
+    }
+}
+
+/// The source comes from the pending operation, not the active pane.
+pub fn deletion_origin(folder: &std::path::Path) -> (String,String) {
+    let full = readable_paths(&folder.display().to_string());
+    let tail = folder_tail(&full).unwrap_or_else(||full.clone());
+    (format!("Из папки: {tail}"),full)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deleting_matching_names_preserves_project_context_and_the_full_unc_path() {
+        for project in ["Восток","Запад"] {
+            let path = format!(r"\\?\UNC\srv\share\{project}\РД");
+            let (label,full) = super::deletion_origin(std::path::Path::new(&path));
+            assert_eq!(label, format!("Из папки: РД · {project}"));
+            assert_eq!(full, format!(r"\\srv\share\{project}\РД"));
+        }
+        let root = r"\\srv\share";
+        assert_eq!(super::deletion_origin(std::path::Path::new(root)), (format!("Из папки: {root}"),root.to_owned()));
+    }
+
     #[test]
     fn bulk_errors_are_actionable_without_rewriting_similarly_named_files() {
         assert_eq!(super::bulk_rename_error("Generated names collide"),"Имена совпадают. Проверьте нумерацию {n}");
