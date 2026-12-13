@@ -5,6 +5,7 @@ use filemanager_core::{kinds::Kind, labels::Label, places::PlaceKind};
 use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
 
 mod visual;
+mod surfaces;
 mod visits;
 mod workspaces;
 mod creation;

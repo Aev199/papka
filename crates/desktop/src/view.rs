@@ -45,6 +45,7 @@ const LIST_GAP: f32 = 8.;
 const LIST_ICON: f32 = 24.;
 const LIST_RIGHT: f32 = 20.;
 const LIST_HEADER_HEIGHT: f32 = 28.;
+const LABEL_TARGET: f32 = 18.;
 type ColumnRows = (std::sync::Arc<browser::Listing>, std::sync::Arc<Vec<usize>>);
 
 /// What lies under a row or tile's content: the light of a new item and
@@ -2966,13 +2967,15 @@ impl Explorer {
 
     // ----------------------------------------------------------- inspector
 
-    fn property(label: &'static str, value: impl Into<SharedString>) -> impl IntoElement {
-        div().flex().gap_2().text_size(px(ui::SECONDARY_TEXT))
-            .child(div().w(px(ui::INSPECTOR_LABEL_WIDTH)).flex_none().text_color(rgb(TEXT_MUTED)).child(label))
-            .child(div().flex_1().min_w_0().text_color(rgb(TEXT)).child(value.into()))
-    }
-
-    fn inspector(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn inspector(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        // Keep the metadata aligned and reserve the clear target even before
+        // a label is chosen. Do not shrink any of the hit targets.
+        let rail = Label::ALL.len() as f32 * (LABEL_TARGET + 4.) + LABEL_TARGET;
+        let field = (width - 2. * 12. - 8. - rail).clamp(0., ui::INSPECTOR_LABEL_WIDTH);
+        let caption = |name: &'static str| div().w(px(field)).flex_none().text_color(rgb(TEXT_MUTED)).child(name);
+        let property = |name: &'static str, value: String| div().flex().gap_2().text_size(px(ui::SECONDARY_TEXT))
+            .child(caption(name))
+            .child(div().flex_1().min_w_0().text_color(rgb(TEXT)).child(value));
         let mut panel = div().id("inspector").size_full().min_w_0().min_h_0().flex().flex_col().gap_3().p_3()
             .overflow_y_scrollbar().bg(rgb(PANEL)).text_size(px(ui::BODY_TEXT));
         if self.document_preview.is_some() || self.preview_launch_busy {
@@ -3042,11 +3045,11 @@ impl Explorer {
                     .child(icon("fm/layers.svg", TEXT_MUTED))
                     .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(format!("Выбрано: {}", self.marked.len()))))
                 .child(div().flex().flex_col().gap_1p5()
-                    .child(Self::property("Файлов", files.to_string()))
-                    .child(Self::property("Папок", folders.to_string()))
-                    .child(Self::property("Размер", format!("{} (без папок)", format_size(bytes))))
+                    .child(property("Файлов", files.to_string()))
+                    .child(property("Папок", folders.to_string()))
+                    .child(property("Размер", format!("{} (без папок)", format_size(bytes))))
                     .child(div().flex().items_center().gap_2()
-                        .child(div().w(px(ui::INSPECTOR_LABEL_WIDTH)).flex_none().text_color(rgb(TEXT_MUTED)).child("Метка"))
+                        .child(caption("Метка"))
                         .child(self.label_picker("group-label", self.marked.to_vec(), cx))))
                 .child(div().flex().gap_2()
                     .child(text_button("group-stage", "Отложить", ButtonKind::Ghost).flex_1()
@@ -3088,20 +3091,20 @@ impl Explorer {
             Some(entry) => {
                 let mut props = div().flex().flex_col().gap_1p5();
                 if !entry.is_directory {
-                    props = props.child(Self::property("Размер", format_size(entry.size)));
+                    props = props.child(property("Размер", format_size(entry.size)));
                 } else if let Some(Some(size)) = self.sizes.known.get(&entry.path) {
-                    props = props.child(Self::property("Размер", format!("{}{}", if size.complete { "" } else { "не меньше " }, format_size(size.bytes))))
-                        .child(Self::property("Содержит", format!("файлов: {}, папок: {}", size.files, size.folders)));
+                    props = props.child(property("Размер", format!("{}{}", if size.complete { "" } else { "не меньше " }, format_size(size.bytes))))
+                        .child(property("Содержит", format!("файлов: {}, папок: {}", size.files, size.folders)));
                 } else if !filemanager_core::archive::is_inside(&entry.path) {
                     let target = vec![entry.path.clone()];
                     props = props.child(div().child(text_button("inspector-measure", "Посчитать размер", ButtonKind::Ghost)
                         .on_click(cx.listener(move |this,_,_,cx| this.measure_folders(target.clone(), cx)))));
                 }
                 if let Some(modified) = entry.modified {
-                    props = props.child(Self::property("Изменён", format_time(modified)));
+                    props = props.child(property("Изменён", format_time(modified)));
                 }
                 props = props.child(div().flex().items_center().gap_2()
-                    .child(div().w(px(ui::INSPECTOR_LABEL_WIDTH)).flex_none().text_color(rgb(TEXT_MUTED)).child("Метка"))
+                    .child(caption("Метка"))
                     .child(self.label_picker("inspector-label", vec![entry.path.clone()], cx)));
                 panel = panel.child(props);
                 let copy_target=entry.path.clone();let tip=entry.path.display().to_string();
@@ -3127,7 +3130,7 @@ impl Explorer {
             }
             None if self.selected.is_some() => {
                 let selected = self.selected.as_ref().unwrap();
-                panel = panel.child(Self::property("Выбранный путь", selected.display().to_string()));
+                panel = panel.child(property("Выбранный путь", selected.display().to_string()));
                 let message = if self.inspector.loading || selected.parent().is_some_and(|parent| self.dirs.is_loading(parent)) {
                     "Проверяем выбранный путь…".to_owned()
                 } else {
@@ -3140,8 +3143,8 @@ impl Explorer {
             None => {
                 let count = self.folder_view(self.browser.active, &current).map(|(_, indices)| indices.len());
                 panel = panel.child(div().flex().flex_col().gap_1p5()
-                    .child(Self::property("Папка", current.display().to_string()))
-                    .when_some(count, |this, count| this.child(Self::property("Содержит", items_label(count)))));
+                    .child(property("Папка", current.display().to_string()))
+                    .when_some(count, |this, count| this.child(property("Содержит", items_label(count)))));
             }
         }
         panel = panel.child(self.versions_section(cx));
@@ -3944,11 +3947,17 @@ impl Explorer {
         };
         let any = paths.iter().any(|path| self.label_of(path).is_some());
         let paths = std::sync::Arc::new(paths);
+        let target = |index:usize| {
+            let button = div().id((id,index)).size(px(LABEL_TARGET)).flex_none().rounded_full().cursor_pointer();
+            #[cfg(all(test, target_os = "linux"))]
+            let button = button.relative().child(crate::layout_smoke::probe(if index==9 {"remove-label"} else {"choose-label"}));
+            button
+        };
         let mut row = div().flex().items_center().gap_1();
         for (index, label) in Label::ALL.into_iter().enumerate() {
             let paths = std::sync::Arc::clone(&paths);
             let chosen = current == Some(label);
-            row = row.child(div().id((id, index)).size(px(18.)).flex_none().rounded_full().cursor_pointer()
+            row = row.child(target(index)
                 .flex().items_center().justify_center()
                 .border_2().border_color(if chosen { rgb(TEXT) } else { gpui::rgba(0) })
                 .child(div().size(px(12.)).rounded_full().bg(gpui::rgb(crate::labels::color(label))))
@@ -3961,7 +3970,7 @@ impl Explorer {
                 })));
         }
         if any {
-            row = row.child(div().id((id, 9usize)).size(px(18.)).flex_none().rounded_full().cursor_pointer()
+            row = row.child(target(9)
                 .flex().items_center().justify_center().hover(|style| style.bg(rgb(HOVER)))
                 .child(small_icon("fm/x.svg", TEXT_DIM))
                 .tooltip(|window, cx| Tooltip::new("Снять метку (Alt+0)").build(window, cx))
@@ -4757,8 +4766,8 @@ impl Render for Explorer {
             .child(div().id("workspace-body").flex_1().min_w_0().min_h_0().overflow_hidden().child(body));
         if self.show_inspector || panel_moving {
             let opacity=if desired>0. {(inspector_width/desired).clamp(0.,1.)}else{1.};
-            let inspector=self.inspector(cx);
-            panels=panels.child(div().id("inspector-shell").relative().w(px(inspector_width)).flex_none().h_full().overflow_hidden()
+            let inspector=self.inspector(desired,cx);
+            panels=panels.child(chrome_control("inspector-shell").relative().w(px(inspector_width)).flex_none().h_full().overflow_hidden()
                 .child(div().w(px(desired)).h_full().opacity(opacity).child(inspector))
                 .when(self.show_inspector,|shell|shell.child(div().id("inspector-resize").absolute().left_0().top_0().bottom_0().w(px(6.)).cursor_col_resize()
                     .hover(|v|v.bg(rgb(BORDER_STRONG)))

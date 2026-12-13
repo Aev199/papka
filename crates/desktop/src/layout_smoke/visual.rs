@@ -2,9 +2,9 @@
 use super::*;
 
 pub(super) fn check_pane_chrome(cx:&mut App) {
-    for width in [860,1024,1420] {
+    for (width,height) in [(760,480),(860,720),(1024,720),(1420,720)] {
         for light in [false,true] {
-            let bounds = Bounds { origin:Default::default(), size:size(px(width as f32),px(720.)) };
+            let bounds = Bounds { origin:Default::default(), size:size(px(width as f32),px(height as f32)) };
             let mut explorer = None;
             let options = WindowOptions { window_bounds:Some(WindowBounds::Windowed(bounds)), ..Default::default() };
             let handle = cx.open_window(options,|win,cx| {
@@ -23,6 +23,10 @@ pub(super) fn check_pane_chrome(cx:&mut App) {
             }).unwrap();
             let entity = explorer.unwrap();
             cx.update_window(handle.into(),|_,win,cx| {
+                super::surfaces::check(win,cx,&entity);
+                // The additional minimum-window case covers the inspector and
+                // modal. Keep the four-pane comparisons on the 720 px baseline.
+                if height==480 { return; }
                 check_disclosures(win,cx,&entity);
                 check_name_header(win,cx,&entity);
                 check_navigation_buttons(win,cx,&entity);
