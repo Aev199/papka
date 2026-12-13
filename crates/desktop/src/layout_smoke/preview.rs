@@ -61,6 +61,7 @@ pub(super) fn check_sheets(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,
     assert_eq!(data.rows[0][1],"1");
     let tail = filemanager_core::table::read(&path,11,100,10).unwrap();
     assert_eq!(tail.rows[0][1],"12");
+    assert_eq!(&tail.rows[0][2..],["4,75e-13","-3,125e-14"]);
     let previous = entity.update(cx,|ui,_| {
         let old = ui.selected.replace(path.clone());
         ui.quick_look = Some(QuickLook::new(path.clone(),QuickContent::Table(Arc::new(data))));

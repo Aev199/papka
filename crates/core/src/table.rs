@@ -144,7 +144,17 @@ fn number(value: f64) -> String {
     if value.fract() == 0.0 && value.abs() < 1e15 {
         return format!("{value:.0}");
     }
-    let digits = (9 - value.abs().log10().floor() as i32).clamp(0, 12) as usize;
+    // Fixed decimal places used to turn small coefficients into 0 or -0.
+    // Keep ordinary decimals through 10^-9, then use a compact exponent
+    // with the same ten-significant-digit limit and a decimal comma.
+    if value.abs() < 1e-9 {
+        let scientific = format!("{value:.9e}");
+        if let Some((mantissa,power)) = scientific.split_once('e') {
+            let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+            return format!("{}e{power}",mantissa.replace('.',","));
+        }
+    }
+    let digits = (9 - value.abs().log10().floor() as i32).clamp(0,18) as usize;
     let text = format!("{value:.digits$}");
     let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
     text.replace('.', ",")
@@ -180,6 +190,19 @@ mod tests {
         assert_eq!(number(-1234.5678), "-1234,5678");
         assert!(is_table(Path::new("Смета.XLSX")));
         assert!(!is_table(Path::new("Записка.docx")));
+    }
+
+    #[test]
+    fn a_nonzero_workbook_value_does_not_appear_to_be_zero() {
+        for (input,expected) in [(4.75e-13,"4,75e-13"),(-3.125e-14,"-3,125e-14"),
+            (1.23456789123e-9,"0,000000001234567891"),(1.0e-8,"0,00000001"),(0.0,"0")] {
+            assert_eq!(cell_text(&calamine::Data::Float(input)),expected);
+        }
+        for input in [f64::MIN_POSITIVE,-f64::MIN_POSITIVE,f64::from_bits(1),-f64::from_bits(1)] {
+            let shown: f64 = number(input).replace(',',".").parse().unwrap();
+            assert_ne!(shown,0.);
+            assert_eq!(shown.is_sign_negative(),input.is_sign_negative());
+        }
     }
 
     #[test]
