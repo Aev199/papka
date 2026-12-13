@@ -99,6 +99,17 @@ function Measure-Transition([string]$name, [string]$keys) {
     }
 }
 
+# USERPROFILE is the fixture root. Windows may create a visible AppData
+# there, so Home can land one row before the intended focus-a directory.
+function Select-MotionStart {
+    Send-Key '{HOME}'
+    $homeItems = @(Copy-Selection)
+    if ($homeItems.Count -eq 1 -and [IO.Path]::GetFileName($homeItems[0]) -eq 'AppData') {
+        Send-Key '{DOWN}'
+    }
+    Assert-Names @('focus-a')
+}
+
 function Test-MotionProfile([string]$profileName) {
     $sample = Join-Path $env:RUNNER_TEMP ('Papka-Review-' + [guid]::NewGuid())
     $data = New-Item -ItemType Directory -Force (Join-Path $sample 'Papka-Test')
@@ -129,8 +140,7 @@ function Test-MotionProfile([string]$profileName) {
             $rect.Right -lt 1020 -or $rect.Bottom -lt 680 -or $screen.Width -ne 1024 -or
             [PapkaWindow]::GetDpiForWindow($window) -ne 96) { throw 'Unexpected hosted window geometry' }
         Send-Key '^1'
-        Send-Key '{HOME}'
-        Assert-Names @('focus-a')
+        Select-MotionStart
         $header = Read-Trace | Select-Object -First 1
         $expected = if ($trial) { '#clocks,80,190' } else { '#clocks,100,220' }
         $last = Trace-Since 0 | Select-Object -Last 1
@@ -145,8 +155,7 @@ function Test-MotionProfile([string]$profileName) {
         Save-Frame "51-$profileName-two" 2
         Measure-Transition 'close' '^+w'
         Save-Frame "51-$profileName-one" 1
-        Send-Key '{HOME}'
-        Assert-Names @('focus-a')
+        Select-MotionStart
         Measure-Transition 'enter' '{ENTER}'
         Assert-Folder (Join-Path $folder 'focus-a')
         Open-TestFolder $deep

@@ -1,3 +1,5 @@
 Integrated beta 109 candidate: storage reparse fixes, project inbox and active project context.
 WOF fixture may be unavailable on hosted Windows; use PAPKA_REQUIRE_WOF_FIXTURE=1 on a supported machine for strict validation.
 Check breadcrumb drop feedback and extended panel scenarios on Windows.
+
+Beta 114 repeat review: repeat only GUI after isolating the focus fixture from AppData (f6df8d0).
