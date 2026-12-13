@@ -1320,8 +1320,8 @@ impl Explorer {
                 .on_click(cx.listener(|this,_,window,cx| {this.about_open=false;this.open_settings(window,cx);})))
             .child(icon_button("about","fm/help.svg","О программе",self.about_open,true)
                 .on_click(cx.listener(|this,_,_,cx| {this.about_open=!this.about_open;cx.notify();})))
-            .child(icon_button("toggle-inspector","fm/panel-right.svg","Панель сведений (Ctrl+I)",self.show_inspector,true)
-                .on_click(cx.listener(|this,_,_,cx| {this.show_inspector=!this.show_inspector;cx.notify();})))
+            .child(icon_button("toggle-inspector","fm/panel-right.svg","Панель сведений (Ctrl+I)",self.inspector_visible(),true)
+                .on_click(cx.listener(|this,_,_,cx| this.toggle_inspector(cx))))
             .when(controls, |bar|bar.child(icon_button("window-minimize","fm/window-minimize.svg","Свернуть",false,true)
                 .on_click(|_,window,_|window.minimize_window()))
             .child(icon_button("window-maximize","fm/window-maximize.svg","Развернуть / восстановить",false,true)
@@ -4957,7 +4957,8 @@ impl Render for Explorer {
         if sidebar_moving {window.request_animation_frame();}
         let available=(window_width-sidebar_width-240.).max(0.);
         let desired=desired.min(available);
-        let (inspector_width,panel_moving)=self.motion.layout.inspector.bounded(if self.show_inspector {desired}else{0.},available,instant,
+        let inspector_visible = self.inspector_visible();
+        let (inspector_width,panel_moving)=self.motion.layout.inspector.bounded(if inspector_visible {desired}else{0.},available,instant,
             std::time::Instant::now(),160);
         if panel_moving {window.request_animation_frame();}
         let pane_width=(window_width-sidebar_width-inspector_width).max(240.);
@@ -4984,18 +4985,18 @@ impl Render for Explorer {
         };
         let mut panels=div().id("workspace-panels").size_full().flex().min_w_0().min_h_0()
             .child(div().id("workspace-body").flex_1().min_w_0().min_h_0().overflow_hidden().child(body));
-        if self.show_inspector || panel_moving {
+        if inspector_visible || panel_moving {
             let opacity=if desired>0. {(inspector_width/desired).clamp(0.,1.)}else{1.};
             let inspector=self.inspector(desired,cx);
             panels=panels.child(chrome_control("inspector-shell").relative().w(px(inspector_width)).flex_none().h_full().overflow_hidden()
                 .child(div().w(px(desired)).h_full().opacity(opacity).child(inspector))
-                .when(self.show_inspector,|shell|shell.child(div().id("inspector-resize").absolute().left_0().top_0().bottom_0().w(px(6.)).cursor_col_resize()
+                .when(inspector_visible,|shell|shell.child(div().id("inspector-resize").absolute().left_0().top_0().bottom_0().w(px(6.)).cursor_col_resize()
                     .hover(|v|v.bg(rgb(BORDER_STRONG)))
                     .on_mouse_down(MouseButton::Left,cx.listener(move|this,event:&MouseDownEvent,_,cx|{
-                        cx.stop_propagation();if this.interface_modal() || !this.show_inspector{return;}
+                        cx.stop_propagation();if this.interface_modal() || !this.inspector_visible(){return;}
                         this.motion.layout.drag=Some(crate::layout_motion::Drag::Inspector{start:event.position.x/px(1.),width:desired});
                     }))))
-                .when(!self.show_inspector,|shell|shell.child(crate::popup_motion::shield())));
+                .when(!inspector_visible,|shell|shell.child(crate::popup_motion::shield())));
         }
 
         // Something that learnt only while drawing that it moves (the tab

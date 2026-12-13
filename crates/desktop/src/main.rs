@@ -2643,18 +2643,41 @@ impl Explorer {
         cx.notify();
     }
 
+    /// The journal can temporarily take the right side without changing
+    /// the user's preference for the file inspector.
+    fn inspector_visible(&self) -> bool {
+        self.show_inspector || self.operation_review
+    }
+
+    fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
+        if self.operation_review {
+            // Ctrl+I and the title bar hide the whole panel, not just its
+            // content. Invalidate the reader before its next wake.
+            self.show_inspector = false;
+            self.toggle_operation_review(cx);
+        } else {
+            self.show_inspector = !self.show_inspector;
+            cx.notify();
+        }
+    }
+
     fn toggle_operation_review(&mut self, cx: &mut Context<Self>) {
-        self.operation_review = !self.operation_review;
         self.operation_review_epoch = self.operation_review_epoch.wrapping_add(1);
-        if !self.operation_review { cx.notify(); return; }
+        self.operation_alerts.clear();
+        if std::mem::take(&mut self.operation_review) { cx.notify(); return; }
         let Some(journal) = self.operation_journal.as_ref().cloned() else {
             self.status = "Журнал операций недоступен".into();
             cx.notify(); return;
         };
+        self.operation_review = true;
+        cx.notify();
         let epoch = self.operation_review_epoch;
-        self.operation_alerts.clear();
         cx.spawn(async move |weak, cx| {
             loop {
+                // Closing during the timer must not start one more hidden read.
+                if !weak.update(cx, |this,_| this.operation_review && this.operation_review_epoch == epoch).unwrap_or(false) {
+                    break;
+                }
                 let worker_journal = journal.clone();
                 let result = cx.background_spawn(async move { worker_journal.recent(30) }).await;
                 let active = weak.update(cx, |this, cx| {

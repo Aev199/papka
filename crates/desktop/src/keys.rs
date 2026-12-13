@@ -1677,8 +1677,7 @@ impl Explorer {
     }
 
     pub(crate) fn key_toggle_inspector(&mut self, _: &ToggleInspector, _: &mut Window, cx: &mut Context<Self>) {
-        self.show_inspector = !self.show_inspector;
-        cx.notify();
+        self.toggle_inspector(cx);
     }
 
     pub(crate) fn key_view_list(&mut self, _: &ViewList, _: &mut Window, cx: &mut Context<Self>) { self.set_view(false, false, cx); }

@@ -720,10 +720,35 @@ fn check_sidebar(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, heig
     entity.update(cx,|ui,cx|ui.toggle_favorite(other,cx));
     assert_eq!(store.favorites().unwrap(),[current,third]);
     assert!(!entity.read(cx).status.contains("Избранное изменилось"));
+    let visible = entity.update(cx,|ui,cx| {
+        let old = ui.show_inspector;
+        ui.show_inspector=false;
+        win.focus(&ui.focus_handle,cx);
+        old
+    });
     draw(win,cx);
+    assert!(RECTS.with_borrow(|r|!r.contains_key("inspector-shell")));
+    click("operation-review",win,cx);
+    assert!(entity.read(cx).operation_review);
+    assert!(RECTS.with_borrow(|r|r.contains_key("inspector-shell")),"operation journal is polling behind a hidden inspector");
+    assert!(rect("inspector-shell").size.width>px(120.));
+    let epoch=entity.read(cx).operation_review_epoch;
+    send_key(win,cx,"ctrl-i");
+    assert!(!entity.read(cx).operation_review && entity.read(cx).operation_review_epoch!=epoch);
+    assert!(RECTS.with_borrow(|r|!r.contains_key("inspector-shell")));
+    click("operation-review",win,cx);
+    click("operation-review",win,cx);
+    assert!(!entity.read(cx).operation_review && !entity.read(cx).show_inspector);
+    assert!(RECTS.with_borrow(|r|!r.contains_key("inspector-shell")));
+    send_key(win,cx,"ctrl-i");
+    assert!(entity.read(cx).show_inspector && !entity.read(cx).operation_review);
     click("operation-review",win,cx);
     assert!(entity.read(cx).operation_review);
     click("operation-review",win,cx);
+    assert!(entity.read(cx).show_inspector && !entity.read(cx).operation_review);
+    assert!(rect("inspector-shell").size.width>px(120.));
+    entity.update(cx,|ui,_|ui.show_inspector=visible);
+    draw(win,cx);
     click("save-workspace",win,cx);
     assert!(entity.read(cx).saving_workspace);
     entity.update(cx, |ui,cx| {
