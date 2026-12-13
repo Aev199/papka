@@ -421,10 +421,11 @@ impl Explorer {
     }
 
     // The active tab and its path form one surface in either colour scheme.
-    fn pane_header(&self, group: GroupId) -> gpui::Rgba {
-        if self.browser.groups.len() == 1 { return rgb(SURFACE); }
-        if group != self.browser.active { return rgb(PANEL); }
-        gpui::rgb(crate::palette::mix(themed(SURFACE), themed(ACCENT_SOFT), 0.38))
+    pub(crate) fn pane_chrome(&self, group: GroupId) -> PaneChrome {
+        let light = is_light();
+        let (night,day) = accents();
+        crate::palette::pane_chrome(light,if light { day } else { night },
+            self.browser.groups.len() > 1,group == self.browser.active)
     }
 
     fn tab_strip(&mut self, group: GroupId, cx: &mut Context<Self>) -> AnyElement {
@@ -533,7 +534,7 @@ impl Explorer {
                 .children(item_overlays(None, self.spring_fill(&crate::spring::SpringTarget::Tab(group, index))))
                 // A new tab widens into its place.
                 .when_some(opening,|tab,open|tab.min_w(px(96.*open)).max_w(px(200.*open)).overflow_hidden().opacity(open))
-                .when(active,|row|row.bg(self.pane_header(group)).text_color(rgb(if focused {TEXT} else {TEXT_MUTED})))
+                .when(active,|row|row.bg(gpui::rgb(self.pane_chrome(group).header)).text_color(rgb(if focused {TEXT} else {TEXT_MUTED})))
                 .when(active && focused && line.is_none(),|row|row.child(div().absolute().top_0().left(px(10.)).right(px(10.)).h(px(2.))
                     .rounded(px(1.)).bg(rgb(ACCENT))))
                 .when(!active,|row|row.text_color(rgb(TEXT_MUTED)).hover(|style|style.bg(rgb(HOVER)).text_color(rgb(TEXT))))
@@ -559,6 +560,8 @@ impl Explorer {
                     this.focus_group(group,cx);
                     this.open_menu(event.position,MenuTarget::Tab(group,index),cx);
                 }));
+            #[cfg(all(test, target_os="linux"))]
+            let tab_element = tab_element.when(active && focused,|tab| tab.child(crate::layout_smoke::probe("focused-tab")));
             strip=strip.child(div().id(("tab-slot",index)).relative().flex_none().h(px(32.)).child(tab_element));
         }
         if extra_width>0.01 {strip=strip.child(div().flex_none().h(px(32.)).w(px(extra_width)));}
@@ -687,7 +690,7 @@ impl Explorer {
             });
         div().id(SharedString::from(format!("group-{}",group.0))).size_full().min_w_0().min_h_0()
             .flex().flex_col().overflow_hidden().border_1()
-            .border_color(rgb(if group==self.browser.active && self.browser.leaves().len()>1 {ACTIVE_PANE} else {BORDER}))
+            .border_color(gpui::rgb(self.pane_chrome(group).frame))
             .on_mouse_down(MouseButton::Left,cx.listener(move |this,_,_,cx|this.focus_group(group,cx)))
             .child(tabs).child(navigation).child(body)
             .when_some(anchor_scroll,|root,(spatial,token,handle)|root.on_prepaint(move|_,_,cx|{
@@ -1354,8 +1357,11 @@ impl Explorer {
         let can_back = pane.can_go_back();
         let can_forward = pane.can_go_forward();
         let can_up = pane.path.parent().is_some();
-        div().w_full().h(px(ui::NAV_BAR_HEIGHT)).flex_none().flex().items_center().gap_1().px_2()
-            .bg(self.pane_header(side)).border_b_1().border_color(rgb(BORDER))
+        let bar = div().w_full().h(px(ui::NAV_BAR_HEIGHT)).flex_none().flex().items_center().gap_1().px_2();
+        #[cfg(all(test, target_os="linux"))]
+        let bar = bar.relative().child(crate::layout_smoke::probe(
+            if side == self.active_side() { "focused-nav" } else { "other-nav" }));
+        bar.bg(gpui::rgb(self.pane_chrome(side).header)).border_b_1().border_color(rgb(BORDER))
             .child(icon_button("back", "fm/arrow-left.svg", "Назад (Alt+←)", false, can_back)
                 .on_click(cx.listener(move |this, _, window, cx| {this.focus_group(side,cx);this.go_back(false,cx);window.focus(&this.focus_handle,cx);})))
             .child(icon_button("forward", "fm/arrow-right.svg", "Вперёд (Alt+→)", false, can_forward)

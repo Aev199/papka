@@ -102,6 +102,26 @@ pub fn resolve_with(light: bool, scheme: usize, color: u32) -> u32 {
     }
 }
 
+/// Resolved colours shared by the current tab, its address and its frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaneChrome {
+    pub header: u32,
+    pub frame: u32,
+}
+
+pub fn pane_chrome(light: bool, scheme: usize, split: bool, active: bool) -> PaneChrome {
+    if !split || !active {
+        return PaneChrome { header: resolve(light,if split { PANEL } else { SURFACE }), frame: resolve(light,BORDER) };
+    }
+    // Start from the adjacent pane, not white: a light accent mixed
+    // into white used to produce almost exactly the inactive grey.
+    let accent = resolve_with(light,scheme,ACCENT);
+    PaneChrome {
+        header: mix(resolve(light,PANEL),accent,if light { 0.09 } else { 0.12 }),
+        frame: mix(resolve_with(light,scheme,ACTIVE_PANE),accent,if light { 0.85 } else { 0.55 }),
+    }
+}
+
 pub fn resolve(light: bool, color: u32) -> u32 {
     if light {
         match color {
@@ -160,6 +180,36 @@ mod tests {
         };
         0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
     }
+    #[test]
+    fn active_pane_is_identifiable_without_recolouring_a_single_window() {
+        let contrast = |a,b| {
+            let (x,y) = (luminance(a),luminance(b));
+            (x.max(y)+0.05)/(x.min(y)+0.05)
+        };
+        for light in [false,true] {
+            for (scheme,choice) in ACCENT_SCHEMES.iter().enumerate() {
+                let single = pane_chrome(light,scheme,false,true);
+                let active = pane_chrome(light,scheme,true,true);
+                let other = pane_chrome(light,scheme,true,false);
+                assert_eq!(single.header,resolve(light,SURFACE));
+                assert_eq!(other.header,resolve(light,PANEL));
+                assert_eq!(single.frame,resolve(light,BORDER));
+                assert_eq!(other.frame,single.frame);
+                // A gentle tint, not a second selection. The edge carries
+                // the stronger signal, including next to the tinted header.
+                let tint = contrast(active.header,other.header);
+                assert!((1.10..1.30).contains(&tint),"{} light={light} tint={tint:.3}",choice.key);
+                for surface in [active.header,single.header,other.header] {
+                    assert!(contrast(active.frame,surface)>=3.0,"{} light={light} frame",choice.key);
+                }
+                for text in [TEXT,TEXT_MUTED] {
+                    assert!(contrast(resolve(light,text),active.header)>=4.5,"{} light={light} text",choice.key);
+                }
+                assert_ne!(active.header,resolve_with(light,scheme,ACCENT_SOFT));
+            }
+        }
+    }
+
     #[test]
     fn secondary_labels_remain_readable_in_both_themes() {
         for light in [false, true] {

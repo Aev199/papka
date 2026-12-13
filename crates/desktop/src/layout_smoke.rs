@@ -4,6 +4,7 @@ use super::*;
 use filemanager_core::{kinds::Kind, labels::Label, places::PlaceKind};
 use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
 
+mod visual;
 mod visits;
 mod workspaces;
 mod creation;
@@ -683,6 +684,7 @@ fn status_and_sidebar() {
         Theme::change(ThemeMode::Dark,None,cx);
         view::apply_component_theme(cx);
         keys::bind(cx);
+        visual::check_pane_chrome(cx);
         for (width, height) in [(640,720), (804,720), (1200,720), (804,1080)] {
             for light in [false,true] {
                 let bounds = Bounds { origin:Default::default(), size:size(px((width+220) as f32),px(height as f32)) };
