@@ -27,6 +27,7 @@ pub(super) fn check_pane_chrome(cx:&mut App) {
                 check_name_header(win,cx,&entity);
                 check_navigation_buttons(win,cx,&entity);
                 check_path_strip(win,cx,&entity);
+                check_sidebar_homonyms(win,cx,&entity);
                 let first = entity.read(cx).active_side();
                 let single = entity.read(cx).pane_chrome(first);
                 assert_eq!(single.header,theme::themed(theme::SURFACE));
@@ -346,4 +347,35 @@ fn check_pane_zoom(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
     assert_eq!(rect("title-drag"),drag);
     assert!(!RECTS.with_borrow(|r|r.contains_key("restore-layout")));
     entity.update(cx,|ui,_|ui.updates.phase=phase);
+}
+
+fn check_sidebar_homonyms(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
+    let root = PathBuf::from(std::env::var_os("PAPKA_LAYOUT_TEST").unwrap()).join("cities");
+    let pinned = ["Омск/РД/Чертежи","Иркутск/РД/Чертежи","Пояснения · Этап"].map(|n|root.join(n));
+    let visits = ["Тула/РД/Сметы","Нижний Новгород/РД/Сметы","Письма"].map(|n|root.join(n));
+    for path in pinned.iter().chain(&visits) { std::fs::create_dir_all(path).unwrap(); }
+    let (side,initial,favorites,recent) = entity.update(cx,|ui,cx| {
+        let side = ui.active_side();
+        let favorites = std::mem::replace(&mut ui.favorites,pinned.to_vec());
+        let recent = std::mem::replace(&mut ui.recent,visits.to_vec());
+        cx.notify();
+        (side,ui.pane_path(side),favorites,recent)
+    });
+    draw(win,cx);
+    let contexts = RECTS.with_borrow(|r|r.get("sidebar-context").cloned().unwrap_or_default());
+    println!("sidebar contexts={:?}",contexts.iter().map(|r|r.size.width).collect::<Vec<_>>());
+    assert_eq!(contexts.len(),4, "only duplicate names need their project");
+    assert!(contexts.iter().all(|r|r.left()==px(40.) && r.size.width>px(20.)));
+    assert!(contexts[0].size.width<contexts[1].size.width);
+    assert!(contexts[2].size.width<contexts[3].size.width);
+    press_at(win,cx,MouseButton::Left,contexts[1].center());
+    assert_eq!(entity.read(cx).pane_path(side),pinned[1]);
+    click("sidebar-context",win,cx);
+    assert_eq!(entity.read(cx).pane_path(side),visits[1]);
+    entity.update(cx,|ui,cx| {
+        assert_eq!(ui.favorites,pinned);
+        ui.navigate_side(side,&initial,None,cx);
+        ui.favorites=favorites;
+        ui.recent=recent;
+    });
 }

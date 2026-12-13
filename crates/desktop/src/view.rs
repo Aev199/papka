@@ -401,6 +401,21 @@ fn sidebar_row_style(row: Stateful<Div>, active: bool) -> Stateful<Div> {
         .active(|style| style.bg(rgb(PRESSED)).text_color(rgb(TEXT)))
 }
 
+/// Use the same distinguishing parent as the tabs. Keep room for the
+/// actual folder at the end, even when the project name is very long.
+fn sidebar_destination(path: &Path, title: String) -> Div {
+    let label = div().flex_1().min_w_0().truncate();
+    let leaf = browser::display_name(path);
+    let Some(context) = title.strip_suffix(&leaf).and_then(|s| s.strip_suffix(" · ")) else {
+        return label.child(title);
+    };
+    let context = div().min_w_0().truncate().text_size(px(ui::SECONDARY_TEXT)).child(context.to_owned());
+    #[cfg(all(test, target_os = "linux"))]
+    let context = context.relative().child(crate::layout_smoke::probe("sidebar-context"));
+    label.flex().items_center().gap_1().child(context)
+        .child(div().flex_none().max_w(px(88.)).truncate().child(format!("· {leaf}")))
+}
+
 fn entry_icon(entry: &Entry) -> (&'static str, u32) {
     if entry.is_directory {
         ("fm/folder-fill.svg", FOLDER)
@@ -1515,12 +1530,14 @@ impl Explorer {
                     }))));
         let height = ui::SIDEBAR_ROW_HEIGHT * self.favorites.len() as f32;
         let mut body = div().flex_none().flex().flex_col();
-        for (index,path) in self.favorites.iter().enumerate() {
-            let target=path.clone();let tip=path.display().to_string();let name=browser::display_name(path);let drag_name=name.clone();
+        // A changing recent list must never relabel pinned destinations.
+        for (index,(path,name)) in self.favorites.iter().zip(tab_titles(&self.favorites)).enumerate() {
+            let target=path.clone();let tip=path.display().to_string();let drag_name=name.clone();
             let active = path == &current;
             body=body.child(sidebar_row_style(div().id(SharedString::from(format!("favorite-{}", path.display())))
                 .mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(), active)
-                .child(icon("fm/sidebar-folder.svg", if active { ACCENT } else { FOLDER })).child(div().flex_1().min_w_0().truncate().child(name))
+                .child(icon("fm/sidebar-folder.svg", if active { ACCENT } else { FOLDER }))
+                .child(sidebar_destination(path,name))
                 .tooltip(move |window,cx|Tooltip::new(tip.clone()).build(window,cx))
                 .on_click(cx.listener(move |this,_,_,cx|this.navigate_side(this.active_side(),&target,None,cx)))
                 .on_mouse_down(MouseButton::Right,cx.listener(move |this,event: &MouseDownEvent,_,cx|this.open_menu(event.position,MenuTarget::Favorite(index),cx)))
@@ -1611,13 +1628,14 @@ impl Explorer {
             side = side.child(self.section("Недавние", cx));
             let height = ui::SIDEBAR_ROW_HEIGHT * recent.len() as f32;
             let mut body = div().flex_none().flex().flex_col();
-            for path in recent {
+            let titles = tab_titles(&recent);
+            for (path,title) in recent.into_iter().zip(titles) {
                 let target = path.clone(); let tip = path.display().to_string(); let menu_path = path.clone();
                 let active = path == current;
                 body = body.child(sidebar_row_style(div().id(SharedString::from(format!("recent-{}", path.display())))
                     .mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(), active)
                     .child(icon("fm/sidebar-history.svg", if active { ACCENT } else { TEXT_MUTED }))
-                    .child(div().flex_1().min_w_0().truncate().child(browser::display_name(&path)))
+                    .child(sidebar_destination(&path,title))
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| this.navigate_side(this.active_side(), &target, None, cx)))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx|
