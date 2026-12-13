@@ -9,7 +9,7 @@ pub struct Table {
     pub sheets: Vec<String>,
     pub sheet: usize,
     pub rows: Vec<Vec<String>>,
-    /// More rows or columns than shown.
+    /// More rows or columns than shown, or the preview reached its byte limit.
     pub cut: bool,
 }
 
@@ -35,11 +35,19 @@ fn read_unguarded(path: &Path, sheet: usize, max_rows: usize, max_columns: usize
 }
 
 fn read_csv(path: &Path, max_rows: usize, max_columns: usize) -> io::Result<Table> {
+    const LIMIT: usize = 4 * 1024 * 1024;
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?.take(4 * 1024 * 1024).read_to_end(&mut bytes)?;
-    let text = decode(&bytes);
+    let mut file = std::fs::File::open(path)?;
+    file.by_ref().take(LIMIT as u64).read_to_end(&mut bytes)?;
+    // A full buffer isn't necessarily a partial file. Probe a single byte
+    // on the same stream without decoding it or trusting stale metadata.
+    let partial = bytes.len() == LIMIT && file.read(&mut [0u8])? != 0;
+    let text = decode(&bytes,partial);
     let delimiter = if extension(path) == "tsv" { '\t' } else { guess_delimiter(&text) };
-    let (mut rows, mut cut) = parse_csv(&text, delimiter, max_rows);
+    let (mut rows, mut cut) = parse_csv(&text, delimiter, max_rows, partial);
+    if partial && rows.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "первая строка не помещается в предпросмотр"));
+    }
     for row in &mut rows {
         if row.len() > max_columns { row.truncate(max_columns); cut = true; }
     }
@@ -47,12 +55,12 @@ fn read_csv(path: &Path, max_rows: usize, max_columns: usize) -> io::Result<Tabl
 }
 
 /// UTF-8 (with or without a BOM), else Windows-1251, as Russian Excel saves.
-fn decode(bytes: &[u8]) -> String {
+fn decode(bytes: &[u8], partial: bool) -> String {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_owned(),
         // A cut in the middle of a character at the 4 MB limit.
-        Err(error) if error.error_len().is_none() => String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned(),
+        Err(error) if partial && error.error_len().is_none() => String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned(),
         Err(_) => encoding_rs::WINDOWS_1251.decode(bytes).0.into_owned(),
     }
 }
@@ -76,7 +84,7 @@ fn guess_delimiter(text: &str) -> char {
 }
 
 /// Fields with quotes, doubled quotes and line breaks inside quotes.
-fn parse_csv(text: &str, delimiter: char, max_rows: usize) -> (Vec<Vec<String>>, bool) {
+fn parse_csv(text: &str, delimiter: char, max_rows: usize, partial: bool) -> (Vec<Vec<String>>, bool) {
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
@@ -97,12 +105,15 @@ fn parse_csv(text: &str, delimiter: char, max_rows: usize) -> (Vec<Vec<String>>,
             '\n' => {
                 row.push(std::mem::take(&mut field));
                 rows.push(std::mem::take(&mut row));
-                if rows.len() == max_rows { return (rows, chars.peek().is_some()); }
+                if rows.len() == max_rows { return (rows, partial || chars.peek().is_some()); }
             }
             c if c == delimiter => row.push(std::mem::take(&mut field)),
             _ => field.push(c),
         }
     }
+    // Only EOF can complete a final record without an unquoted newline.
+    // Never show the prefix of a number or a quoted field as a real value.
+    if partial { return (rows,true); }
     if !field.is_empty() || !row.is_empty() {
         row.push(field);
         rows.push(row);
@@ -178,6 +189,58 @@ mod tests {
         let first = read(&path, 0, 1, 10).unwrap();
         assert_eq!(first.rows.len(), 1);
         assert!(first.cut);
+    }
+
+    #[test]
+    fn a_truncated_csv_prefix_never_invents_a_complete_quantity() {
+        const LIMIT: usize = 4*1024*1024;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Сводная.csv");
+        let head = "Марка;Описание;Количество\n";
+        // The visible prefix ends in the digit 1 of 12000, not a full value.
+        let mut bytes = format!("{head}П1;\"фундамент\n").into_bytes();
+        bytes.resize(LIMIT-3,b'x');
+        bytes.extend_from_slice(b"\";12000\n");
+        std::fs::write(&path,&bytes).unwrap();
+        let preview = read(&path,0,200,30).unwrap();
+        assert!(preview.cut,"4 MiB preview claimed to be the entire file");
+        assert_eq!(preview.rows.len(),1);
+        assert_eq!(preview.rows[0],["Марка","Описание","Количество"]);
+
+        // No accidental case split at a quoted newline or half a Cyrillic letter.
+        bytes.truncate(LIMIT-3);
+        bytes.extend_from_slice("\nXЯя\"\n".as_bytes());
+        std::fs::write(&path,&bytes).unwrap();
+        let preview = read(&path,0,200,30).unwrap();
+        assert!(preview.cut);
+        assert_eq!(preview.rows.len(),1);
+        assert_eq!(preview.rows[0][0],"Марка");
+
+        // An exact-size file with no terminal newline has a genuine last record.
+        let mut exact = head.as_bytes().to_vec();
+        exact.resize(LIMIT-2,b'x');
+        exact.extend_from_slice(b";7");
+        std::fs::write(&path,&exact).unwrap();
+        let full = read(&path,0,200,30).unwrap();
+        assert!(!full.cut);
+        assert_eq!(full.rows.len(),2);
+        assert_eq!(full.rows[1][1],"7");
+
+        // If there isn't even one complete record, don't call the file empty.
+        let oversized = vec![b'X'; LIMIT+1];
+        std::fs::write(&path,oversized).unwrap();
+        assert!(read(&path,0,200,30).is_err());
+    }
+
+    #[test]
+    fn a_final_windows_1251_letter_is_not_a_cut_utf8_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Таблица.tsv");
+        let (bytes,_,_) = encoding_rs::WINDOWS_1251.encode("id\tcode\n1\tР");
+        std::fs::write(&path,&bytes).unwrap();
+        let table = read(&path,0,200,30).unwrap();
+        assert_eq!(table.rows[1],["1","Р"]);
+        assert!(!table.cut);
     }
 
     #[test]
