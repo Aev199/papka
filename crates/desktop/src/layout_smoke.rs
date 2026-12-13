@@ -100,6 +100,34 @@ fn configure(ui: &mut Explorer, win: &mut Window, cx: &mut Context<Explorer>, li
     ui.collapsed.clear();
 }
 
+// GUI #45 frame 49-window-640: minimum client width 760, sidebar
+// visible, an 84px field and only three letters typed. Check the actual
+// editable viewport, not the outer width which includes both icons.
+fn check_short_filter(win:&mut Window, cx:&mut App, entity:&Entity<Explorer>, light:bool) {
+    for query in ["out","РД1"] {
+        entity.update(cx,|ui,cx| {
+            ui.transfers=Default::default();
+            ui.filter_open=true;
+            ui.filter=query.into();
+            ui.search_input.update(cx,|input,cx|input.set_value(query,win,cx));
+            win.focus(&ui.search_input.focus_handle(cx),cx);
+            cx.notify();
+        });
+        draw(win,cx);
+        send_key(win,cx,"end");
+        draw(win,cx);
+        let field = rect("filter-field");
+        let input = entity.read(cx).search_input.read(cx);
+        assert_eq!(&*input.value(),query);
+        let text = input.text_bounds().unwrap();
+        let ink = input.range_to_bounds(&(0..query.len())).unwrap();
+        let offset = input.scroll_offset().x;
+        println!("quick input light={light} {query}: field={:?} text={:?} needed={:?} x={offset:?}",field.size.width,text.size.width,ink.size.width);
+        assert!(field.right() <= rect("kind-filter").left());
+        assert!(ink.size.width <= text.size.width && offset==px(0.), "short filter clipped: {query}");
+    }
+}
+
 fn check_status(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, width: usize, light: bool) {
     draw(win,cx);
     assert_eq!(rect("status-bar").size.width, px(width as f32));
@@ -818,7 +846,7 @@ fn status_and_sidebar() {
         view::apply_component_theme(cx);
         keys::bind(cx);
         visual::check_pane_chrome(cx);
-        for (width, height) in [(640,720), (804,720), (1200,720), (804,1080)] {
+        for (width, height) in [(540,680), (640,720), (804,720), (1200,720), (804,1080)] {
             for light in [false,true] {
                 let bounds = Bounds { origin:Default::default(), size:size(px((width+220) as f32),px(height as f32)) };
                 let mut explorer = None;
@@ -832,6 +860,10 @@ fn status_and_sidebar() {
                 let entity = explorer.unwrap();
                 let mut reflow = None;
                 cx.update_window(handle.into(), |_,win,cx| {
+                    if width == 540 {
+                        check_short_filter(win,cx,&entity,light);
+                        return;
+                    }
                     check_status(win,cx,&entity,width,light);
                     if width == 640 && !light {
                         check_reopen_visit(win,cx,&entity,&root);

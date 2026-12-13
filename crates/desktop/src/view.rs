@@ -3566,7 +3566,10 @@ impl Explorer {
                         "↑ ↓ — перейти к файлам, Enter — открыть, Shift+Enter — искать во вложенных папках, Esc — закрыть фильтр."
                     }).build(window, cx) })
                     .child(Input::new(&self.search_input).h(px(24.)).text_size(px(ui::SECONDARY_TEXT))
-                        .prefix(small_icon("fm/search.svg", TEXT_DIM)).cleanable(true))))
+                        // Preserve the clear action and neighbouring controls.
+                        // At 84px two icons scroll even a three-letter query.
+                        .when(layout.input >= 100., |input| input.prefix(small_icon("fm/search.svg", TEXT_DIM)))
+                        .cleanable(true))))
             // «Тип»: only drawings, PDF, … in this pane, in one click.
             .when(!card, |this| this.child({
                 let active = self.kinds.get(self.browser.active).is_some();
