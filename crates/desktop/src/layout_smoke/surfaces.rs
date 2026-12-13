@@ -82,6 +82,14 @@ fn check_menu_focus(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
     let first = mark();
     send_key(win,cx,"down");
     let parent = mark();
+    let arrow = |row:Rect, width:f32| RECTS.with_borrow(|r| {
+        let signs = r.get("menu-cascade-arrow").map(Vec::as_slice).unwrap_or_default();
+        let aligned: Vec<_> = signs.iter().filter(|sign|
+            sign.center().y==row.center().y && sign.right()==row.left()+px(width-8.)).collect();
+        assert_eq!(aligned.len(),1,"no arrow beside {row:?} in {signs:?}");
+        assert_eq!(aligned[0].size,size(px(14.),px(14.)));
+    });
+    arrow(parent,290.);
     assert_eq!(parent.left(),first.left());
     assert!(parent.top()>first.top());
     send_key(win,cx,"right");
@@ -109,7 +117,8 @@ fn check_menu_focus(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
         entity.update(cx,|ui,cx| {
             let file = before[0].clone();
             ui.open_menu(gpui::point(px(24.),px(20.)),MenuTarget::Entry(file.clone()),cx);
-            let inner = Item::submenu("Раздел",vec![Item::command("Элемент",1)]);
+            let mut inner = Item::submenu("Раздел",vec![Item::command("Элемент",1)]);
+            inner.checked=true; // A check on the left must not suppress the disclosure on the right.
             ui.context_menu.as_mut().unwrap().shell = crate::shell_actions::ShellActions::Ready {
                 token:1, paths:vec![file], items:vec![Item::submenu("Группа",vec![inner])], loading:Default::default(),
             };
@@ -119,6 +128,7 @@ fn check_menu_focus(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
         let outer = mark();
         send_key(win,cx,"right");
         let middle = mark();
+        arrow(middle,235.);
         send_key(win,cx,"right");
         assert!(mark().left()>middle.left() && middle.left()>outer.left());
         send_key(win,cx,"left");

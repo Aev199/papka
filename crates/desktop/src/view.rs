@@ -3599,6 +3599,17 @@ impl Explorer {
         danger: bool,
         enabled: bool,
     ) -> Stateful<Div> {
+        Self::menu_row(id,icon_path,label,danger,enabled)
+            .child(div().flex_none().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).child(shortcut))
+    }
+
+    fn menu_row(
+        id: impl Into<ElementId>,
+        icon_path: &'static str,
+        label: impl Into<SharedString>,
+        danger: bool,
+        enabled: bool,
+    ) -> Stateful<Div> {
         let color = if !enabled { TEXT_DIM } else if danger { DANGER } else { TEXT };
         let label: SharedString = label.into();
         let tip = label.clone();
@@ -3610,7 +3621,14 @@ impl Explorer {
             .when(tip.chars().count() > 34, |this| this.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
             .child(small_icon(icon_path, if !enabled { TEXT_DIM } else if danger { DANGER } else { TEXT_MUTED }))
             .child(div().flex_1().min_w_0().truncate().child(label))
-            .child(div().flex_none().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).child(shortcut))
+    }
+
+    fn menu_arrow(enabled:bool) -> Div {
+        let arrow = div().flex_none().relative()
+            .child(small_icon("fm/chevron-right.svg", if enabled { TEXT_MUTED } else { TEXT_DIM }));
+        #[cfg(all(test, target_os = "linux"))]
+        let arrow = arrow.child(crate::layout_smoke::probe("menu-cascade-arrow"));
+        arrow
     }
 
     fn load_shell_new(&mut self, cx: &mut Context<Self>) {
@@ -3633,7 +3651,7 @@ impl Explorer {
         let anchors = menu.cascade.anchors.clone();
         let active = menu.cascade.open.as_ref().is_some_and(|open| open.kind == kind)
             || menu.cascade.focused == Some(kind);
-        Self::menu_item(id, glyph, label, "›", false, enabled)
+        Self::menu_row(id, glyph, label, false, enabled).child(Self::menu_arrow(enabled))
             .when(active, |row| row.bg(rgb(HOVER)))
             .on_prepaint(move |bounds, _, _| {
                 anchors.borrow_mut().insert(kind, cascade_menu::Rect {
@@ -3693,7 +3711,7 @@ impl Explorer {
             return items.iter().map(|item| {
                 let folds = !item.children.is_empty() || item.submenu.is_some();
                 let can_fold = matches!(kind, CascadeKind::Shell(_)) && folds;
-                let glyph = if item.checked { "fm/check.svg" } else if folds { "fm/chevron-right.svg" } else { "fm/command.svg" };
+                let glyph = if item.checked { "fm/check.svg" } else { "fm/command.svg" };
                 let label = if item.separator { "────────────".into() } else if folds && !can_fold {
                     format!("{} (в меню Проводника)", item.label)
                 } else { item.label.clone() };
@@ -3893,11 +3911,13 @@ impl Explorer {
                     item = item.child(div().size(px(12.)).rounded_full().bg(rgb(crate::labels::color(*label))));
                 }
             }
-            let child_kind = if let CascadeKind::Shell(top) = kind {
+            let branch = if let CascadeKind::Shell(top) = kind {
                 Self::shell_cascade_rows(menu, kind).and_then(|rows| rows.get(index))
-                    .filter(|item| item.enabled && (!item.children.is_empty() || item.submenu.is_some()))
+                    .filter(|item| !item.children.is_empty() || item.submenu.is_some())
                     .map(|_| CascadeKind::ShellChild(top, index))
             } else { None };
+            if branch.is_some() { item = item.child(Self::menu_arrow(enabled)); }
+            let child_kind = branch.filter(|_| enabled);
             if let Some(child) = child_kind {
                 let anchors = menu.cascade.anchors.clone();
                 item = item.on_prepaint(move |bounds, _, _| {
