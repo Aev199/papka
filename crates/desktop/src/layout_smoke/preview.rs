@@ -51,8 +51,7 @@ pub(super) fn check_open(win: &mut Window, cx: &mut App, entity: &Entity<Explore
     }
 }
 
-/// Deterministic page metadata; this checks the real keyboard route, not
-/// the Windows PDF renderer. No document is sent to a desktop application.
+/// An actual workbook decoded by the production reader at two column limits.
 pub(super) fn check_sheets(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,width:usize) {
     use crate::quick_look::{QuickContent,QuickLook};
     let path = PathBuf::from(std::env::var_os("PAPKA_LAYOUT_TEST").unwrap()).join("Ведомость.xlsx");
@@ -61,6 +60,9 @@ pub(super) fn check_sheets(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,
     assert_eq!(data.rows[0][1],"1");
     let tail = filemanager_core::table::read(&path,11,100,10).unwrap();
     assert_eq!(tail.rows[0][1],"12");
+    let partial = filemanager_core::table::read(&path,11,100,2).unwrap();
+    assert!(partial.cut && !tail.cut);
+    assert_eq!(partial.rows[0],tail.rows[0][..2]);
     assert_eq!(&tail.rows[0][2..],["4,75e-13","-3,125e-14"]);
     let previous = entity.update(cx,|ui,_| {
         let old = ui.selected.replace(path.clone());
@@ -103,14 +105,39 @@ pub(super) fn check_sheets(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,
     draw(win,cx);
     let shown = tabs()[11];
     assert!(shown.left()>=strip.left() && shown.right()<=strip.right(),"selected last sheet hidden");
+    let commands=["quick-sheet-prev","quick-sheet-strip","quick-sheet-next"];
+    let standard = commands.map(rect);
+    let has_warning = || RECTS.with_borrow(|r|r.contains_key("quick-look-cut"));
+    assert!(!has_warning());
+    entity.update(cx,|ui,_|ui.quick_look.as_mut().unwrap().stage(QuickContent::Table(Arc::new(partial))));
+    draw(win,cx);
+    assert!(has_warning(),"multi-sheet workbook hides the partial data notice");
+    let warning = rect("quick-look-cut");
+    let caption = "Показано начало листа";
+    let mut font = win.text_style().font();
+    font.weight = gpui::FontWeight::SEMIBOLD;
+    let run = gpui::TextRun {len:caption.len(),font,color:gpui::black(),
+        background_color:None,underline:None,strikethrough:None,letter_spacing:None};
+    let needed = win.text_system().shape_line(caption.into(),px(ui_tokens::CAPTION_TEXT),&[run],None).width;
+    println!("XLSX {width} notice={:?}/{needed:?}",warning.size.width);
+    assert!(warning.size.width+px(1.)>=needed);
+    assert!(warning.left()>=rect("quick-sheet-next").right()+px(12.));
+    assert_eq!(commands.map(rect),standard);
     click("quick-sheet-next",win,cx);
     assert!(!pending(cx),"next on the last sheet should not reload");
     click("quick-sheet-prev",win,cx);
     assert!(pending(cx),"previous sheet button did not request a sheet");
+    draw(win,cx);
+    assert_eq!(commands.map(rect),standard);
+    let progress=rect("quick-look-loading");
+    assert!(progress.left()>=rect("quick-sheet-next").right()+px(12.));
+    assert!(progress.right()+px(12.)<=rect("quick-look-cut").left());
     let back = filemanager_core::table::read(&path,10,100,10).unwrap();
     assert_eq!(back.rows[0][1],"11");
     entity.update(cx,|ui,_|ui.quick_look.as_mut().unwrap().stage(QuickContent::Table(Arc::new(back))));
     draw(win,cx);
+    assert!(!has_warning(),"previous sheet inherited a stale partial data notice");
+    assert_eq!(commands.map(rect),standard);
     let previous_tab = tabs()[10];
     assert!(previous_tab.left()>=strip.left() && previous_tab.right()<=strip.right(),"arrow selected an offscreen sheet");
     entity.update(cx,|ui,_| {
@@ -120,6 +147,8 @@ pub(super) fn check_sheets(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,
     draw(win,cx);
 }
 
+/// Deterministic page metadata; this checks the real keyboard route, not
+/// the Windows PDF renderer. No document is sent to a desktop application.
 pub(super) fn check_pager(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,width:usize) {
     use crate::quick_look::{QuickContent,QuickLook};
     let image = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/app/icon.png");

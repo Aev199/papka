@@ -1164,7 +1164,17 @@ impl Explorer {
             "Пробел или Esc — закрыть · ↑ ↓ — соседние файлы"
         };
         let compact_pdf = matches!(look.content,QuickContent::Pdf { .. }) && window_width < 1024.;
-        let hint = if compact_pdf { "Колесо — масштаб · ↑ ↓ — файлы · Esc — закрыть" } else { full_hint };
+        // Multi-sheet books use the left side for tabs, not the usual
+        // truncation notice. Give the notice priority over keyboard help.
+        let (sheets,partial) = match &look.content {
+            QuickContent::Table(table) if table.sheets.len()>1 => (true,table.cut),
+            _ => (false,false),
+        };
+        let hint = if compact_pdf { "Колесо — масштаб · ↑ ↓ — файлы · Esc — закрыть" }
+            else if partial { "Показано начало листа" }
+            else if sheets { "↑ ↓ — файлы · Esc — закрыть" }
+            else { full_hint };
+        let hint_id = if partial { "quick-look-cut" } else { "quick-look-hint" };
         let (open, preview) = (path.clone(), path.clone());
         let open_button = text_button("quick-look-open", "Открыть", ButtonKind::Ghost);
         #[cfg(all(test, target_os = "linux"))]
@@ -1185,9 +1195,13 @@ impl Explorer {
             .child(div().flex_1().min_h_0().p_2().flex().items_center().justify_center().child(body))
             .child(div().h(px(30.)).flex_none().px_3().flex().items_center().gap_3().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
                 .child(div().flex_1().min_w_0().child(footer))
-                .when(loading,|bar|bar.child(chrome_control("quick-look-loading").relative().flex_none().child("Загрузка…")))
-                .child(chrome_control("quick-look-hint").relative().flex_none().child(hint)
-                    .when(compact_pdf,|tip|tip.tooltip(move |win,cx|Tooltip::new(full_hint).build(win,cx)))));
+                .child(div().flex_none().flex().items_center().gap_3().justify_end()
+                    // Keep both arrows still while another sheet is loading.
+                    .when(sheets,|bar|bar.min_w(px(240.)))
+                    .when(loading,|bar|bar.child(chrome_control("quick-look-loading").relative().flex_none().child("Загрузка…")))
+                    .child(chrome_control(hint_id).relative().flex_none().child(hint)
+                        .when(partial,|label|label.text_color(rgb(TEXT_MUTED)).font_weight(gpui::FontWeight::SEMIBOLD))
+                        .when(compact_pdf||sheets,|tip|tip.tooltip(move |win,cx|Tooltip::new(full_hint).build(win,cx))))));
         div().id("quick-look-backdrop").absolute().inset_0().flex().items_center().justify_center()
             .bg(rgba(0x00000080))
             .on_mouse_down(MouseButton::Left, cx.listener(|this,_,_,cx| {this.close_quick_look(cx);}))
