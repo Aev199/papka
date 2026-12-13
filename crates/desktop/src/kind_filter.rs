@@ -31,7 +31,7 @@ impl Explorer {
             }
             None => {
                 self.kinds.by_pane.remove(&group);
-                self.status = "Показаны файлы всех типов".into();
+                self.status = "Фильтр по типу снят".into();
             }
         }
         self.context_menu = None;

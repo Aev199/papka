@@ -1,5 +1,6 @@
 //! Independent tab groups and a bounded split tree. Only directory paths are stored.
 use crate::browser::{Pane, display_name};
+use crate::marked::Marked;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -224,6 +225,23 @@ impl Workspace {
     pub fn group_mut(&mut self, id: GroupId) -> Option<&mut Group> { self.groups.iter_mut().find(|g|g.id == id) }
     pub fn active_group(&self) -> &Group { self.group(self.active).unwrap() }
     pub fn active_group_mut(&mut self) -> &mut Group { self.group_mut(self.active).unwrap() }
+    /// Resolve a row against its own visible tab *before* a press changes
+    /// focus. Equal folder paths are not interchangeable between panes.
+    pub fn entry_batch<'a>(&'a self, id: GroupId, path: &Path, live: &'a Marked) -> Option<&'a Marked> {
+        let marks = if id == self.active {
+            live
+        } else {
+            let group = self.group(id)?;
+            group.tabs[group.active_tab].pane.saved_marks()?
+        };
+        marks.contains(path).then_some(marks)
+    }
+
+    pub fn entry_paths(&self, id: GroupId, path: &Path, live: &Marked) -> std::sync::Arc<Vec<PathBuf>> {
+        self.entry_batch(id, path, live).map(Marked::drag_snapshot)
+            .unwrap_or_else(|| std::sync::Arc::new(vec![path.to_owned()]))
+    }
+
     pub fn active_tab(&self) -> &Tab { let g = self.active_group(); &g.tabs[g.active_tab] }
     pub fn active_pane(&self) -> &Pane { &self.active_tab().pane }
     pub fn active_pane_mut(&mut self) -> &mut Pane { &mut self.active_mut().pane }
@@ -531,6 +549,79 @@ pub fn tab_titles(paths: &[PathBuf]) -> Vec<String> {
 #[cfg(test)]
 mod tab_view_tests {
     use super::*;
+
+    #[test]
+    fn a_cursor_outside_the_marks_is_not_a_batch_but_one_real_mark_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(tmp.path()).unwrap();
+        let left = ws.active;
+        let cursor = tmp.path().join("cursor");
+        let marked: Marked = vec![tmp.path().join("only-mark")].into();
+        ws.active_pane_mut().remember_view(crate::browser::NavigationView {
+            selected: Some(cursor.clone()), marked: marked.clone(), ..Default::default()
+        });
+        let right = ws.split(left, Edge::Right, None).unwrap();
+        for active in [right, left] {
+            ws.focus(active);
+            assert!(ws.entry_batch(left, &cursor, &marked).is_none());
+            assert_eq!(ws.entry_paths(left, &cursor, &marked).as_slice(), std::slice::from_ref(&cursor));
+            assert_eq!(ws.entry_batch(left, &marked[0], &marked), Some(&marked));
+        }
+    }
+
+    #[test]
+    fn both_buttons_use_the_source_tab_even_if_another_pane_shows_the_same_folder() {
+        use crate::{browser::NavigationView, marked::Marked, operations::DropZone};
+        use std::{fs, sync::Arc};
+
+        for mode in [ViewMode::List, ViewMode::Columns, ViewMode::Thumbnails] {
+            for shared in [true, false] {
+                let tmp = tempfile::tempdir().unwrap();
+                let mut ws = Workspace::new(tmp.path()).unwrap();
+                let root = ws.active_pane().path.clone();
+                let folder = root.join("A").join("РД");
+                let other = if shared { folder.clone() } else { root.join("B").join("РД") };
+                for dir in [&folder, &other] {
+                    fs::create_dir_all(dir).unwrap();
+                    for name in ["c", "b", "d", "a"] { fs::write(dir.join(name), name).unwrap(); }
+                }
+                let left = ws.active;
+                ws.active_pane_mut().navigate(&folder).unwrap();
+                ws.active_group_mut().set_view(mode);
+                let marked: Marked = ["d", "b", "a"].map(|p| folder.join(p)).to_vec().into();
+                ws.active_pane_mut().remember_view(NavigationView {
+                    selected: Some(marked[1].clone()), marked: marked.clone(), ..Default::default()
+                });
+                let right = ws.split(left, Edge::Right, None).unwrap();
+                ws.active_pane_mut().navigate(&other).unwrap();
+                let live: Marked = ["b", "c"].map(|p| other.join(p)).to_vec().into();
+                let group = ws.entry_paths(left, &folder.join("b"), &live);
+                let single = ws.entry_paths(left, &folder.join("c"), &live);
+                assert!(Arc::ptr_eq(&group, &marked.drag_snapshot()));
+                assert_eq!(group.as_slice(), &*marked);
+                assert_eq!(single.as_slice(), &[folder.join("c")]);
+                assert_eq!(ws.entry_paths(right, &other.join("b"), &live).as_slice(), &*live);
+                // A cancelled press has neither mutated a selection nor transferred files.
+                assert_eq!(ws.active, right);
+                assert_eq!(fs::read_dir(&folder).unwrap().count(), 4);
+                assert_eq!(fs::read_dir(&other).unwrap().count(), 4);
+                for (dir, paths, names) in [("batch", group, vec!["a", "b", "d"]), ("single", single, vec!["c"])] {
+                    let to = root.join(dir);
+                    fs::create_dir(&to).unwrap();
+                    let mut zone = DropZone::default();
+                    for path in paths.iter() { zone.add(path).unwrap(); }
+                    for (_, result) in zone.copy_to(&to) { result.unwrap(); }
+                    assert_eq!(fs::read_dir(&to).unwrap().count(), names.len());
+                    for name in names { assert_eq!(fs::read_to_string(to.join(name)).unwrap(), name); }
+                }
+                // A second tab at the very same path owns different marks.
+                ws.new_tab(left, &folder).unwrap();
+                ws.focus(right);
+                assert_eq!(ws.entry_paths(left, &folder.join("b"), &live).as_slice(), &[folder.join("b")]);
+            }
+        }
+    }
+
     #[test]
     fn each_tab_keeps_its_view_through_move_split_and_reopen() {
         let dir = tempfile::tempdir().unwrap();

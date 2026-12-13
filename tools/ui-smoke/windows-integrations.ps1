@@ -64,11 +64,18 @@ foreach ($entry in $samples) {
     }
     [IO.File]::WriteAllBytes((Join-Path $drawings $entry.name), $bytes)
 }
-if ($ready) {
-    Open-TestFolder $drawings
+# Native Quick Look does not prove a particular CAD/Office handler is
+# installed. Run the local workbook/empty-file cases even without DWG access.
+$documents = [IO.Directory]::CreateDirectory((Join-Path $sample 'documents')).FullName
+python (Join-Path $PSScriptRoot 'preview-workbook.py') (Join-Path $documents 'A-Table.xlsx')
+if ($LASTEXITCODE -ne 0) { throw 'Cannot create the Quick Look workbook' }
+[IO.File]::WriteAllText((Join-Path $documents 'B-Empty.xlsx'),'')
+[IO.File]::WriteAllText((Join-Path $documents 'C-Empty.dwg'),'')
+function Test-Previews([string]$directory, $cases) {
+    Open-TestFolder $directory
     Send-Key '{HOME}'
     $index = 0
-    foreach ($entry in $samples) {
+    foreach ($entry in $cases) {
         if ($index) { Send-Key '{DOWN}' }
         Assert-Names @($entry.name)
         $startFrame = Trace-Count
@@ -81,12 +88,18 @@ if ($ready) {
         if (!$frame -or [int]$frame.preview -ne $entry.kind) { Record-CheckFailure "Wrong preview for $($entry.name)" }
         Start-Sleep -Milliseconds 650
         Save-Window "47-$($entry.name)"
-        Write-Host "Native DWG: $($entry.name) preview=$($frame.preview)"
+        Write-Host "Quick Look: $($entry.name) expected=$($entry.kind) preview=$($frame.preview)"
         Send-Key '{ESC}'
         Assert-Names @($entry.name)
         $index++
     }
 }
+if ($ready) { Test-Previews $drawings $samples }
+Test-Previews $documents @(
+    @{name='A-Table.xlsx'; kind=5},
+    @{name='B-Empty.xlsx'; kind=3},
+    @{name='C-Empty.dwg'; kind=3}
+)
 
 # Use a pre-existing loopback mapping only, and only the disposable
 # directory. A runner with SMB disabled does not qualify as a network test.

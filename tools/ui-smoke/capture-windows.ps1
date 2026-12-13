@@ -336,7 +336,7 @@ else:
                 Assert-Focus
             }
             # Read only complete numeric records from the isolated GUI process.
-            # Event 0 counts Explorer::render, 1 is sampled before key dispatch.
+            # Event 0 samples status prepaint, 1 precedes key dispatch.
             $trace = Join-Path $sample 'Papka-Test/ui-frames.csv'
             function Read-Trace {
                 # The process keeps its writer open throughout the run.
@@ -349,8 +349,8 @@ else:
             function Trace-Since([int]$first) {
                 $lines = @(Read-Trace)
                 if ($lines.Length -gt $first) {
-                    $lines[$first..($lines.Length - 1)] | Where-Object { $_ -match '^\d+(,-?\d+){12}$' } |
-                        ConvertFrom-Csv -Header ms,key,view,morph,glide,y,edge,effects,icons,reflow,menu,drag,preview
+                    $lines[$first..($lines.Length - 1)] | Where-Object { $_ -match '^\d+(,-?\d+){13}$' } |
+                        ConvertFrom-Csv -Header ms,key,view,morph,glide,y,edge,effects,icons,reflow,menu,drag,preview,status_width
                 }
             }
             function Assert-Idle([string]$label) {
@@ -359,7 +359,7 @@ else:
                 $first = Trace-Count
                 Start-Sleep -Milliseconds 1600
                 $idle = @(Trace-Since $first | Where-Object key -eq '0')
-                Write-Host "$label idle renders in 1600 ms: $($idle.Count)"
+                Write-Host "$label idle prepaints in 1600 ms: $($idle.Count)"
                 if ($idle.Count -gt 4) { throw "$label kept repainting while idle" }
                 # Prove both process and probe are still live.
                 $first = Trace-Count
@@ -396,7 +396,7 @@ else:
                 if ($tile[-1].morph -ne '0') { throw 'Morph survived selection input' }
                 $command = $rows | Where-Object key -eq '1' | Select-Object -First 1
                 $arrow = $rows | Where-Object { $_.key -eq '1' -and $_.view -eq '2' } | Select-Object -First 1
-                Write-Host "Tiles effects=$animated, first render +$([int]$tile[0].ms - [int]$command.ms) ms, next input +$([int]$arrow.ms - [int]$command.ms) ms"
+                Write-Host "Tiles effects=$animated, first prepaint +$([int]$tile[0].ms - [int]$command.ms) ms, next input +$([int]$arrow.ms - [int]$command.ms) ms"
                 Send-Key '^2'
                 Assert-Names @('row-00002.txt')
                 Send-Key '^1'
@@ -977,11 +977,14 @@ else:
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
     db.execute("CREATE TABLE app_values(name TEXT PRIMARY KEY, value TEXT NOT NULL)")
-    db.executemany("INSERT INTO app_values VALUES (?, '0')", [('animations',), ('system_icons',)])
+    db.executemany("INSERT INTO app_values VALUES (?, ?)", [('animations', sys.argv[2]), ('system_icons', '0')])
+    # Windows Known Folders need not follow USERPROFILE. Hiding that
+    # section makes the Projects controls independent of machine layout.
+    db.execute("INSERT INTO app_values VALUES ('collapsed_sections','Места')")
     db.execute("CREATE TABLE app_flags(name TEXT PRIMARY KEY)")
     db.execute("INSERT INTO app_flags VALUES ('tour_seen')")
 '@
-        python -c $seed $db
+        python -c $seed $db 0
         if ($LASTEXITCODE -ne 0) { throw 'Could not initialize isolated reduced-motion profile' }
         $start.Environment['LOCALAPPDATA'] = $sample
         $app = [Diagnostics.Process]::Start($start)
@@ -1023,7 +1026,7 @@ else:
             if ($LASTEXITCODE -ne 0) { throw "Project mismatch: $name" }
         }
         function New-TestProject([string]$name) {
-            Click-At 195 448
+            Click-At 195 102
             Send-Key '^a'
             Send-Key $name
             Send-Key '{ENTER}'
@@ -1037,7 +1040,7 @@ else:
         Assert-Project 'Beta' 2 2
         Send-Key '^w'
         Assert-Project 'Beta' 1 0
-        Click-At 62 475
+        Click-At 62 130
         Assert-Project 'Alpha' 2 2
         Save-Frame '43-project-alpha' 1
         # At 96 DPI with five columns XLSX is the first tile on row two.
@@ -1054,7 +1057,7 @@ else:
             Write-Host "Empty XLSX tile: $green green samples"
             if ($green -lt 25) { Record-CheckFailure 'The empty workbook tile lost its sheet icon' }
         } finally { $tiles.Dispose() }
-        Click-At 62 504
+        Click-At 62 158
         Assert-Project 'Beta' 1 0
         Save-Frame '44-project-beta' 1
         # Locate the project close button relative to the first tab line.
@@ -1082,6 +1085,9 @@ else:
         Assert-Names @('focus-a')
         Save-Frame '46-no-motion-up' 1
         . (Join-Path $PSScriptRoot 'windows-integrations.ps1')
+        $app.Kill()
+        $app.WaitForExit()
+        . (Join-Path $PSScriptRoot 'review-windows.ps1')
     }
     if ($checkFailures.Count) { throw ($checkFailures -join '; ') }
 } catch {

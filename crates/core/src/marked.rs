@@ -7,25 +7,34 @@
 use std::collections::HashSet;
 use std::ops::Deref;
 use std::sync::{Arc, Weak};
-use filemanager_core::browser::Listing;
+use crate::browser::Listing;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Marked {
+pub struct Marked {
     list: Arc<Vec<PathBuf>>,
-    set: HashSet<PathBuf>,
+    // The membership index and the ordered payload travel together across
+    // visits. Never clone all file names just to focus another pane.
+    set: Arc<HashSet<PathBuf>>,
     total: Option<(Weak<Listing>, Option<u64>)>,
+}
+
+impl PartialEq for Marked {
+    fn eq(&self, other: &Self) -> bool {
+        // The byte cache belongs to a listing, not to the selection's identity.
+        self.list == other.list
+    }
 }
 
 impl Marked {
     /// Each draggable row shares one immutable selection until it changes.
-    pub(crate) fn drag_snapshot(&self) -> Arc<Vec<PathBuf>> { self.list.clone() }
+    pub fn drag_snapshot(&self) -> Arc<Vec<PathBuf>> { self.list.clone() }
 
-    pub(crate) fn contains(&self, path: &Path) -> bool { self.set.contains(path) }
+    pub fn contains(&self, path: &Path) -> bool { self.set.contains(path) }
 
     /// Reuse only the exact directory snapshot. A folder or a missing entry
     /// makes the sum unknown. Never perform filesystem work from the status bar.
-    pub(crate) fn file_bytes(&mut self, listing: &Arc<Listing>) -> Option<u64> {
+    pub fn file_bytes(&mut self, listing: &Arc<Listing>) -> Option<u64> {
         if let Some((snapshot, bytes)) = &self.total {
             if snapshot.ptr_eq(&Arc::downgrade(listing)) { return *bytes; }
         }
@@ -43,39 +52,37 @@ impl Marked {
         result
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.total = None;
-        self.list = Arc::default();
-        self.set.clear();
+    pub fn clear(&mut self) {
+        *self = Self::default();
     }
 
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Path) -> bool) {
+    pub fn retain(&mut self, mut keep: impl FnMut(&Path) -> bool) {
         Arc::make_mut(&mut self.list).retain(|path| keep(path));
         if self.list.len() != self.set.len() { self.total = None; }
-        self.set = self.list.iter().cloned().collect();
+        self.set = Arc::new(self.list.iter().cloned().collect());
     }
 
     /// Adds the paths not marked yet, at the end.
-    pub(crate) fn extend(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+    pub fn extend(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         for path in paths {
-            if self.set.insert(path.clone()) { self.total = None; Arc::make_mut(&mut self.list).push(path); }
+            if Arc::make_mut(&mut self.set).insert(path.clone()) { self.total = None; Arc::make_mut(&mut self.list).push(path); }
         }
     }
 
     /// Marks `path` if it is not, unmarks it otherwise.
-    pub(crate) fn toggle(&mut self, path: &Path) {
+    pub fn toggle(&mut self, path: &Path) {
         self.total = None;
-        if self.set.remove(path) {
-            Arc::make_mut(&mut self.list).retain(|p| p.as_os_str() != path.as_os_str());
+        if Arc::make_mut(&mut self.set).remove(path) {
+            Arc::make_mut(&mut self.list).retain(|p| p != path);
         } else {
-            self.set.insert(path.to_path_buf());
+            Arc::make_mut(&mut self.set).insert(path.to_path_buf());
             Arc::make_mut(&mut self.list).push(path.to_path_buf());
         }
     }
 
     /// Ctrl-click keeps the focused selection inside the marked set. A
     /// removed path must not remain selected through the single-item fallback.
-    pub(crate) fn toggle_selection<'a>(&mut self, selected: &mut Option<PathBuf>, path: &Path, order: impl IntoIterator<Item = &'a PathBuf>) {
+    pub fn toggle_selection<'a>(&mut self, selected: &mut Option<PathBuf>, path: &Path, order: impl IntoIterator<Item = &'a PathBuf>) {
         if self.is_empty() { self.extend(selected.clone()); }
         self.toggle(path);
         self.order_by(order);
@@ -83,7 +90,7 @@ impl Marked {
     }
 
     /// A folded family exposes only its head; hidden children cannot stay marked for operations.
-    pub(crate) fn collapse_to_head(&mut self, selected:&mut Option<PathBuf>, anchor:&mut Option<PathBuf>, hidden:&HashSet<PathBuf>, head:&Path) {
+    pub fn collapse_to_head(&mut self, selected:&mut Option<PathBuf>, anchor:&mut Option<PathBuf>, hidden:&HashSet<PathBuf>, head:&Path) {
         let replaced=self.list.iter().any(|p|hidden.contains(p));
         self.retain(|p|!hidden.contains(p));
         if replaced {self.extend([head.to_path_buf()]);}
@@ -93,7 +100,7 @@ impl Marked {
 
     /// Puts the list in the order of `order` (the folder as shown); paths
     /// not in it go last.
-    pub(crate) fn order_by<'a>(&mut self, order: impl IntoIterator<Item = &'a PathBuf>) {
+    pub fn order_by<'a>(&mut self, order: impl IntoIterator<Item = &'a PathBuf>) {
         if self.list.len() < 2 { return; }
         // Keep ranks only for selected rows, borrowing the listing's paths.
         let mut place = std::collections::HashMap::with_capacity(self.list.len());
@@ -215,7 +222,7 @@ fn selected_bytes_follow_marks_and_snapshot_without_guessing_folder_sizes() {
     let snapshot = |size| Arc::new(Listing {
         truncated: false,
         entries: [("a", size, false), ("b", 3, false), ("dir", 0, true)].into_iter()
-            .map(|(name, size, is_directory)| filemanager_core::browser::Entry {
+            .map(|(name, size, is_directory)| crate::browser::Entry {
                 path: name.into(), name: name.into(), size, is_directory,
                 is_symlink: false, hidden: false, modified: None,
             }).collect(),

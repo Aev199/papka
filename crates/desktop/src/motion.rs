@@ -35,7 +35,7 @@ pub(crate) fn flash_strength(elapsed: Duration) -> Option<f32> {
     (t < 1.).then(|| (1. - t) * (1. - t))
 }
 
-pub(crate) use crate::motion_policy::{ease_out, ease_out_fraction, smoothstep, ITEM_REFLOW, TRANSIENT_MS, DISCLOSURE_MS, HOVER};
+pub(crate) use crate::motion_policy::{ease_out, ease_out_fraction, smoothstep, ITEM_REFLOW, TRANSIENT_MS, DISCLOSURE_MS};
 
 /// The bar's next value on the way from `shown` to `real` after `dt` s.
 pub(crate) fn glide(shown: f32, real: f32, dt: f32) -> f32 {

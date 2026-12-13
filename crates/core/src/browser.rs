@@ -4,6 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::marked::Marked;
 use crate::path_utils::normalize_extended_path;
 use crate::sort::natural_cmp;
 
@@ -12,12 +13,52 @@ use crate::sort::natural_cmp;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NavigationView {
     pub selected: Option<PathBuf>,
-    pub marked: std::collections::BTreeSet<PathBuf>,
+    pub marked: Marked,
     pub anchor: Option<PathBuf>,
     pub scroll: Vec<(PathBuf, f32)>,
     pub column_offset: Option<f32>,
     /// 0 list, 1 columns, 2 thumbnails.
     pub mode: u8,
+}
+
+impl NavigationView {
+    /// Remember only the current folder. Recursive search rows belong to
+    /// another view and must never become an actionable folder selection.
+    pub fn capture_selection(
+        &mut self,
+        folder: &Path,
+        search: bool,
+        selected: Option<&Path>,
+        marked: &Marked,
+        anchor: Option<&Path>,
+    ) {
+        let local = |path: &Path| path.parent() == Some(folder);
+        self.selected = selected.filter(|p| !search && local(p)).map(Path::to_owned);
+        self.anchor = anchor.filter(|p| !search && local(p)).map(Path::to_owned);
+        self.marked = if search {
+            Marked::default()
+        } else if marked.iter().all(|p| local(p)) {
+            marked.clone()
+        } else {
+            marked.iter().filter(|p| local(p)).cloned().collect()
+        };
+    }
+
+    /// Compare against the displayed order after a successful refresh. Reuse
+    /// both allocations if nothing changed, rebuild only on a filter, deletion
+    /// or reorder. No filesystem calls or temporary set of the whole folder.
+    pub fn reconcile_selection(&mut self, listing: &Listing, order: &[usize]) {
+        let visible = order.iter().map(|&i| &listing.entries[i].path);
+        if !self.marked.is_empty() {
+            let survivors = visible.clone().filter(|path| self.marked.contains(path));
+            if !survivors.clone().eq(self.marked.iter()) {
+                self.marked = survivors.cloned().collect();
+            }
+        }
+        let present = |path: &PathBuf| self.marked.contains(path) || visible.clone().any(|p| p == path);
+        self.selected = self.selected.take().filter(present).or_else(|| self.marked.last().cloned());
+        self.anchor = self.anchor.take().filter(present).or_else(|| self.selected.clone());
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -96,13 +137,16 @@ impl Pane {
         })
     }
 
-    pub fn saved_drag_paths(&self, path: &Path) -> Vec<PathBuf> {
-        if let Some(view) = &self.view {
-            if view.marked.contains(path) {
-                return view.marked.iter().cloned().collect();
-            }
+    pub(crate) fn saved_marks(&self) -> Option<&Marked> {
+        self.view.as_ref().map(|view| &view.marked)
+    }
+
+    /// Refresh inactive highlights and future drag payloads together, even
+    /// when another pane has focus throughout a filesystem change.
+    pub fn reconcile_saved_selection(&mut self, listing: &Listing, order: &[usize]) {
+        if let Some(view) = &mut self.view {
+            view.reconcile_selection(listing, order);
         }
-        vec![path.to_path_buf()]
     }
 
     pub fn pending_view(&self) -> Option<&NavigationView> {
@@ -382,6 +426,88 @@ pub fn list_directory(dir: &Path, limit: usize) -> io::Result<Listing> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_marks_share_one_snapshot_across_focus_tabs_and_history() {
+        use crate::panes::{Edge, Workspace};
+        use std::sync::Arc;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut workspace = Workspace::new(tmp.path()).unwrap();
+        let left = workspace.active;
+        let folder = workspace.active_pane().path.clone();
+        let child = folder.join("child");
+        fs::create_dir(&child).unwrap();
+        let right = workspace.split(left, Edge::Right, None).unwrap();
+        workspace.focus(left);
+        workspace.new_tab(left, &folder).unwrap();
+        let listing = Listing {
+            truncated: false,
+            entries: (0..10_000).map(|i| {
+                let name = format!("{i:05}.txt");
+                Entry { path: folder.join(&name), name, is_directory: false, size: 0,
+                    modified: None, is_symlink: false, hidden: false }
+            }).collect(),
+        };
+        let order: Vec<_> = (0..listing.entries.len()).collect();
+        for count in [4095, 4096, 4097, 10_000] {
+            let marks: Marked = listing.entries[..count].iter().map(|e| e.path.clone()).collect();
+            let snapshot = marks.drag_snapshot();
+            let mut view = NavigationView {
+                scroll: vec![(folder.clone(), -300.)], column_offset: Some(-47.), mode: 1,
+                ..Default::default()
+            };
+            view.capture_selection(&folder, false, Some(&marks[8]), &marks, Some(&marks[2]));
+            assert!(Arc::ptr_eq(&snapshot, &view.marked.drag_snapshot()));
+            workspace.active_pane_mut().remember_view(view);
+            workspace.focus(right);
+            assert!(!workspace.active_pane().saved_selection_contains(&marks[2]));
+            workspace.focus(left);
+            workspace.active_group_mut().active_tab = 0;
+            assert!(!workspace.active_pane().saved_selection_contains(&marks[2]));
+            workspace.active_group_mut().active_tab = 1;
+            let pane = workspace.active_pane_mut();
+            pane.navigate(&child).unwrap();
+            assert!(pane.back());
+            let mut restored = pane.take_pending_view().unwrap();
+            restored.reconcile_selection(&listing, &order);
+            assert_eq!(restored.marked, marks);
+            assert!(Arc::ptr_eq(&snapshot, &restored.marked.drag_snapshot()));
+            assert_eq!(restored.anchor.as_ref(), Some(&marks[2]));
+            assert_eq!(restored.selected.as_ref(), Some(&marks[8]));
+            assert_eq!(restored.scroll, [(folder.clone(), -300.)]);
+            assert_eq!(restored.column_offset, Some(-47.));
+            // The anchor and cursor are independent: Shift extends from 2, not 8.
+            let range = crate::selection::range(marks.iter().map(|p| p.as_path()),
+                restored.anchor.as_deref().unwrap(), &marks[10]);
+            assert_eq!(range, marks[2..=10]);
+            restored.marked.toggle(&marks[8]);
+            assert!(marks.contains(&marks[8]));
+            assert!(!restored.marked.contains(&marks[8]));
+        }
+    }
+
+    #[test]
+    fn only_visible_survivors_restore_and_search_never_leaks_into_the_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path();
+        let paths: Vec<_> = ["a", "b", "c", "d"].map(|n| folder.join(n)).into();
+        for path in &paths { fs::write(path, b"text").unwrap(); }
+        let mut marks = Marked::from(paths.clone());
+        marks.extend([folder.join("nested").join("a")]);
+        let mut view = NavigationView::default();
+        view.capture_selection(folder, false, Some(&paths[1]), &marks, Some(&paths[0]));
+        assert_eq!(&*view.marked, &paths);
+        fs::remove_file(&paths[1]).unwrap();
+        let listing = list_directory(folder, 100).unwrap();
+        view.reconcile_selection(&listing, &[2, 1, 0]);
+        assert_eq!(&*view.marked, &[paths[3].clone(), paths[2].clone(), paths[0].clone()]);
+        assert_eq!(view.selected.as_ref(), Some(&paths[0]));
+        assert_eq!(view.anchor, view.selected);
+        view.capture_selection(folder, true, Some(&paths[0]), &marks, Some(&paths[2]));
+        view.reconcile_selection(&listing, &[0, 1, 2]);
+        assert!(view.marked.is_empty() && view.selected.is_none() && view.anchor.is_none());
+    }
+
     #[test]
     fn missing_folder_history_is_skipped_without_losing_current_location() {
         let temp = tempfile::tempdir().unwrap();

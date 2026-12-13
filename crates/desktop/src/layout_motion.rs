@@ -85,7 +85,7 @@ impl LayoutMotion {
                     r.collapsed(old)
                 });(*id,from)
             }).collect();
-            self.duration=if target.len()>self.shown.len(){crate::motion_policy::PANE_OPEN_MS}else{crate::motion_policy::PANE_CLOSE_MS};self.started=Some(now);
+            self.duration=if target.len()>self.shown.len(){crate::motion_policy::review_clocks().1}else{crate::motion_policy::PANE_CLOSE_MS};self.started=Some(now);
         }
         self.signature=Some(sig);self.viewport=Some(viewport);
         let t=self.started.map_or(1.,|at|(now.saturating_duration_since(at).as_secs_f32()/crate::motion_policy::diagnostic_span(Duration::from_millis(self.duration)).as_secs_f32()).clamp(0.,1.));

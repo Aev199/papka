@@ -9,6 +9,18 @@ use std::{path::PathBuf,time::{Duration,Instant}};
 fn main(){
     let factor=std::env::var("PAPKA_MOTION_SLOW").unwrap_or_default().parse::<u32>().unwrap_or(1);
     let factor=if [1,2,4].contains(&factor){factor}else{1};
+    let trial = option_env!("PAPKA_TEST_BUILD").is_some()
+        && std::env::var("PAPKA_UI_TRACE").as_deref() == Ok("1")
+        && std::env::var("PAPKA_MOTION_TRIAL").as_deref() == Ok("80-190");
+    let (hover, open) = motion_policy::review_clocks();
+    assert_eq!((hover.as_millis(), open), if trial { (80, 190) } else { (100, 220) });
+    // Same deterministic time base for both runs. These are curve samples,
+    // not desktop pixels, frame times, or the observed delay to first paint.
+    for ms in [16_u64, 32, 80, 100, 180, 190, 220] {
+        let alpha = motion_policy::smoothstep((ms as f32 / hover.as_millis() as f32).min(1.));
+        let pane = motion_policy::ease_out(Duration::from_millis(ms), Duration::from_millis(open));
+        println!("Clock {ms} ms: hover={alpha:.3}, split={pane:.3}");
+    }
     let now=Instant::now();let span=Duration::from_millis(180);
     let mut selection=tile_selection::Selection::default();let folder=std::path::Path::new("tiles");
     selection.begin(1,folder,4,0,4,now,true);

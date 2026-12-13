@@ -106,7 +106,7 @@ impl Explorer {
             }
             None => {
                 self.labels.filters.remove(&group);
-                self.status = "Показаны все файлы".into();
+                self.status = "Фильтр по метке снят".into();
             }
         }
         self.labels.revision += 1;

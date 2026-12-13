@@ -20,7 +20,7 @@ pub(crate) const READ_ONLY: &str = "Архив открыт только для 
 pub(crate) const TEMP_PREFIX: &str = "papka-archive-";
 
 /// The archive and inner paths of `paths`, when all are in one archive.
-fn one_archive(paths: &[PathBuf]) -> Option<(PathBuf, Vec<String>)> {
+pub(super) fn one_archive(paths: &[PathBuf]) -> Option<(PathBuf, Vec<String>)> {
     let mut found: Option<PathBuf> = None;
     let mut inner = Vec::new();
     for path in paths {

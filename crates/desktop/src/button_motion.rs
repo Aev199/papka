@@ -1,10 +1,13 @@
 //! Small retained hover-color transitions for button backgrounds.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
+#[cfg(test)]
+use std::time::Duration;
 
 use gpui::{App, ElementId, IntoElement, RenderOnce, Styled, Window, canvas, px};
 
-const HOVER_TIME: Duration = crate::motion::HOVER;
+#[cfg(test)]
+const HOVER_TIME: Duration = crate::motion_policy::HOVER;
 
 /// Paint a button's normal/hover background without taking over its input
 /// handling. `None` keeps the normal state transparent (for icon buttons).
@@ -47,11 +50,12 @@ impl Tween {
             return (self.current, false);
         }
 
+        let span = crate::motion_policy::diagnostic_span(crate::motion_policy::review_clocks().0);
         if self.target_hovered != hovered || self.to != requested {
             // The pointer can reverse between frames. Evaluate the old curve
             // at the event's time rather than reusing the previous frame.
             let t = (now.saturating_duration_since(self.started).as_secs_f32()
-                / crate::motion_policy::diagnostic_span(HOVER_TIME).as_secs_f32()).clamp(0., 1.);
+                / span.as_secs_f32()).clamp(0., 1.);
             self.current = self.from + (self.to - self.from) * crate::motion::smoothstep(t);
             self.from = self.current;
             self.to = requested;
@@ -59,7 +63,7 @@ impl Tween {
             self.started = now;
         }
 
-        let t = (now.saturating_duration_since(self.started).as_secs_f32() / crate::motion_policy::diagnostic_span(HOVER_TIME).as_secs_f32()).clamp(0., 1.);
+        let t = (now.saturating_duration_since(self.started).as_secs_f32() / span.as_secs_f32()).clamp(0., 1.);
         let eased = crate::motion::smoothstep(t);
         self.current = self.from + (self.to - self.from) * eased;
         if t >= 1. { self.from = self.to; self.current = self.to; }

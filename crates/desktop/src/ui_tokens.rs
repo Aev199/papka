@@ -36,6 +36,19 @@ pub(crate) const STATUS_BAR_HEIGHT: f32 = 32.;
 pub(crate) const NAV_BAR_HEIGHT: f32 = 36.;
 pub(crate) const SIDEBAR_ROW_HEIGHT: f32 = 28.;
 
+/// Pair drives only for busy sidebars; asynchronous capacity replies
+/// and navigating between locations must not change the number of rows.
+pub(crate) fn drive_columns(drives: usize) -> usize {
+    if drives >= 4 { 2 } else { 1 }
+}
+
+/// Unknown totals are not a warning. Compare integers at the 90% boundary:
+/// f32 can round a nearly full large volume onto the threshold.
+pub(crate) fn drive_usage(free: u64, total: u64) -> (f32, bool) {
+    if total == 0 { return (0., false); }
+    (total.saturating_sub(free) as f32 / total as f32, u128::from(free) * 10 < u128::from(total))
+}
+
 /// Compact status information without removing commands or shrinking their hit targets.
 pub(crate) fn compact_status(width:f32)->bool {width<850.}
 /// Allow short file names and sizes to fit at 1024 px with a 220 px sidebar.
@@ -44,8 +57,26 @@ pub(crate) fn status_selection_width(width: f32) -> f32 {
     (width - 520.).clamp(140., 360.)
 }
 
-pub(crate) fn status_filter_width(width:f32)->f32 {
-    if compact_status(width) {(width*0.24).clamp(100.,160.)} else {200.}
+/// Shared maximum widths for the two states of quick input, each filter
+/// name, the transfer toggle and optional readouts. Never depend on a toast.
+pub(crate) struct StatusLayout {
+    pub input: f32,
+    pub chip: f32,
+    pub gap: f32,
+    pub transfer: f32,
+    pub indicators: f32,
+}
+
+pub(crate) fn status_layout(width: f32) -> StatusLayout {
+    if width < 750. {
+        StatusLayout { input: if width < 600. {88.} else {108.}, chip: 0., gap: 2., transfer: STATUS_BUTTON_SIZE, indicators: 48. }
+    } else if width < 1000. {
+        StatusLayout { input: 132., chip: 48., gap: 4., transfer: STATUS_BUTTON_SIZE, indicators: 56. }
+    } else if width < 1200. {
+        StatusLayout { input: 160., chip: 84., gap: 4., transfer: 132., indicators: 88. }
+    } else {
+        StatusLayout { input: 200., chip: 128., gap: 6., transfer: 140., indicators: 216. }
+    }
 }
 
 /// Modal card limits. Preserve space for its frame at every window size.
@@ -108,15 +139,45 @@ mod tests {
     }
 
     #[test]
+    fn short_drive_lists_keep_one_column_and_an_odd_last_drive_keeps_a_row() {
+        for (drives, rows) in [(0usize, 0), (1, 1), (3, 3), (4, 2), (5, 3), (8, 4)] {
+            assert_eq!(drives.div_ceil(drive_columns(drives)), rows);
+        }
+    }
+
+    #[test]
+    fn drive_warning_keeps_the_ten_percent_boundary() {
+        assert_eq!(drive_usage(0, 0), (0., false));
+        assert_eq!(drive_usage(110, 100), (0., false));
+        assert_eq!(drive_usage(10, 100), (0.9, false));
+        assert_eq!(drive_usage(0, u64::MAX), (1., true));
+        assert!(drive_usage(999_999_999, 10_000_000_000).1);
+        assert!(!drive_usage(u64::MAX, u64::MAX).1);
+    }
+
+    #[test]
     fn status_filter_reserves_space_in_narrow_windows() {
         assert_eq!(status_selection_width(640.), 140.);
         assert_eq!(status_selection_width(804.), 284.);
         assert_eq!(status_selection_width(1200.), 360.);
-        assert_eq!(status_filter_width(400.),100.);
-        assert_eq!(status_filter_width(600.),144.);
-        assert_eq!(status_filter_width(800.),160.);
-        assert_eq!(status_filter_width(850.),200.);
+        assert_eq!(status_layout(640.).input,108.);
+        assert_eq!(status_layout(804.).input,132.);
+        assert_eq!(status_layout(1200.).input,200.);
         assert!(!compact_status(1200.));
+    }
+
+    #[test]
+    fn pinned_status_controls_leave_a_readable_count_at_each_breakpoint() {
+        for width in [540., 600., 640., 750., 804., 1000., 1140., 1200.] {
+            let layout = status_layout(width);
+            // Six buttons + divider, outer padding; toggle, pause, cancel;
+            // field, type menu, two reset buttons and the colour swatch.
+            let commands = 6. * STATUS_BUTTON_SIZE + 6. * 2. + 9. + 8. + 4.;
+            let transfer = layout.transfer + 2. * STATUS_BUTTON_SIZE + 3. * 4.;
+            let filters = layout.input + 2. * layout.chip + 3. * STATUS_BUTTON_SIZE + 12.;
+            let free = width - commands - transfer - filters - 7. * layout.gap;
+            assert!(free >= if width < 600. {90.} else if width < 1200. {112.} else {170.}, "{width}: {free}");
+        }
     }
 
     #[test]

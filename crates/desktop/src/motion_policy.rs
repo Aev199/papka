@@ -42,6 +42,26 @@ pub(crate) const PANE_OPEN_MS: u64 = 220;
 pub(crate) const PANE_CLOSE_MS: u64 = 140;
 pub(crate) const PREVIEW_FADE: Duration = Duration::from_millis(150);
 
+/// Only Papka-Test may compare the two fixed review suggestions. Production
+/// and untraced test builds always use the shipping clocks. Keep this separate
+/// from diagnostic_span: other 100/220 ms timers must not be affected.
+pub(crate) fn review_clocks() -> (Duration, u64) {
+    const NORMAL: (Duration, u64) = (HOVER, PANE_OPEN_MS);
+    if cfg!(test) || option_env!("PAPKA_TEST_BUILD").is_none() {
+        return NORMAL;
+    }
+    static CLOCKS: std::sync::OnceLock<(Duration, u64)> = std::sync::OnceLock::new();
+    *CLOCKS.get_or_init(|| {
+        if std::env::var("PAPKA_UI_TRACE").as_deref() == Ok("1")
+            && std::env::var("PAPKA_MOTION_TRIAL").as_deref() == Ok("80-190")
+        {
+            (Duration::from_millis(80), 190)
+        } else {
+            NORMAL
+        }
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct Tween { from:f32, target:f32, started:Option<Instant> }
 impl Tween {

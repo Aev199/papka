@@ -206,6 +206,13 @@ impl Explorer {
                 }
             }
         }
+        if group != self.active_side() && !listing.truncated && !self.dirs.is_loading(folder)
+            && !self.network.deferred_refresh.contains(folder)
+            && let Some(other) = self.browser.group_mut(group)
+        {
+            let pane = &mut other.tabs[other.active_tab].pane;
+            if pane.path == folder { pane.reconcile_saved_selection(&listing, &indices); }
+        }
         self.folder_views.insert((group,folder.to_path_buf()), FolderView {
             listing: Arc::clone(&listing),
             spec,
@@ -322,20 +329,11 @@ impl Explorer {
     }
 
     /// Capture only the active visit, never selection belonging to another
-    /// panel or to the recursive search. Limit retained large selections:
-    /// do not silently restore a partial batch of files.
+    /// panel or to the recursive search. Share the ordered group at any size.
     pub(crate) fn remember_navigation_view(&mut self) {
         let side = self.active_side();
         let folder = self.pane_path(side);
         if self.browser.active_pane().pending_view().is_some() { return; }
-        let belongs = |path: &Path| path.parent() == Some(folder.as_path());
-        let selected = self.selected.clone().filter(|p| belongs(p));
-        let marked: std::collections::BTreeSet<_> = self.marked.iter().filter(|p| belongs(p)).cloned().collect();
-        let (selected, marked, anchor) = if self.search.active || marked.len() > 4096 {
-            (None, Default::default(), None)
-        } else {
-            (selected, marked, self.anchor.clone().filter(|p| belongs(p)))
-        };
         let scroll = self.pane_columns(side).into_iter().take(32).filter_map(|path| {
             let handle = self.scroll_handles.get(&(side, path.clone()))?;
             let y = f32::from(handle.0.borrow().base_handle.offset().y);
@@ -343,7 +341,9 @@ impl Explorer {
         }).collect();
         let column_offset = self.column_scroll_handles.get(&side).map(|h| f32::from(h.offset().x));
         let mode = self.navigation_mode(side);
-        self.browser.active_pane_mut().remember_view(browser::NavigationView { selected, marked, anchor, scroll, column_offset, mode });
+        let mut view = browser::NavigationView { scroll, column_offset, mode, ..Default::default() };
+        view.capture_selection(&folder, self.search.active, self.selected.as_deref(), &self.marked, self.anchor.as_deref());
+        self.browser.active_pane_mut().remember_view(view);
     }
 
     /// New tabs must not inherit an old tab's shared scroll handles.
@@ -387,7 +387,7 @@ impl Explorer {
     /// Apply a history/tab snapshot once its current listing is available.
     /// Restore by path rather than old row index; filters and deletion win.
     pub(crate) fn restore_navigation_view(&mut self) {
-        if self.search.active || self.clear_filter { return; }
+        if self.search.active || (self.clear_filter && !self.filter.is_empty()) { return; }
         if self.browser.active_pane().pending_view().is_none() { return; }
         let side = self.active_side();
         let folder = self.pane_path(side);
@@ -398,13 +398,11 @@ impl Explorer {
             if self.dirs.errors.contains_key(&folder) { self.browser.active_pane_mut().discard_pending_view(); }
             return;
         };
-        let Some(view) = self.browser.active_pane_mut().take_pending_view() else { return };
-        let visible: std::collections::HashSet<&Path> = order.iter().map(|&i| listing.entries[i].path.as_path()).collect();
-        self.marked = order.iter().map(|&i| &listing.entries[i].path)
-            .filter(|path| view.marked.contains(path.as_path())).cloned().collect();
-        self.selected = view.selected.filter(|p| visible.contains(p.as_path()))
-            .or_else(|| self.marked.last().cloned());
-        self.anchor = view.anchor.filter(|p| visible.contains(p.as_path())).or_else(|| self.selected.clone());
+        let Some(mut view) = self.browser.active_pane_mut().take_pending_view() else { return };
+        view.reconcile_selection(&listing, &order);
+        self.marked = view.marked;
+        self.selected = view.selected;
+        self.anchor = view.anchor;
         self.select_first_when_loaded = false;
         if view.mode == self.navigation_mode(side) {
             for (path, y) in view.scroll {
@@ -492,6 +490,44 @@ impl Explorer {
         self.browser.group(side).is_some_and(|group| {
             group.tabs[group.active_tab].pane.saved_selection_contains(path)
         })
+    }
+
+    /// Do not navigate on button-down. An off-group drag owns just the
+    /// pressed row, but cancelling it must not modify either pane's marks.
+    pub(crate) fn begin_right_press(&mut self, side: GroupId, folder: &Path, path: &Path, position: gpui::Point<gpui::Pixels>) {
+        let Some(group) = self.browser.group(side) else { return };
+        self.context_menu = None;
+        self.right_drag = Some(crate::RightDrag {
+            paths: self.browser.entry_paths(side, path, &self.marked),
+            side, tab: group.tabs[group.active_tab].id(),
+            folder: folder.to_owned(), clicked: path.to_owned(),
+            start: position, feedback: None, active: false, target: None, claimed: false,
+        });
+    }
+
+    /// Only a click (not a drop or Esc) retargets the keyboard and context
+    /// commands. Never open an actionable menu on a different or stale batch.
+    pub(crate) fn focus_entry_menu(&mut self, press: &crate::RightDrag, cx: &mut Context<Self>) -> bool {
+        let Some(group) = self.browser.group(press.side) else { return false };
+        if group.tabs[group.active_tab].id() != press.tab { return false; }
+        // A keyboard cursor can be highlighted outside the marked set.
+        // In that case the command must target exactly the clicked entry.
+        if self.browser.entry_batch(press.side, &press.clicked, &self.marked).is_some() {
+            self.focus_group(press.side, cx);
+            // The outgoing quick filter cannot affect this pane. The input
+            // control itself is cleared on the next render as usual.
+            if self.clear_filter { self.filter.clear(); }
+            self.restore_navigation_view();
+        } else if press.paths.as_slice() == std::slice::from_ref(&press.clicked) {
+            self.navigate_side(press.side, &press.folder, Some(press.clicked.clone()), cx);
+        }
+        let current = if self.marked.is_empty() { self.selected.as_slice() } else { &*self.marked };
+        if self.active_side() != press.side || current != press.paths.as_slice() {
+            self.status = "Список обновляется или выделение изменилось. Повторите щелчок".into();
+            cx.notify();
+            return false;
+        }
+        true
     }
 
     /// Paths of `folder` in display order.
@@ -796,6 +832,15 @@ impl Explorer {
         self.switch_tab(index,cx);
     }
 
+    /// A tab hidden behind another one is not covered by the visible folder
+    /// watch. The cached listing may include files deleted in the meantime.
+    pub(super) fn refresh_activated_tab(&mut self, cx: &mut Context<Self>) {
+        let pane = self.browser.active_pane();
+        if pane.pending_view().is_some() || filemanager_core::path_utils::is_network_path(&pane.path) {
+            self.load_directory(pane.path.clone(), true, cx);
+        }
+    }
+
     pub(crate) fn switch_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         self.motion.cancel_plate();
         self.leave_project_card(self.browser.active, cx);
@@ -808,9 +853,7 @@ impl Explorer {
             self.history_column_offset.remove(&active);
             self.browser.active_group_mut().active_tab = index;
             self.browser.active_pane_mut().request_saved_view();
-            if self.browser.active_pane().pending_view().is_some() || filemanager_core::path_utils::is_network_path(&self.pane_path(active)) {
-                self.load_directory(self.pane_path(active), true, cx);
-            }
+            self.refresh_activated_tab(cx);
             self.reset_navigation_input();
             self.select_first_when_loaded=false;
             self.address_editing=None;
@@ -869,10 +912,14 @@ impl Explorer {
             .filter(|next| pointer && !next.pinned && (96.0..=200.0).contains(&width))
             .map(|next| (group, index, next.id(), width));
         self.motion.tab_closed(group, index, width);
+        let previous = self.browser.active_tab().id();
         self.remember_navigation_view();
         self.browser.close_tab(self.browser.active, index);
         self.prune_group_state();
         self.request_navigation_restore();
+        if self.browser.active == group && self.browser.active_tab().id() != previous {
+            self.refresh_activated_tab(cx);
+        }
         self.context_menu = None;
         cx.notify();
     }

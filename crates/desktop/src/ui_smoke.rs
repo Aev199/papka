@@ -13,6 +13,8 @@ fn open() -> Option<Probe> {
     let (sender, receiver) = sync_channel::<String>(256);
     std::thread::Builder::new().name("ui-smoke".into()).spawn(move || {
         let Ok(mut file) = std::fs::File::create_new(path) else { return };
+        let (hover, open) = crate::motion_policy::review_clocks();
+        if writeln!(file, "#clocks,{},{}", hover.as_millis(), open).is_err() { return; }
         for line in receiver.iter().take(100_000) {
             if file.write_all(line.as_bytes()).is_err() { return; }
         }
@@ -20,7 +22,7 @@ fn open() -> Option<Probe> {
     Some(Probe { start: Instant::now(), sender })
 }
 
-pub(crate) fn observe(ui: &crate::Explorer, input: bool, edge: bool) {
+pub(crate) fn observe(ui: &crate::Explorer, input: bool, edge: bool, status_width: u32) {
     if !filemanager_core::path_utils::TEST_PROFILE { return; }
     static TRACE: OnceLock<Option<Probe>> = OnceLock::new();
     let Some(trace) = TRACE.get_or_init(open) else { return };
@@ -40,11 +42,13 @@ pub(crate) fn observe(ui: &crate::Explorer, input: bool, edge: bool) {
         Some(QuickContent::Loading) => 1,
         Some(QuickContent::Image(_)) => 2,
         Some(QuickContent::Message(_)) => 3,
+        Some(QuickContent::Table(_)) => 5,
         Some(_) => 4,
     };
     // Milliseconds since first observation, event, mode, morph, glide,
-    // vertical offset, drag scroll, effects, shell icons, row reflow, menu, file drag, preview.
-    let _ = trace.sender.try_send(format!("{},{},{mode},{},{},{y:.0},{},{},{},{},{depth},{},{preview}\n",
+    // vertical offset, drag scroll, effects, shell icons, row reflow, menu, file drag, preview,
+    // measured status width in logical pixels (0 for an input event).
+    let _ = trace.sender.try_send(format!("{},{},{mode},{},{},{y:.0},{},{},{},{},{depth},{},{preview},{status_width}\n",
         trace.start.elapsed().as_millis(), u8::from(input), u8::from(spatial), u8::from(ui.smooth.active()),
         u8::from(edge), u8::from(crate::theme::animations()), u8::from(ui.icons.enabled), u8::from(reflow), u8::from(ui.file_drag)));
 }

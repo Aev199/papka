@@ -91,12 +91,8 @@ impl Explorer {
     /// files come from or lie inside takes nothing.
     pub(crate) fn drag_over(&mut self, at: crate::DropAt, cx: &gpui::App) {
         if !self.dragging_files(cx) { return; }
-        let at = match at {
-            crate::DropAt::Folder(folder) if self.drag_paths.iter().any(|path| folder.starts_with(path)) => crate::DropAt::Nothing,
-            other => other,
-        };
         let mut drop = self.drag_target.borrow_mut();
-        drop.at = at;
+        if let Some(feedback) = &mut drop.feedback { feedback.hover(at); }
         drop.claimed = true;
         drop.touched = true;
     }
@@ -105,14 +101,18 @@ impl Explorer {
     /// row or tile, met first) took the move.
     pub(crate) fn drag_over_list(&mut self, folder: &std::path::Path) {
         let mut drop = self.drag_target.borrow_mut();
-        if !drop.claimed { drop.at = crate::DropAt::Folder(folder.to_path_buf()); }
+        if !drop.claimed && let Some(feedback) = &mut drop.feedback {
+            feedback.hover(crate::DropAt::Folder(folder.to_path_buf()));
+        }
         drop.touched = true;
     }
 
     /// Root mouse move: nothing under the pointer takes files, no word.
     pub(crate) fn drag_target_settle(&mut self) {
         let mut drop = self.drag_target.borrow_mut();
-        if !drop.touched { drop.at = crate::DropAt::Nothing; }
+        if !drop.touched && let Some(feedback) = &mut drop.feedback {
+            feedback.hover(crate::DropAt::Nothing);
+        }
         drop.touched = false;
         drop.claimed = false;
     }

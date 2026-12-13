@@ -18,12 +18,14 @@ mod compare;
 mod spring;
 mod edge_scroll;
 mod smooth_scroll;
-mod marked;
+use filemanager_core::marked;
 mod motion;
 mod tile_selection;
 mod motion_policy;
 mod motion_lab;
 mod ui_smoke;
+#[cfg(all(test, target_os = "linux"))]
+mod layout_smoke;
 mod layout_motion;
 mod button_motion;
 mod disclosure_motion;
@@ -39,6 +41,7 @@ mod mode_motion;
 mod column_reveal;
 mod spatial_motion;
 mod manual_drag;
+mod drag_feedback;
 mod landing_motion;
 mod kind_filter;
 mod search_panel;
@@ -97,16 +100,20 @@ struct ColumnResize {
     width: f32,
 }
 
-/// Internal drag-and-drop payload. Dropping only stages a path; no file
-/// operation takes place until the user explicitly clicks Copy here.
+/// Immutable payload captured from the source pane before a focus change.
 #[derive(Clone)]
 struct FileDragInfo { paths: std::sync::Arc<Vec<PathBuf>>, source: Option<(GroupId, PathBuf)> }
 
-struct FileDragPreview { name: String, position: Point<Pixels>, mode: Option<DropMode>, picked: std::time::Instant }
+struct FileDragPreview { name: String, position: Point<Pixels>, mode: Option<DragTargetCell>, picked: std::time::Instant }
 
 impl FileDragPreview {
-    fn new(name: String, position: Point<Pixels>, mode: Option<DropMode>) -> Self {
+    fn new(name: String, position: Point<Pixels>, mode: Option<DragTargetCell>) -> Self {
         Self { name, position, mode, picked: std::time::Instant::now() }
+    }
+
+    fn files(info: &FileDragInfo, position: Point<Pixels>, target: &DragTargetCell) -> Self {
+        target.borrow_mut().feedback = Some(drag_feedback::Feedback::new(info.paths.clone()));
+        Self::new(String::new(), position, Some(target.clone()))
     }
 }
 
@@ -126,7 +133,7 @@ enum DropAt {
 
 #[derive(Default)]
 struct DragTarget {
-    at: DropAt,
+    feedback: Option<drag_feedback::Feedback>,
     /// Set by the current rendered manual insertion preview, never by the ghost.
     manual_folder: Option<PathBuf>,
     /// A folder row or place claimed this move; the list's own folder
@@ -138,65 +145,10 @@ struct DragTarget {
 
 type DragTargetCell = std::rc::Rc<std::cell::RefCell<DragTarget>>;
 
-/// What the picture of dragged files needs to name the action.
-struct DropMode {
-    first: PathBuf,
-    count: usize,
-    /// The files come out of an archive (looked up once, when the drag starts).
-    from_archive: bool,
-    target: DragTargetCell,
-}
-
-impl DropMode {
-    fn new(first: &std::path::Path, count: usize, target: &DragTargetCell) -> Self {
-        Self { first: first.to_path_buf(), count, from_archive: filemanager_core::archive::is_inside(first), target: target.clone() }
-    }
-}
-
-#[cfg(test)]
-mod drop_word_tests {
-    use super::drop_word;
-    use std::path::Path;
-
-    #[test]
-    fn says_what_a_release_does() {
-        let file = Path::new("/w/a/report.docx");
-        assert_eq!(drop_word(file, false, Path::new("/w/a"), false, false), None);
-        assert_eq!(drop_word(file, false, Path::new("/w/a"), true, false), Some("Копия"));
-        assert_eq!(drop_word(file, false, Path::new("/w/b"), true, false), Some("Копия"));
-        assert_eq!(drop_word(file, false, Path::new("/w/b"), false, true), Some("Перенос"));
-        assert_eq!(drop_word(file, true, Path::new("/w/b"), false, false), Some("Извлечь"));
-        assert_eq!(drop_word(Path::new("/w/a"), false, Path::new("/w/a"), true, false), None);
-        assert_eq!(drop_word(Path::new("/w/a"), false, Path::new("/w/a/nested"), true, false), None);
-        assert_eq!(drop_word(Path::new("/w/a"), false, Path::new("/w/abc"), true, false), Some("Копия"));
-        // Into a folder inside an archive: refused, no word.
-        let dir = std::env::temp_dir().join(format!("papka-drop-word-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("pack.zip"), b"").unwrap();
-        assert_eq!(drop_word(file, false, &dir.join("pack.zip").join("inner"), true, false), None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 /// Reject the entire batch if even one source contains the destination.
 fn invalid_drop_target(paths: &[PathBuf], folder: &std::path::Path) -> bool {
     use filemanager_core::path_utils::{is_inside, same_path};
     paths.iter().any(|path| same_path(path, folder) || is_inside(folder, path))
-}
-
-/// The word for a drop of files starting with `first` into `folder`, as
-/// `drop_files` decides it: Ctrl copies, Shift moves, otherwise a move on
-/// the same drive and a copy across. Out of an archive: extracted. Into the
-/// folder they are in, or into an archive: nothing.
-fn drop_word(first: &std::path::Path, from_archive: bool, folder: &std::path::Path, control: bool, shift: bool) -> Option<&'static str> {
-    use filemanager_core::path_utils::same_path;
-    // Staged items are spelled `\\?\C:\…`, the panes' folders are not.
-    if filemanager_core::path_utils::is_inside(folder, first) || same_path(first, folder) || (!control && first.parent().is_some_and(|parent| same_path(parent, folder))) { return None; }
-    // A folder inside an archive takes nothing.
-    if filemanager_core::archive::is_inside(folder) { return None; }
-    if from_archive { return Some("Извлечь"); }
-    let copy = if control { true } else if shift { false } else { !filemanager_core::path_utils::same_volume(first, folder) };
-    Some(if copy { "Копия" } else { "Перенос" })
 }
 
 /// Dragging a tab to reorder it.
@@ -205,7 +157,6 @@ struct TabDrag { group: GroupId, index: usize, title: String }
 
 impl Render for FileDragPreview {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let modifiers = window.modifiers();
         // Picked up: the label grows out from under the cursor, moves away
         // from it and casts a shadow, as if lifted. A rise alone was lost:
         // the label follows the cursor anyway. Counted from the moment it was
@@ -216,29 +167,12 @@ impl Render for FileDragPreview {
             if t < 1. { window.request_animation_frame(); }
             motion_policy::ease_out_fraction(t)
         } else { 1. };
-        let word = self.mode.as_ref().and_then(|mode| {
-            let target = mode.target.borrow();
-            match &target.at {
-                DropAt::Nothing => None,
-                DropAt::Stage => Some("Отложить"),
-                DropAt::Folder(folder) if !modifiers.control && !modifiers.shift
-                    && target.manual_folder.as_ref() == Some(folder) => Some("Переставить"),
-                DropAt::Folder(folder) => drop_word(&mode.first, mode.from_archive, folder, modifiers.control, modifiers.shift),
+        if let Some(mode) = &self.mode {
+            let target = mode.borrow();
+            if let Some(preview) = &target.feedback {
+                return preview.badge(window, false, target.manual_folder.as_deref(), lift).into_any_element();
             }
-        });
-        let caption = word.zip(self.mode.as_ref()).map(|(action, mode)| {
-            let target = mode.target.borrow();
-            match &target.at {
-                DropAt::Folder(path) if action != "Переставить" => {
-                    format!("{action} → {}", browser::display_name(path))
-                }
-                _ => action.to_owned(),
-            }
-        });
-        // No shell lookup or disk access while painting a drag ghost.
-        let glyph = self.mode.as_ref().map(|mode| {
-            if mode.count > 1 { "fm/layers.svg" } else { "fm/file.svg" }
-        });
+        }
         div()
             // Off the cursor: from 4 px to 14 px as it is lifted.
             .pl(self.position.x + px(4. + 10. * lift))
@@ -258,13 +192,8 @@ impl Render for FileDragPreview {
                         spread_radius: px(0.),
                         inset: false,
                     }])
-                    .when_some(glyph, |chip,path| chip.child(gpui::svg().path(path).size(px(16.)).flex_none()
-                        .text_color(rgb(theme::SELECTION_TEXT))))
                     .child(div().max_w(px(240.)).truncate().child(self.name.clone()))
-                    // What a release here does; Ctrl and Shift change it at once.
-                    .when_some(caption, |chip, word| chip.child(div().max_w(px(230.)).truncate().px_1p5().rounded_sm().text_size(px(11.))
-                        .bg(rgb(theme::PRIMARY_HOVER)).child(word)))
-            )
+            ).into_any_element()
     }
 }
 
@@ -336,7 +265,7 @@ pub(crate) enum CopyAs { Path, Network, Name }
 enum MenuTarget {
     Entry(PathBuf),
     /// Right-button drop, as in Explorer: copy or move these into the folder.
-    Drop(Vec<PathBuf>, PathBuf),
+    Drop { paths: Arc<Vec<PathBuf>>, folder: PathBuf, extract: bool },
     Folder(PathBuf),
     Tab(GroupId, usize),
     TabList(GroupId),
@@ -355,16 +284,18 @@ enum MenuTarget {
 }
 
 struct RightDrag {
-    paths: Vec<PathBuf>,
+    paths: Arc<Vec<PathBuf>>,
+    side: GroupId,
+    tab: u64,
+    folder: PathBuf,
+    clicked: PathBuf,
     start: Point<Pixels>,
-    position: Point<Pixels>,
+    feedback: Option<drag_feedback::Feedback>,
     /// Moved far enough to be a drag rather than a click.
     active: bool,
     /// Folder under the cursor; rows claim it before their column does.
     target: Option<PathBuf>,
     claimed: bool,
-    /// Opened on release when the button was not dragged.
-    click_menu: MenuTarget,
 }
 
 #[derive(Clone)]
@@ -610,7 +541,7 @@ impl Explorer {
             if window.window_handle() != owner { return; }
             let key = &event.keystroke;
             let _ = explorer.update(cx, |this, cx| {
-                crate::ui_smoke::observe(this, true, false);
+                crate::ui_smoke::observe(this, true, false, 0);
                 if key.modifiers.control && matches!(key.key.as_str(), "1" | "2" | "3") { return; }
                 let side = this.active_side();
                 this.smooth.cancel_group(side.0);
@@ -1066,9 +997,12 @@ impl Explorer {
     }
 
     fn close_other_tabs(&mut self, keep: usize, cx: &mut Context<Self>) {
+        let previous = self.browser.active_tab().id();
         self.remember_navigation_view();
         self.browser.close_other_tabs(self.browser.active, keep);
-        self.request_navigation_restore(); cx.notify();
+        self.request_navigation_restore();
+        if self.browser.active_tab().id() != previous { self.refresh_activated_tab(cx); }
+        cx.notify();
     }
 
     /// Ctrl+C / Ctrl+X: the selection goes to the Windows clipboard, so it
@@ -1186,7 +1120,7 @@ impl Explorer {
                 let paths = self.drag_paths.to_vec();
                 self.drag_out(paths, window, cx);
             } else if let Some(paths) = self.right_drag.as_ref().filter(|drag| drag.active).map(|drag| drag.paths.clone()) {
-                if filemanager_core::shell_drag::mouse_button_down(true) { self.drag_out(paths, window, cx); }
+                if filemanager_core::shell_drag::mouse_button_down(true) { self.drag_out(paths.to_vec(), window, cx); }
             }
         }
         #[cfg(not(windows))]
@@ -1292,14 +1226,13 @@ impl Explorer {
     }
 
     fn drop_files(&mut self, paths: &[PathBuf], folder: PathBuf, modifiers: gpui::Modifiers, cx: &mut Context<Self>) {
-        // Released over the folder they came from: nothing to do.
-        if paths.is_empty() || invalid_drop_target(paths, &folder)
-            || (!modifiers.control && paths.iter().all(|path| path.parent().is_some_and(|p| filemanager_core::path_utils::same_path(p, &folder)))) {
-            return;
+        use drag_feedback::Action;
+        match drag_feedback::release(paths, &folder, modifiers, false) {
+            Action::Copy | Action::Extract => self.drop_into(paths, folder, true, cx),
+            Action::Move => self.drop_into(paths, folder, false, cx),
+            Action::Blocked => { self.refuse_in_archive(&folder, cx); }
+            Action::Choose => unreachable!("left button never opens a choice menu"),
         }
-        let copy = if modifiers.control { true } else if modifiers.shift { false }
-            else { !filemanager_core::path_utils::same_volume(&paths[0], &folder) };
-        self.drop_into(paths, folder, copy, cx);
     }
 
     fn drop_into(&mut self, paths: &[PathBuf], folder: PathBuf, copy: bool, cx: &mut Context<Self>) {

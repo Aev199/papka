@@ -275,10 +275,53 @@ pub(crate) fn icon_button(
         .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
 }
 
-/// Text button for dialogs and panels.
+// Layout probes are compiled only by the opt-in Linux desktop test.
+fn chrome_control(id: &'static str) -> Stateful<Div> {
+    let control = div().id(id);
+    #[cfg(all(test, target_os = "linux"))]
+    let control = control.child(crate::layout_smoke::probe(id));
+    control
+}
+
+fn status_count(count: Option<usize>, marked: usize, width: f32, bytes: Option<&str>) -> Option<(String, String)> {
+    if marked > 1 {
+        let total = count.filter(|n| *n >= marked);
+        let mut full = match total {
+            Some(n) => format!("Выбрано {marked} из {n}"),
+            None => format!("Выбрано {marked}"),
+        };
+        let text = if width < 1200. {
+            total.map_or_else(|| format!("✓ {marked}"), |n| format!("{marked}/{n}"))
+        } else { full.clone() };
+        if let Some(bytes) = bytes { full.push_str(&format!(" · {bytes}")); }
+        Some((text, full))
+    } else {
+        let count = count?;
+        let full = items_label(count);
+        Some((if width < 600. {count.to_string()} else {full.clone()}, full))
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::status_count;
+
+    #[test]
+    fn compressed_counts_keep_group_and_total_without_inventing_a_denominator() {
+        for width in [640., 804.] {
+            let (text, tip) = status_count(Some(10000), 4097, width, Some("5 ГБ")).unwrap();
+            assert_eq!(text, "4097/10000");
+            assert_eq!(tip, "Выбрано 4097 из 10000 · 5 ГБ");
+        }
+        assert_eq!(status_count(Some(0), 0, 540., None).unwrap().0, "0");
+        assert_eq!(status_count(Some(1), 4, 640., None).unwrap().1, "Выбрано 4");
+        assert_eq!(status_count(None, 0, 640., None), None);
+    }
+}
+
 /// Small icon button of the bottom bar, like the corner icons in Atlas.
 fn bar_button(id: &'static str, path: &'static str, tip: &'static str, active: bool) -> Stateful<Div> {
-    div().id(id).relative().overflow_hidden().flex_none().size(px(ui::STATUS_BUTTON_SIZE)).rounded_sm().flex().items_center().justify_center()
+    chrome_control(id).relative().overflow_hidden().flex_none().size(px(ui::STATUS_BUTTON_SIZE)).rounded_sm().flex().items_center().justify_center()
         .cursor_pointer()
         .when(active, |this| this.bg(rgb(ACCENT_SOFT)))
         .on_hover(|_,window,_|window.refresh())
@@ -343,12 +386,14 @@ fn place_icon(kind: PlaceKind) -> &'static str {
 
 /// Shared sidebar row state. Keep dimensions and text contrast stable; active
 /// rows retain their accent on hover and all actionable rows have press feedback.
-fn sidebar_row_style(row: Stateful<Div>, active: bool, framed: bool) -> Stateful<Div> {
+fn sidebar_row_style(row: Stateful<Div>, active: bool) -> Stateful<Div> {
+    #[cfg(all(test, target_os = "linux"))]
+    let row = row.child(crate::layout_smoke::probe("location"));
     row.relative().rounded(px(ui::CONTROL_RADIUS)).cursor_pointer()
         .text_color(rgb(if active { TEXT } else { TEXT_MUTED }))
-        .when(active && framed, |row| row.bg(rgb(ACCENT_SOFT)).child(focus_mark()))
-        .when(!active && framed, |row| row.hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT))))
-        .when(framed, |row| row.active(|style| style.bg(rgb(PRESSED)).text_color(rgb(TEXT))))
+        .when(active, |row| row.bg(rgb(ACCENT_SOFT)).child(focus_mark()))
+        .when(!active, |row| row.hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT))))
+        .active(|style| style.bg(rgb(PRESSED)).text_color(rgb(TEXT)))
 }
 
 fn entry_icon(entry: &Entry) -> (&'static str, u32) {
@@ -1197,7 +1242,7 @@ impl Explorer {
                         this.drop_into(data.paths(), path.clone(), true, cx);
                     }}))
                     .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                        if let Some(drag) = this.right_drag.as_mut().filter(|drag| drag.active && !drag.claimed) {
+                        if let Some(drag) = this.right_drag.as_mut().filter(|drag| !drag.claimed) {
                             drag.target = Some(target.clone());
                             drag.claimed = true;
                         }
@@ -1294,19 +1339,40 @@ impl Explorer {
 
     // ------------------------------------------------------------- sidebar
 
-    /// A place in the sidebar. `framed`: with its own highlight; a drive
-    /// with its free space gets one from the block holding both.
-    fn place_row(&self, id: (&'static str, usize), place: &Place, active: bool, ancestor: bool, framed: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// Free-space updates must not resize the row or introduce a second hit area.
+    fn place_row(&self, id: &'static str, place: &Place, active: bool, ancestor: bool, paired: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let path = place.path.clone();
         let middle=path.clone();
         let spring=path.clone();
         let fill = self.spring_fill(&crate::spring::SpringTarget::Folder(self.active_side(), path.clone()));
-        sidebar_row_style(div().id(SharedString::from(format!("{}-{}", id.0, path.display())))
-            .overflow_hidden().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2()
-            .when(framed, |this| this.mx_2()), active, framed)
+        let drive = matches!(place.kind, PlaceKind::Drive | PlaceKind::NetworkDrive | PlaceKind::RemovableDrive);
+        let space = self.drive_space.get(&path).copied().filter(|&(_, total)| drive && total > 0);
+        let root = path.display().to_string();
+        let short = root.trim_end_matches('\\');
+        let tip = match space {
+            Some((free, total)) => format!("{} · свободно {} из {}", place.label, format_size(free), format_size(total)),
+            None if drive => place.label.clone(),
+            None => root.clone(),
+        };
+        sidebar_row_style(div().id(SharedString::from(format!("{id}-{root}")))
+            .overflow_hidden().h(px(ui::SIDEBAR_ROW_HEIGHT)).flex().items_center()
+            .when_else(paired, |row| row.px_1().gap_1(), |row| row.mx_2().px_2().gap_2()), active)
             .children(item_overlays(None, fill))
             .child(icon(place_icon(place.kind), if active || ancestor { ACCENT } else { TEXT_MUTED }))
-            .child(div().flex_1().min_w_0().truncate().child(place.label.clone()))
+            // Do not truncate away the only distinguishing character of
+            // «Локальный диск (C:)» when the free amount appears.
+            .child(div().flex_1().min_w_0().truncate().child(if drive && short.ends_with(':') {
+                short.to_owned()
+            } else { place.label.clone() }))
+            .when_some(space, |row, (free, total)| {
+                let (used, warning) = ui::drive_usage(free, total);
+                let color = if warning { DANGER } else if active { ACCENT } else { TEXT_DIM };
+                row.child(div().flex_none().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(color))
+                    .child(if paired { format_size(free) } else { format!("свободно {}", format_size(free)) }))
+                    .child(div().absolute().left(px(if paired { 4. } else { 32. })).right(px(if paired { 4. } else { 8. })).bottom(px(1.)).h(px(3.)).rounded_full().bg(rgb(BORDER))
+                        .child(div().h_full().rounded_full().bg(rgb(color)).w(gpui::relative(used))))
+            })
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let side = this.active_side();
                 this.navigate_side(side, &path, None, cx);
@@ -1326,7 +1392,7 @@ impl Explorer {
     /// A sidebar section title; a click folds the section away or back.
     fn section(&self, key: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
         let folded = self.collapsed.contains(key);
-        div().id(SharedString::from(format!("section-{key}"))).mx_1().px_2().pt_3().pb_1().flex().items_center().gap_1()
+        div().id(SharedString::from(format!("section-{key}"))).mx_1().px_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).flex_none().flex().items_center().gap_1()
             .rounded_sm().cursor_pointer().group("section")
             .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).font_weight(gpui::FontWeight::SEMIBOLD)
             .hover(|style| style.text_color(rgb(TEXT)))
@@ -1352,7 +1418,7 @@ impl Explorer {
             let active = filemanager_core::path_utils::same_path(&current, &place.path);
             let ancestor = !active && active_place.as_ref() == Some(&place.path);
             let drag_name = place.label.clone();
-            body = body.child(self.place_row(("place", index), place, active, ancestor, true, cx)
+            body = body.child(self.place_row("place", place, active, ancestor, false, cx)
                 .on_mouse_down(MouseButton::Right,cx.listener(move |this,event: &MouseDownEvent,_,cx|this.open_menu(event.position,MenuTarget::Place(Some(index)),cx)))
                 .on_drag(PlaceDrag {index},move |_: &PlaceDrag,position,_,cx|cx.new(|_|FileDragPreview::new(drag_name.clone(),position,None)))
                 .drag_over::<PlaceDrag>(|style,_,_,_|style.border_t_1().border_color(rgb(ACCENT)))
@@ -1364,20 +1430,20 @@ impl Explorer {
         }
         side = side.child(crate::disclosure_motion::reveal("sidebar-body-Места".into(), open("Места"), height, body.into_any_element()));
         side = side.child(self.section("Избранное", cx)
-            .when(!self.favorites.contains(&current), |header| header.child(
-                bar_button("favorite-add", "fm/plus.svg", "Добавить текущую папку в избранное", false)
+            .child(bar_button("favorite-add", "fm/plus.svg", "Добавить текущую папку в избранное", false)
+                    .when(self.favorites.contains(&current), |button| button.invisible())
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         let path = this.pane_path(this.active_side());
                         this.toggle_favorite(&path, cx);
-                    })))));
-        let height = 28. * self.favorites.len() as f32;
+                    }))));
+        let height = ui::SIDEBAR_ROW_HEIGHT * self.favorites.len() as f32;
         let mut body = div().flex_none().flex().flex_col();
         for (index,path) in self.favorites.iter().enumerate() {
             let target=path.clone();let tip=path.display().to_string();let name=browser::display_name(path);let drag_name=name.clone();
             let active = path == &current;
             body=body.child(sidebar_row_style(div().id(SharedString::from(format!("favorite-{}", path.display())))
-                .mx_2().h(px(28.)).px_2().flex().items_center().gap_2(), active, true)
+                .mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(), active)
                 .child(icon("fm/sidebar-folder.svg", if active { ACCENT } else { FOLDER })).child(div().flex_1().min_w_0().truncate().child(name))
                 .tooltip(move |window,cx|Tooltip::new(tip.clone()).build(window,cx))
                 .on_click(cx.listener(move |this,_,_,cx|this.navigate_side(this.active_side(),&target,None,cx)))
@@ -1387,55 +1453,49 @@ impl Explorer {
                 .on_drop(cx.listener(move |this,data: &FavoriteDrag,_,cx|this.move_favorite(data.index,index,cx))));
         }
         side = side.child(crate::disclosure_motion::reveal("sidebar-body-Избранное".into(), open("Избранное"), height, body.into_any_element()));
-        let recent = self.recent_rows();
-        if !recent.is_empty() {
-            side = side.child(self.section("Недавние", cx));
-        let height = 28. * recent.len() as f32;
+        // Keep pinned destinations above the changing list of recent folders.
+        side = side.child(self.section("Проекты", cx).child(
+            bar_button("save-workspace", "fm/plus.svg", "Создать проект", false)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.begin_save_workspace(window, cx);
+                }))));
+        let height = ui::SIDEBAR_ROW_HEIGHT * self.workspace_names.len() as f32;
         let mut body = div().flex_none().flex().flex_col();
-            for path in recent {
-                let target = path.clone(); let tip = path.display().to_string(); let menu_path = path.clone();
-                let active = path == current;
-                body = body.child(sidebar_row_style(div().id(SharedString::from(format!("recent-{}", path.display())))
-                    .mx_2().h(px(28.)).px_2().flex().items_center().gap_2(), active, true)
-                    .child(icon("fm/sidebar-history.svg", if active { ACCENT } else { TEXT_MUTED }))
-                    .child(div().flex_1().min_w_0().truncate().child(browser::display_name(&path)))
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| this.navigate_side(this.active_side(), &target, None, cx)))
-                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx|
-                        this.open_menu(event.position, MenuTarget::Recent(menu_path.clone()), cx))));
-            }
-        side = side.child(crate::disclosure_motion::reveal("sidebar-body-Недавние".into(), open("Недавние"), height, body.into_any_element()));
+        for (index, name) in self.workspace_names.iter().enumerate() {
+            let open_name = name.clone();
+            let delete_name = name.clone();
+            body = body.child(
+                sidebar_row_style(div().id(SharedString::from(format!("workspace-{name}")))
+                    .group("workspace").mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(),
+                    self.browser.project_group(name).is_some())
+                    .child(icon("fm/sidebar-project.svg", if self.browser.project_group(name).is_some() { ACCENT } else { TEXT_MUTED }))
+                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                    .child(div().id(("workspace-delete", index)).size(px(20.)).rounded_sm().flex()
+                        .items_center().justify_center().invisible().group_hover("workspace", |style| style.visible())
+                        .hover(|style| style.bg(rgb(PRESSED)))
+                        .child(small_icon("fm/x.svg", TEXT_DIM))
+                        .tooltip(|window, cx| Tooltip::new("Удалить проект").build(window, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.delete_workspace(&delete_name, cx);
+                        })))
+                    .on_click(cx.listener(move |this, _, _, cx| this.restore_workspace(&open_name, cx)))
+            );
         }
+        side = side.child(crate::disclosure_motion::reveal("sidebar-body-Проекты".into(), open("Проекты"), height, body.into_any_element()));
         side = side.child(self.section("Диски", cx));
-        let height = self.drives.iter().map(|p| if self.drive_space.contains_key(&p.path) {58.} else {28.}).sum::<f32>();
-        let mut body = div().flex_none().flex().flex_col();
-        for (index, place) in self.drives.iter().enumerate() {
+        let columns = ui::drive_columns(self.drives.len());
+        let height = self.drives.len().div_ceil(columns) as f32 * ui::SIDEBAR_ROW_HEIGHT;
+        let mut body = div().flex_none().flex().when_else(columns == 2,
+            |list| list.flex_wrap().px_1(), |list| list.flex_col());
+        for place in &self.drives {
             let active = filemanager_core::path_utils::same_path(&current, &place.path);
             let ancestor = !active && active_place.as_ref() == Some(&place.path);
-            // The free space belongs to the drive: one highlighted block.
-            let space = self.drive_space.get(&place.path).copied();
-            let row = self.place_row(("drive", index), place, active, ancestor, space.is_none(), cx);
-            body = body.child(match space {
-                Some((free, total)) => {
-                    let used = 1. - free as f32 / total.max(1) as f32;
-                    let color = if used > 0.9 { DANGER } else if active { ACCENT } else { TEXT_DIM };
-                    let target = place.path.clone();
-                    sidebar_row_style(div().id(SharedString::from(format!("drive-block-{}", place.path.display())))
-                        .mx_2().group("drive-block"), active, true)
-                        .child(row.when(!active, |row| row.group_hover("drive-block", |style| style.text_color(rgb(TEXT)))))
-                        .child(div().id(("drive-space", index)).h(px(30.)).line_height(px(16.)).pl(px(32.)).pr_2().pb_1p5().flex().flex_col().gap_1().cursor_pointer()
-                            .child(div().h(px(3.)).w_full().rounded_full().bg(rgb(BORDER))
-                                .child(div().h_full().rounded_full().bg(rgb(color)).w(gpui::relative(used.clamp(0., 1.)))))
-                            .child(div().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
-                                .child(format!("свободно {} из {}", format_size(free), format_size(total))))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let side = this.active_side();
-                                this.navigate_side(side, &target, None, cx);
-                            })))
-                        .into_any_element()
-                }
-                None => row.into_any_element(),
-            });
+            let row = self.place_row("drive", place, active, ancestor, columns == 2, cx);
+            body = if columns == 2 {
+                body.child(div().w(gpui::relative(0.5)).px_1().child(row))
+            } else { body.child(row) };
         }
         side = side.child(crate::disclosure_motion::reveal("sidebar-body-Диски".into(), open("Диски"), height, body.into_any_element()));
         #[cfg(windows)]
@@ -1459,7 +1519,7 @@ impl Explorer {
                 let tip=share.label.clone();
                 let active=filemanager_core::path_utils::same_path(&current,&target) || filemanager_core::path_utils::is_inside(&current,&target);
                 body=body.child(sidebar_row_style(div().id(SharedString::from(format!("network-{}",share.label)))
-                    .mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(),active,true)
+                    .mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(),active)
                     .child(icon("fm/sidebar-server.svg",if active {ACCENT}else{TEXT_MUTED}))
                     .child(div().flex_1().min_w_0().truncate().child(share.label.clone()))
                     .tooltip(move |window,cx|Tooltip::new(tip.clone()).build(window,cx))
@@ -1467,37 +1527,26 @@ impl Explorer {
             }
             side=side.child(crate::disclosure_motion::reveal("sidebar-body-Сеть".into(),open("Сеть"),height,body.into_any_element()));
         }
-        side = side.child(div().mt_3().child(self.drop_zone(cx)));
-        side = side.child(self.section("Проекты", cx).child(
-            bar_button("save-workspace", "fm/plus.svg", "Создать проект", false)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.begin_save_workspace(window, cx);
-                }))));
-        let height = 28. * self.workspace_names.len() as f32;
-        let mut body = div().flex_none().flex().flex_col();
-        for (index, name) in self.workspace_names.iter().enumerate() {
-            let open_name = name.clone();
-            let delete_name = name.clone();
-            body = body.child(
-                sidebar_row_style(div().id(SharedString::from(format!("workspace-{name}")))
-                    .group("workspace").mx_2().h(px(28.)).px_2().flex().items_center().gap_2(),
-                    self.browser.project_group(name).is_some(), true)
-                    .child(icon("fm/sidebar-project.svg", if self.browser.project_group(name).is_some() { ACCENT } else { TEXT_MUTED }))
-                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                    .child(div().id(("workspace-delete", index)).size(px(20.)).rounded_sm().flex()
-                        .items_center().justify_center().invisible().group_hover("workspace", |style| style.visible())
-                        .hover(|style| style.bg(rgb(PRESSED)))
-                        .child(small_icon("fm/x.svg", TEXT_DIM))
-                        .tooltip(|window, cx| Tooltip::new("Удалить проект").build(window, cx))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.delete_workspace(&delete_name, cx);
-                        })))
-                    .on_click(cx.listener(move |this, _, _, cx| this.restore_workspace(&open_name, cx)))
-            );
+        side = side.child(div().mt_1().flex_none().child(self.drop_zone(cx)));
+        let recent = self.recent_rows();
+        if !recent.is_empty() {
+            side = side.child(self.section("Недавние", cx));
+            let height = ui::SIDEBAR_ROW_HEIGHT * recent.len() as f32;
+            let mut body = div().flex_none().flex().flex_col();
+            for path in recent {
+                let target = path.clone(); let tip = path.display().to_string(); let menu_path = path.clone();
+                let active = path == current;
+                body = body.child(sidebar_row_style(div().id(SharedString::from(format!("recent-{}", path.display())))
+                    .mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(), active)
+                    .child(icon("fm/sidebar-history.svg", if active { ACCENT } else { TEXT_MUTED }))
+                    .child(div().flex_1().min_w_0().truncate().child(browser::display_name(&path)))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| this.navigate_side(this.active_side(), &target, None, cx)))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx|
+                        this.open_menu(event.position, MenuTarget::Recent(menu_path.clone()), cx))));
+            }
+            side = side.child(crate::disclosure_motion::reveal("sidebar-body-Недавние".into(), open("Недавние"), height, body.into_any_element()));
         }
-        side = side.child(crate::disclosure_motion::reveal("sidebar-body-Проекты".into(), open("Проекты"), height, body.into_any_element()));
         // Full window height like Atlas; its header also drags the window.
         div().w(px(SIDEBAR_WIDTH)).flex_none().h_full().flex().flex_col().bg(rgb(PANEL))
             .border_r_1().border_color(rgb(BORDER))
@@ -1525,7 +1574,7 @@ impl Explorer {
         label: &'static str,
         click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> impl IntoElement {
-        sidebar_row_style(div().id(id).mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(), false, true)
+        sidebar_row_style(chrome_control(id).mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).flex_none().px_2().flex().items_center().gap_2(), false)
             .child(icon(icon_path, TEXT_MUTED))
             .child(div().flex_1().min_w_0().truncate().child(label))
             .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
@@ -1553,8 +1602,7 @@ impl Explorer {
         // Staged items are dragged out like files: the header carries all,
         // a row carries one, into any folder, pane or program.
         let preview = |target: crate::DragTargetCell| move |info: &FileDragInfo, position, _: &mut Window, cx: &mut App| {
-            let name = match info.paths.as_slice() { [single] => browser::display_name(single), many => format!("{} элементов", many.len()) };
-            cx.new(|_| FileDragPreview::new(name, position, info.paths.first().map(|first| crate::DropMode::new(first, info.paths.len(), &target))))
+            cx.new(|_| FileDragPreview::files(info, position, &target))
         };
         zone = zone.child(div().id("zone-all").flex().items_center().gap_1().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
             .cursor_grab().rounded_sm().hover(|style| style.bg(rgb(HOVER)))
@@ -1989,7 +2037,7 @@ impl Explorer {
         let background_folder = folder.clone();
         let drop_folder = folder.clone();
         let hover_folder = folder.clone();
-        let right_target = self.right_drag.as_ref().and_then(|drag| drag.target.as_ref()) == Some(&folder);
+        let right_target = self.right_drag.as_ref().filter(|drag| drag.active).and_then(|drag| drag.target.as_ref()) == Some(&folder);
         column = column.on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
             // Shift+right click on empty space: Explorer's own folder menu.
             if event.modifiers.shift {
@@ -2006,7 +2054,7 @@ impl Explorer {
                 }
             }))
             .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                if let Some(drag) = this.right_drag.as_mut().filter(|drag| drag.active && !drag.claimed) {
+                if let Some(drag) = this.right_drag.as_mut().filter(|drag| !drag.claimed) {
                     drag.target = Some(hover_folder.clone());
                     drag.claimed = true;
                 }
@@ -2289,7 +2337,7 @@ impl Explorer {
         // a generic white page instead, hiding the format-specific icon.
         let picture = if is_dir || entry.size == 0 { None } else { self.thumb(&path, cx) };
         let (icon_path, tint) = entry_icon(entry);
-        let right_target = is_dir && self.right_drag.as_ref().and_then(|drag| drag.target.as_ref()) == Some(&path);
+        let right_target = is_dir && self.right_drag.as_ref().filter(|drag| drag.active).and_then(|drag| drag.target.as_ref()) == Some(&path);
         let renaming = self.renaming && focused_pane && self.selected.as_ref() == Some(&path);
         let mut tile = div().id(SharedString::from(format!("tile-{}", path.display())))
             .w(px(morph.as_ref().map_or(tile_w,|m|m.size.x))).h(px(morph.as_ref().map_or(tile_h,|m|m.size.y))).flex_none().p_1().flex().flex_col().items_center().gap_1()
@@ -2350,7 +2398,7 @@ impl Explorer {
                     this.drop_into(data.paths(), external_target.clone(), true, cx);
                 }))
                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                    if let Some(drag) = this.right_drag.as_mut().filter(|drag| drag.active && !drag.claimed) {
+                    if let Some(drag) = this.right_drag.as_mut().filter(|drag| !drag.claimed) {
                         drag.target = Some(hover_target.clone());
                         drag.claimed = true;
                     }
@@ -2359,31 +2407,14 @@ impl Explorer {
                 }));
         }
         let (menu_path, menu_folder, column_folder) = (path.clone(), folder.to_path_buf(), folder.to_path_buf());
-        let drag_paths = if focused_pane && self.marked.contains(&path) {
-            self.marked.drag_snapshot()
-        } else if !focused_pane && selected {
-            let group = self.browser.group(side).expect("rendered pane");
-            group.tabs[group.active_tab].pane.saved_drag_paths(&path).into()
-        } else { vec![path.clone()].into() };
+        let drag_paths = self.browser.entry_paths(side, &path, &self.marked);
         let target = self.drag_target.clone();
         tile.on_drag(FileDragInfo { paths: drag_paths, source: Some((side, folder.to_path_buf())) }, move |info: &FileDragInfo, position, _, cx| {
-                let name = match info.paths.as_slice() {
-                    [single] => browser::display_name(single),
-                    many => format!("{} элементов", many.len()),
-                };
-                cx.new(|_| FileDragPreview::new(name, position, info.paths.first().map(|first| crate::DropMode::new(first, info.paths.len(), &target))))
+                cx.new(|_| FileDragPreview::files(info, position, &target))
             })
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
-                if side != this.active_side() || !this.is_selected(&menu_path) {
-                    this.navigate_side(side, &menu_folder, Some(menu_path.clone()), cx);
-                }
-                let paths = if this.is_selected(&menu_path) { this.selection() } else { vec![menu_path.clone()] };
-                this.context_menu = None;
-                this.right_drag = Some(crate::RightDrag {
-                    paths, start: event.position, position: event.position, active: false,
-                    target: None, claimed: false, click_menu: MenuTarget::Entry(menu_path.clone()),
-                });
+                this.begin_right_press(side, &menu_folder, &menu_path, event.position);
             }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if this.marquee.is_some() {cx.stop_propagation();return;}
@@ -2425,7 +2456,7 @@ impl Explorer {
             None
         };
         let base = if striped { STRIPE } else { SURFACE };
-        let right_target = is_dir && self.right_drag.as_ref().and_then(|drag| drag.target.as_ref()) == Some(&path);
+        let right_target = is_dir && self.right_drag.as_ref().filter(|drag| drag.active).and_then(|drag| drag.target.as_ref()) == Some(&path);
         let bg = if right_target && !selected { Some(ACCENT_SOFT) } else { bg };
         let text = themed(if entry.hidden { TEXT_MUTED } else { TEXT });
         let metadata_text = themed(TEXT_MUTED);
@@ -2583,7 +2614,7 @@ impl Explorer {
                     this.drop_files(&data.paths, internal_target.clone(), window.modifiers(), cx);
                 }))
                 .on_mouse_move(cx.listener({ let target = path.clone(); move |this, _, _, cx| {
-                    if let Some(drag) = this.right_drag.as_mut().filter(|drag| drag.active && !drag.claimed) {
+                    if let Some(drag) = this.right_drag.as_mut().filter(|drag| !drag.claimed) {
                         drag.target = Some(target.clone());
                         drag.claimed = true;
                     }
@@ -2605,36 +2636,16 @@ impl Explorer {
             return row.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).into_any_element();
         }
         // Dragging a selected row carries the whole selection.
-        let drag_paths = if focused_pane && self.marked.contains(&path) {
-            self.marked.drag_snapshot()
-        } else if !focused_pane && selected {
-            let group = self.browser.group(side).expect("rendered pane");
-            group.tabs[group.active_tab].pane.saved_drag_paths(&path).into()
-        } else { vec![path.clone()].into() };
+        let drag_paths = self.browser.entry_paths(side, &path, &self.marked);
         let target = self.drag_target.clone();
         row.when(self.motion.rows.contains_key(&(side,folder.to_path_buf())) || self.motion.lists.contains_key(&(side,folder.to_path_buf())),
                 |row|row.on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()))
             .on_drag(FileDragInfo { paths: drag_paths, source: Some((side, folder.to_path_buf())) }, move |info: &FileDragInfo, position, _, cx| {
-                let name = match info.paths.as_slice() {
-                    [single] => browser::display_name(single),
-                    many => format!("{} элементов", many.len()),
-                };
-                cx.new(|_| FileDragPreview::new(name, position, info.paths.first().map(|first| crate::DropMode::new(first, info.paths.len(), &target))))
+                cx.new(|_| FileDragPreview::files(info, position, &target))
             })
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
-                // Right-click inside the selection keeps it for batch actions.
-                if side != this.active_side() || !this.is_selected(&menu_path) {
-                    this.navigate_side(side, &menu_folder, Some(menu_path.clone()), cx);
-                }
-                // As in Explorer the menu opens on release; dragging instead
-                // ends in the copy/move menu (see the root mouse handlers).
-                let paths = if this.is_selected(&menu_path) { this.selection() } else { vec![menu_path.clone()] };
-                this.context_menu = None;
-                this.right_drag = Some(crate::RightDrag {
-                    paths, start: event.position, position: event.position, active: false,
-                    target: None, claimed: false, click_menu: MenuTarget::Entry(menu_path.clone()),
-                });
+                this.begin_right_press(side, &menu_folder, &menu_path, event.position);
             }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if this.marquee.is_some() {cx.stop_propagation();return;}
@@ -3158,37 +3169,38 @@ impl Explorer {
 
     // -------------------------------------------------------- status bar
 
-    fn status_bar(&mut self, width:f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let compact=ui::compact_status(width);
+    fn status_bar(&mut self, width: f32, edge_moving: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let layout = ui::status_layout(width);
+        let compact = ui::compact_status(width);
         // The project card covers the list: the bar speaks of the card.
         let card = self.card_covers_list();
         let card_summary = card.then(|| self.card_status()).flatten();
         let current = self.pane_path(self.active_side());
-        let count = if card { None } else { self.folder_view(self.browser.active, &current).map(|(_, indices)| indices.len()) };
+        let count = if card { None } else if self.search.active { Some(self.search.hits.len()) }
+            else { self.folder_view(self.browser.active, &current).map(|(_, indices)| indices.len()) };
         let manual_hint = self.manual_order_hint(self.active_side(), &current, count);
         let marked = self.marked.len();
-        let multi = marked > 1 && !card && !self.search.active;
-        let selection = if card { None } else if multi {
-            let mut label = match count {
-                Some(n) if n >= marked => format!("Выбрано {marked} из {n}"),
-                _ => format!("Выбрано {marked}"),
-            };
-            if let Some(bytes) = self.dirs.cache.get(&current).and_then(|listing| self.marked.file_bytes(listing)) {
-                label.push_str(&format!(" · {}", format_size(bytes)));
-            }
-            Some(label)
-        } else if marked > 1 { Some(format!("Выбрано: {marked}")) } else { self.selected.clone().and_then(|selected| {
+        let multi = marked > 1 && !card;
+        let bytes = if multi && !self.search.active {
+            self.dirs.cache.get(&current).and_then(|listing| self.marked.file_bytes(listing)).map(format_size)
+        } else { None };
+        let counts = status_count(count, if multi {marked} else {0}, width, bytes.as_deref());
+        let selection = if card { None } else if multi { bytes } else { self.selected.clone().and_then(|selected| {
             let folder = selected.parent()?.to_path_buf();
             let (listing, _) = self.folder_view(self.browser.active, &folder)?;
             crate::keys::entry_at(&listing, &selected).map(|entry| {
-                if entry.is_directory { format!("Выбрано: {}", entry.name) }
-                else { format!("Выбрано: {} · {}", entry.name, format_size(entry.size)) }
+                let prefix = if compact || self.transfers.copying { "" } else { "Выбрано: " };
+                if entry.is_directory { format!("{prefix}{}", entry.name) }
+                else { format!("{prefix}{} · {}", entry.name, format_size(entry.size)) }
             })
         }) };
         let filter_shown = !card && self.filter_open;
 
-        let mut bar = div().id("status-information").flex_1().min_w_0().h_full().flex().items_center()
-            .gap(px(if compact {4.} else {12.})).overflow_x_scroll()
+        // Mandatory controls precede the only flexible lane. Notification
+        // text, the selected name and passive indicators can never push a
+        // button, hide a filter or scroll the count out of the viewport.
+        let mut bar = chrome_control("status-information").flex_1().min_w_0().h_full().flex().items_center()
+            .gap(px(layout.gap)).overflow_hidden()
             .bg(rgb(WINDOW))
             .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
             // Atlas: a magnifier in the corner; the filter field opens in place.
@@ -3200,9 +3212,15 @@ impl Explorer {
                         this.key_find(&crate::keys::Find, window, cx);
                     }))))
             .when(!filter_shown && !card && !self.filter.is_empty(), |bar| bar.child(
-                div().id("quick-filter-chip").max_w(px(160.)).truncate().cursor_pointer()
-                    .child(format!("Фильтр: {} ×", self.filter))
-                    .tooltip(|window, cx| Tooltip::new("Снять фильтр").build(window, cx))
+                chrome_control("quick-filter-chip").flex_none().flex().items_center().h(px(ui::STATUS_BUTTON_SIZE))
+                    .max_w(px(layout.input - ui::STATUS_BUTTON_SIZE - layout.gap)).pl_1()
+                    .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(ACCENT_SOFT)).text_color(rgb(TEXT)).cursor_pointer()
+                    .hover(|style| style.bg(rgb(PRESSED)))
+                    .child(div().min_w_0().truncate().child(self.filter.clone()))
+                    .child(div().flex_none().size(px(ui::STATUS_BUTTON_SIZE)).flex().items_center().justify_center()
+                        .child(small_icon("fm/x.svg", TEXT_MUTED)))
+                    .tooltip({ let tip = format!("Снять фильтр «{}»", self.filter);
+                        move |window, cx| Tooltip::new(tip.clone()).build(window, cx) })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.filter.clear();
                         this.search.query.clear();
@@ -3211,7 +3229,7 @@ impl Explorer {
                         cx.notify();
                     }))))
             .when(filter_shown, |this| this.child(
-                div().id("filter-field").key_context("QuickFilter").flex_none().w(px(ui::status_filter_width(width)))
+                chrome_control("filter-field").key_context("QuickFilter").flex_none().w(px(layout.input))
                     .tooltip({ let search = self.search_mode; move |window, cx| Tooltip::new(if search {
                         "Поиск в этой папке и во всех вложенных: Enter — найти, ↑ ↓ — выбор, Esc — закрыть."
                     } else {
@@ -3219,15 +3237,11 @@ impl Explorer {
                     }).build(window, cx) })
                     .child(Input::new(&self.search_input).h(px(24.)).text_size(px(ui::SECONDARY_TEXT))
                         .prefix(small_icon("fm/search.svg", TEXT_DIM)).cleanable(true))))
-            .when_some(count.filter(|_| !multi), |this, count| this.child(div().flex_none().child(items_label(count))))
-            .when_some(selection, |this, text| this.child(div().id("status-selection").min_w_0()
-                .max_w(px(ui::status_selection_width(width))).truncate().child(text.clone())
-                .tooltip(move|window,cx|Tooltip::new(text.clone()).build(window,cx))))
             // «Тип»: only drawings, PDF, … in this pane, in one click.
             .when(!card, |this| this.child({
                 let active = self.kinds.get(self.browser.active).is_some();
                 let open = self.context_menu.as_ref().is_some_and(|menu| matches!(menu.target, MenuTarget::Kinds));
-                div().id("kind-filter").flex_none().size(px(24.)).rounded_sm().flex().items_center().justify_center()
+                chrome_control("kind-filter").flex_none().size(px(24.)).rounded_sm().flex().items_center().justify_center()
                     .cursor_pointer().hover(|style| style.bg(rgb(HOVER)))
                     .when(active || open, |button| button.bg(rgb(ACCENT_SOFT)))
                     .when(!open, |button| button.tooltip(|window, cx| Tooltip::new("Показать только файлы одного типа: чертежи, PDF, документы…").build(window, cx)))
@@ -3238,95 +3252,114 @@ impl Explorer {
                 }))
             }))
             .when_some(self.kinds.get(self.browser.active).filter(|_| !card), |this, kind| this.child(
-                div().id("kind-filter-chip").flex_none().h(px(20.)).pl_2().pr_1().flex().items_center().gap_1().rounded(px(ui::CONTROL_RADIUS))
-                    .bg(rgb(HOVER)).text_color(rgb(TEXT))
-                    .child(div().max_w(px(if compact {68.}else{180.})).truncate().child(format!("Только «{}»", kind.name())))
-                    .child(div().id("kind-filter-clear").size(px(16.)).rounded(px(ui::CONTROL_RADIUS)).flex().items_center().justify_center()
+                chrome_control("kind-filter-chip").flex_none().h(px(ui::STATUS_BUTTON_SIZE)).flex().items_center()
+                    .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(HOVER)).text_color(rgb(TEXT))
+                    .when(layout.chip > 0., |chip| chip.child(div().pl_1().max_w(px(layout.chip)).truncate().child(kind.name())))
+                    .tooltip(move |window,cx| Tooltip::new(format!("Тип: {} · Показать файлы всех типов", kind.name())).build(window,cx))
+                    .child(chrome_control("kind-filter-clear").flex_none().size(px(ui::STATUS_BUTTON_SIZE)).rounded(px(ui::CONTROL_RADIUS)).flex().items_center().justify_center()
                         .cursor_pointer().hover(|style| style.bg(rgb(PRESSED)))
                         .child(small_icon("fm/x.svg", TEXT_MUTED))
-                        .tooltip(|window, cx| Tooltip::new("Показать файлы всех типов").build(window, cx))
                         .on_click(cx.listener(|this, _, _, cx| this.set_kind_filter(None, cx))))))
             .when_some(self.label_filter(self.browser.active).filter(|_| !card), |this, label| this.child(
-                div().id("label-filter").flex_none().h(px(20.)).pl_2().pr_1().flex().items_center().gap_1().rounded(px(ui::CONTROL_RADIUS))
-                    .bg(rgb(HOVER)).text_color(rgb(TEXT))
-                    .child(div().size(px(8.)).rounded_full().bg(gpui::rgb(crate::labels::color(label))))
-                    .child(div().max_w(px(if compact {68.}else{180.})).truncate().child(format!("Только «{}»", label.name())))
-                    .child(div().id("label-filter-clear").size(px(16.)).rounded(px(ui::CONTROL_RADIUS)).flex().items_center().justify_center()
-                        .cursor_pointer().hover(|style| style.bg(rgb(HOVER)))
+                chrome_control("label-filter").flex_none().h(px(ui::STATUS_BUTTON_SIZE)).pl_1().flex().items_center()
+                    .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(HOVER)).text_color(rgb(TEXT))
+                    .child(div().flex_none().size(px(8.)).rounded_full().bg(gpui::rgb(crate::labels::color(label))))
+                    .when(layout.chip > 0., |chip| chip.child(div().pl_1().max_w(px(layout.chip)).truncate().child(label.name())))
+                    .tooltip(move |window,cx| Tooltip::new(format!("Метка: {} · Снять фильтр по метке", label.name())).build(window,cx))
+                    .child(chrome_control("label-filter-clear").flex_none().size(px(ui::STATUS_BUTTON_SIZE)).rounded(px(ui::CONTROL_RADIUS)).flex().items_center().justify_center()
+                        .cursor_pointer().hover(|style| style.bg(rgb(PRESSED)))
                         .child(small_icon("fm/x.svg", TEXT_MUTED))
-                        .tooltip(|window, cx| Tooltip::new("Показать все файлы").build(window, cx))
                         .on_click(cx.listener(|this, _, _, cx| this.set_label_filter(None, cx))))))
+            .when_some(counts, |this,(short,full)| this.child(chrome_control("status-count").flex_none().child(short)
+                .tooltip(move |window,cx| Tooltip::new(full.clone()).build(window,cx))))
+            .when_some(selection, |this, text| this.child(chrome_control("status-selection").flex_1().min_w_0()
+                .max_w(px(ui::status_selection_width(width))).truncate().child(text.clone())
+                .tooltip(move|window,cx|Tooltip::new(text.clone()).build(window,cx))))
             .child({
                 let status=crate::messages::localize(&self.status);
-                div().id("status-message").flex_1().min_w_0().truncate().text_color(rgb(TEXT_DIM))
+                chrome_control("status-message").flex_1().min_w_0().truncate().text_color(rgb(TEXT_DIM))
                     .child(status.clone()).tooltip(move|window,cx|Tooltip::new(status.clone()).build(window,cx))
             });
-        let transfer_status = (self.transfers.copying && self.transfers.live.is_some()).then(|| {
-            let caption = if self.transfers.all_paused() {
-                "Передача на паузе".to_string()
-            } else if let Some(fraction) = self.transfers.fraction {
-                format!("Передача · {:.0}%", (fraction.clamp(0., 1.) * 100.).floor())
-            } else {
-                "Подготовка передачи…".to_string()
-            };
-            div().id("transfer-status").flex_none().px_2().rounded_sm()
-                .cursor_pointer().text_color(rgb(ACCENT)).hover(|style| style.bg(rgb(HOVER)))
-                .relative().child(if compact { "Передачи".to_string() } else { caption.clone() })
-                .when_some(self.motion.bar().filter(|_| self.transfers.fraction.is_some()), |chip, progress| {
-                    chip.child(div().absolute().bottom_0().left_0().h(px(2.)).w(gpui::relative(progress.clamp(0., 1.))).bg(rgb(ACCENT)))
-                })
-                .tooltip(move |window, cx| Tooltip::new(format!("{caption} · Показать или свернуть")).build(window, cx))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.transfers.panel_hidden = !this.transfers.panel_hidden;
-                    cx.notify();
-                }))
-        });
-        if self.transfers.copying && (self.transfers.live.is_none() || self.transfers.running.len() > 1 && self.transfers.panel_hidden) {
+
+        let staged = self.zone.items().len();
+        let watching = self.watched_root.is_some();
+        let lab = self.motion.lab.summary();
+        if staged != 0 || watching || lab.is_some() {
+            let mut details = Vec::new();
+            if staged != 0 { details.push(format!("Для переноса: {staged}")); }
+            if watching { details.push("Наблюдение".to_owned()); }
+            if let Some(summary) = &lab { details.push(format!("{summary} · Motion Lab: интервалы render и построение UI, не FPS. Нажмите для сброса.")); }
+            let tip = details.join(" · ");
+            bar = bar.child(chrome_control("status-indicators").flex().flex_1().items_center().gap_1().min_w_0().max_w(px(layout.indicators)).overflow_hidden()
+                .when(staged != 0, |row| row.child(small_icon("fm/inbox.svg", ACCENT))
+                    .child(div().min_w_0().truncate().child(staged.to_string())))
+                .when(watching, |row| row.child(small_icon("fm/eye-watch.svg", SUCCESS)))
+                .when_some(lab, |row, summary| row.cursor_pointer()
+                    .child(div().min_w_0().truncate().text_size(px(ui::CAPTION_TEXT)).child(summary))
+                    .on_click(cx.listener(|this,_,_,cx| { this.motion.lab.reset(); cx.notify(); })))
+                .tooltip(move|window,cx| Tooltip::new(tip.clone()).build(window,cx)));
+        }
+        let mut row = chrome_control("status-bar").w_full().h(px(ui::STATUS_BAR_HEIGHT)).flex_none().px_1().flex().items_center().gap_1()
+            .bg(rgb(WINDOW)).border_t_1().border_color(rgb(BORDER)).text_size(px(ui::SECONDARY_TEXT))
+            .when(filemanager_core::path_utils::TEST_PROFILE, |row| {
+                let explorer = cx.entity();
+                row.child(gpui::canvas(move |bounds,_,cx| {
+                    crate::ui_smoke::observe(explorer.read(cx), false, edge_moving, f32::from(bounds.size.width).round() as u32);
+                }, |_,_,_,_| {}).absolute().inset_0())
+            }).child(bar);
+        // The operation lane is pinned, even for one folded transfer. Pausing
+        // or reaching 100% changes only the glyph/caption, never the target.
+        if self.transfers.copying {
             let paused = self.transfers.all_paused();
-            bar = bar.child(
-                div().id("pause-copy").px_2().rounded_sm().cursor_pointer().text_color(rgb(TEXT))
-                    .hover(|style| style.bg(rgb(HOVER)))
-                    .child(if self.transfers.running.len()>1 {if paused {"Продолжить все"}else{"Пауза всех"}}else{if paused {"Продолжить"}else{"Пауза"}})
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_copy_pause(cx)))
-            ).child(
-                div().id("cancel-copy").px_2().rounded_sm().cursor_pointer().text_color(rgb(DANGER))
-                    .hover(|style| style.bg(rgb(HOVER)))
-                    .child(if self.transfers.running.len()>1 {"Отменить все"}else{"Отменить передачу"})
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_copy(cx)))
-            );
-        } else if !self.transfers.copying && self.transfers.retry_count() > 0 && !self.transfers.panel_visible() {
-            bar = bar.child(
-                div().id("retry-copy").px_2().rounded_sm().cursor_pointer().text_color(rgb(ACCENT))
-                    .hover(|style| style.bg(rgb(HOVER)))
-                    .child(format!("Повторить сбойные ({})", self.transfers.retry_count()))
-                    .tooltip(|window, cx| Tooltip::new("Снова скопировать или перенести файлы, которые не прошли, например при обрыве сети").build(window, cx))
-                    .on_click(cx.listener(|this, _, _, cx| this.retry_failed(cx)))
-            );
+            if self.transfers.live.is_some() {
+                let caption = if paused { "Передача на паузе".to_string() }
+                    else if let Some(fraction) = self.transfers.fraction {
+                        format!("Передача · {:.0}%", (fraction.clamp(0., 1.) * 100.).floor())
+                    } else { "Подготовка передачи…".to_string() };
+                row = row.child(chrome_control("transfer-status").flex_none().w(px(layout.transfer)).h(px(ui::STATUS_BUTTON_SIZE))
+                    .flex().items_center().justify_center().relative().rounded_sm().cursor_pointer()
+                    .text_color(rgb(ACCENT)).hover(|style| style.bg(rgb(HOVER)))
+                    .when_else(layout.transfer > 100.,
+                        |button| button.child(div().min_w_0().truncate().child(caption.clone())),
+                        |button| button.child(small_icon("fm/copy.svg", ACCENT)))
+                    .when_some(self.motion.bar().filter(|_| self.transfers.fraction.is_some()), |chip, progress| {
+                        chip.child(div().absolute().bottom_0().left_0().h(px(2.)).w(gpui::relative(progress.clamp(0., 1.))).bg(rgb(ACCENT)))
+                    })
+                    .tooltip(move |window, cx| Tooltip::new(format!("{caption} · Показать или свернуть")).build(window, cx))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.transfers.panel_hidden = !this.transfers.panel_hidden;
+                        cx.notify();
+                    })));
+            }
+            let all = self.transfers.running.len() > 1;
+            let cancel = if self.transfers.live.as_ref().is_some_and(|live| live.action == "Распаковка") {
+                "Отменить распаковку"
+            } else if all || !self.transfers.queue.is_empty() { "Отменить все передачи, включая очередь" }
+              else { "Отменить передачу" };
+            let pause = match (all,paused) {
+                (true,true) => "Продолжить все передачи", (true,false) => "Приостановить все передачи",
+                (false,true) => "Продолжить", (false,false) => "Пауза",
+            };
+            row = row.child(bar_button("pause-copy", if paused { "icons/play.svg" } else { "icons/pause.svg" }, pause, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_copy_pause(cx))))
+                .child(chrome_control("cancel-copy").flex_none().size(px(ui::STATUS_BUTTON_SIZE)).rounded_sm().flex().items_center().justify_center()
+                    .cursor_pointer().hover(|style| style.bg(rgb(HOVER))).child(small_icon("fm/x.svg", DANGER))
+                    .tooltip(move |window,cx| Tooltip::new(cancel).build(window,cx))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_transfer(0,cx))));
+        } else {
+            if self.transfers.retry_count() > 0 && !self.transfers.panel_visible() {
+                let retry = format!("Повторить сбойные ({})", self.transfers.retry_count());
+                row = row.child(chrome_control("retry-copy").flex_none().size(px(ui::STATUS_BUTTON_SIZE)).rounded_sm().flex().items_center().justify_center()
+                    .cursor_pointer().hover(|style| style.bg(rgb(HOVER))).child(small_icon("fm/refresh.svg", ACCENT))
+                    .tooltip(move |window,cx| Tooltip::new(retry.clone()).build(window,cx))
+                    .on_click(cx.listener(|this, _, _, cx| this.retry_failed(cx))));
+            }
+            if self.transfers.panel_hidden && (self.transfers.live.is_some() || self.transfers.report.is_some()) {
+                row = row.child(bar_button("transfer-unfold", "fm/copy.svg", "Окно переноса", false)
+                    .on_click(cx.listener(|this, _, _, cx| { this.transfers.panel_hidden = false; cx.notify(); })));
+            }
         }
-        if !self.transfers.copying && self.transfers.panel_hidden && (self.transfers.live.is_some() || self.transfers.report.is_some()) {
-            bar = bar.child(div().id("transfer-unfold").px_2().rounded_sm().cursor_pointer().text_color(rgb(ACCENT))
-                .hover(|style| style.bg(rgb(HOVER)))
-                .child("Окно переноса")
-                .on_click(cx.listener(|this, _, _, cx| { this.transfers.panel_hidden = false; cx.notify(); })));
-        }
-        if !self.zone.items().is_empty() {
-            bar = bar.child(div().flex().items_center().gap_1()
-                .child(small_icon("fm/inbox.svg", ACCENT))
-                .child(if compact {self.zone.items().len().to_string()}else{format!("Для переноса: {}", self.zone.items().len())}));
-        }
-        if self.watched_root.is_some() {
-            bar = bar.child(div().flex().items_center().gap_1().text_color(rgb(SUCCESS))
-                .child(small_icon("fm/eye-watch.svg", SUCCESS)).when(!compact,|item|item.child("Наблюдение")));
-        }
-        if let Some(summary) = self.motion.lab.summary() {
-            bar = bar.child(div().id("motion-lab").flex_none().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_MUTED))
-                .cursor_pointer().child(summary)
-                .tooltip(|window,cx| Tooltip::new("Motion Lab: интервалы вызовов render и время построения UI, не GPU FPS. Нажмите для сброса.").build(window,cx))
-                .on_click(cx.listener(|this,_,_,cx| { this.motion.lab.reset(); cx.notify(); })));
-        }
-        // Commands stay pinned; only the information lane can overflow.
-        div().w_full().h(px(ui::STATUS_BAR_HEIGHT)).flex_none().px_1().flex().items_center().gap_1()
-            .bg(rgb(WINDOW)).border_t_1().border_color(rgb(BORDER)).child(bar).children(transfer_status)
+        row
             .child(div().flex_none().flex().items_center().gap_0p5()
             .child(bar_button("bar-new-folder", "fm/folder-plus.svg", "Новая папка (Ctrl+Shift+N)", false)
                 .on_click(cx.listener(|this, _, window, cx| this.begin_new_folder(window, cx))))
@@ -4144,15 +4177,17 @@ impl Explorer {
                             .menu_action(menu, "m-folder-unc", true, None, cx, move |this, _, _, cx| this.copy_paths(&target, crate::CopyAs::Network, cx)))
                     });
             }
-            MenuTarget::Drop(paths, folder) => {
-                let what = match paths.as_slice() {
-                    [single] => format!("«{}»", browser::display_name(single)),
-                    many => format!("{} элементов", many.len()),
-                };
+            MenuTarget::Drop { paths, folder, extract } => {
+                let label = crate::drag_feedback::destination_label(paths, folder);
                 list = list.child(div().px_2().py_1().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM)).truncate()
-                    .child(format!("{what} → {}", browser::display_name(folder))));
-                for (id, icon_path, label, copy) in [("m-drop-copy", "fm/copy.svg", "Копировать сюда", true),
-                                                      ("m-drop-move", "fm/move.svg", "Переместить сюда", false)] {
+                    .child(format!("{} → {label}", paths.len())));
+                let choices: &[(&str, &str, &str, bool)] = if *extract {
+                    &[("m-drop-extract", "fm/archive.svg", "Извлечь сюда", true)]
+                } else {
+                    &[("m-drop-copy", "fm/copy.svg", "Копировать сюда", true),
+                      ("m-drop-move", "fm/move.svg", "Переместить сюда", false)]
+                };
+                for &(id, icon_path, label, copy) in choices {
                     let (paths, folder) = (paths.clone(), folder.clone());
                     list = list.child(Self::menu_item(id, icon_path, label, "", false, true)
                         .menu_action(menu, id, true, None, cx, move |this, _, _, cx| {
@@ -4599,16 +4634,19 @@ impl Render for Explorer {
                 if let Some(drag) = this.right_drag.as_mut() {
                     if event.pressed_button == Some(MouseButton::Right) {
                         if drag.active && outside_window(event.position, window) {
-                            let paths = drag.paths.clone();
+                            let paths = drag.paths.to_vec();
                             this.drag_out(paths, window, cx);
                             return;
                         }
                         let moved = (event.position.x - drag.start.x).abs() + (event.position.y - drag.start.y).abs();
                         if !drag.active && moved > px(6.) { drag.active = true; }
-                        drag.position = event.position;
                         if !drag.claimed { drag.target = None; }
                         drag.claimed = false;
-                        if drag.active { cx.notify(); }
+                        if drag.active {
+                            let feedback = drag.feedback.get_or_insert_with(|| crate::drag_feedback::Feedback::new(drag.paths.clone()));
+                            feedback.hover(drag.target.clone().map(crate::DropAt::Folder).unwrap_or_default());
+                            cx.notify();
+                        }
                         return;
                     }
                 }
@@ -4652,14 +4690,21 @@ impl Render for Explorer {
             .on_mouse_up(MouseButton::Right,cx.listener(|this,event: &gpui::MouseUpEvent,window,cx| {
                 let Some(drag)=this.right_drag.take() else {return};
                 this.clear_file_drag();
-                if !drag.active && event.modifiers.shift {
-                    // Shift+right click: straight to the Explorer menu, with its extended verbs.
-                    this.explorer_menu(drag.paths,true,window,cx);
-                } else if !drag.active {
-                    this.open_menu(event.position,drag.click_menu,cx);
-                } else if let Some(target)=drag.target.filter(|target| !crate::invalid_drop_target(&drag.paths, target)
-                    && !drag.paths.iter().all(|path| path.parent()==Some(target.as_path()))) {
-                    this.open_menu(event.position,MenuTarget::Drop(drag.paths,target),cx);
+                if !drag.active {
+                    if !this.focus_entry_menu(&drag, cx) { return; }
+                    if event.modifiers.shift {
+                        this.explorer_menu(drag.paths.to_vec(), true, window, cx);
+                    } else {
+                        this.open_menu(event.position, MenuTarget::Entry(drag.clicked), cx);
+                    }
+                } else if let Some(folder) = drag.target {
+                    use crate::drag_feedback::{Action, release};
+                    let decision = release(&drag.paths, &folder, event.modifiers, true);
+                    if matches!(decision, Action::Choose | Action::Extract) {
+                        this.open_menu(event.position, MenuTarget::Drop {
+                            paths: drag.paths, folder, extract: decision == Action::Extract,
+                        }, cx);
+                    }
                 }
                 cx.notify();
             }))
@@ -4771,7 +4816,7 @@ impl Render for Explorer {
                 .child(div().flex_1().min_w_0().h_full().flex().flex_col()
                     .child(self.title_bar(window,cx))
                         .child(div().flex_1().min_h_0().overflow_hidden().child(panels))
-                    .child(self.status_bar((window_width-sidebar_width).max(0.),cx))));
+                    .child(self.status_bar((window_width-sidebar_width).max(0.),edge_moving,cx))));
         // Only actual measured, visible filename cells participate. The
         // overlay has no input handlers or occlusion, and is below menus.
         if let Some(tip) = self.name_tips.tip(window) {
@@ -4809,14 +4854,8 @@ impl Render for Explorer {
             if phase.active {window.request_animation_frame();}root=root.child(self.bulk_rename_dialog(&state,phase,window,cx));
         }
         if let Some(rect)=self.marquee_rectangle() {root=root.child(rect);}
-        if let Some(drag)=self.right_drag.as_ref().filter(|drag| drag.active) {
-            let name = match drag.paths.as_slice() {
-                [single] => browser::display_name(single),
-                many => format!("{} элементов", many.len()),
-            };
-            root=root.child(div().absolute().left(drag.position.x+px(14.)).top(drag.position.y+px(10.))
-                .px_3().py_1().rounded(px(ui::CONTROL_RADIUS)).bg(rgb(SELECTED)).border_1().border_color(rgb(SELECTED_BORDER))
-                .text_color(rgb(SELECTION_TEXT)).text_size(px(ui::BODY_TEXT)).child(name));
+        if let Some(feedback) = self.right_drag.as_ref().and_then(|drag| drag.feedback.as_ref()) {
+            root = root.child(feedback.badge(window, true, None, 1.));
         }
         self.follow_quick_look(cx);
         self.prepare_quick_look(window,cx);
@@ -4860,7 +4899,6 @@ impl Render for Explorer {
         // Schedule after that creation, including a no-op drag with no reflow.
         if self.manual_drag.advance(std::time::Instant::now()) {window.request_animation_frame();}
         self.motion.lab.end(lab_start);
-        crate::ui_smoke::observe(self, false, edge_moving);
         root
     }
 }
