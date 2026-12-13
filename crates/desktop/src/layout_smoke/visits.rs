@@ -106,13 +106,7 @@ pub(super) fn check_entry_release(win:&mut Window,cx:&mut App,entity:&Entity<Exp
     let last_row = || RECTS.with_borrow(|r| r["list-entry-name"].iter()
         .max_by(|a,b|a.bottom().partial_cmp(&b.bottom()).unwrap()).unwrap().center());
     let parked = root.join("outside.dwg");
-    let refresh = |cx:&mut App| entity.update(cx,|ui,_| {
-        let request = ui.dirs.begin(&folder,true).unwrap();
-        let read = browser::scan_directory(&folder,100).unwrap();
-        let visible = [folder.clone()].into_iter().collect();
-        assert_eq!(ui.dirs.finish(&folder,request,Ok(read),&visible),directories::Finished::Stored);
-        ui.listing_replaced(&folder);
-    });
+    let refresh = |cx:&mut App| refresh_drawings(cx,entity,&folder);
     refresh(cx);
     entity.update(cx,|ui,cx|ui.navigate_side(ui.active_side(),&folder,None,cx));
     draw(win,cx);
@@ -191,6 +185,64 @@ pub(super) fn check_entry_release(win:&mut Window,cx:&mut App,entity:&Entity<Exp
             draw(win,cx);
         }
     }
+}
+
+fn refresh_drawings(cx:&mut App,entity:&Entity<Explorer>,folder:&Path) {
+    entity.update(cx,|ui,_| {
+        let request = ui.dirs.begin(folder,true).unwrap();
+        let read = browser::scan_directory(folder,100).unwrap();
+        let visible = [folder.to_owned()].into_iter().collect();
+        assert_eq!(ui.dirs.finish(folder,request,Ok(read),&visible),directories::Finished::Stored);
+        ui.listing_replaced(folder);
+    });
+}
+
+/// A successful refresh can remove the very row hosting the F2 input.
+/// Ordinary refreshes must preserve the text and focus instead.
+pub(super) fn check_rename_source(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,root:&Path) {
+    let (folder,[_,_,last]) = drawings(root,"rename-source");
+    let parked = root.join("moved-away.dwg");
+    let input = entity.read(cx).rename_input.clone();
+    let refresh = |cx:&mut App| refresh_drawings(cx,entity,&folder);
+    refresh(cx);
+    entity.update(cx,|ui,cx|ui.navigate_side(ui.active_side(),&folder,None,cx));
+    draw(win,cx);
+    for mode in ["ctrl-1","ctrl-2","ctrl-3"] {
+        send_key(win,cx,mode);
+        send_key(win,cx,"end");
+        assert_eq!(entity.read(cx).selected.as_ref(),Some(&last));
+        send_key(win,cx,"f2");
+        input.update(cx,|edit,cx|edit.replace_all("Правка.dwg",win,cx));
+        refresh(cx);
+        draw(win,cx);
+        assert!(input.focus_handle(cx).is_focused(win));
+        assert_eq!(input.read(cx).value().as_ref(),"Правка.dwg");
+        std::fs::rename(&last,&parked).unwrap();
+        // A watcher may also see our own submitted rename before its
+        // receipt. Exercise that guard without running a second job.
+        entity.update(cx,|ui,_|ui.renaming.as_mut().unwrap().submitted=true);
+        refresh(cx);
+        entity.update(cx,|ui,_| {
+            assert_eq!(ui.selected.as_ref(),Some(&last));
+            ui.renaming.as_mut().unwrap().submitted=false;
+        });
+        refresh(cx);
+        draw(win,cx);
+        let ui=entity.read(cx);
+        assert!(ui.renaming.is_none(),"{mode}: invisible rename input still owns the keyboard");
+        assert!(ui.focus_handle.is_focused(win) && ui.selection().is_empty());
+        assert!(ui.status.contains("Переименование отменено"));
+        std::fs::rename(&parked,&last).unwrap();
+        refresh(cx);
+        draw(win,cx);
+        // A delayed PressEnter cannot rename a file that has returned.
+        entity.update(cx,|ui,cx|ui.commit_rename(win,cx));
+        assert!(!entity.read(cx).transfers.busy && !folder.join("Правка.dwg").exists());
+        assert_eq!(std::fs::read_to_string(&last).unwrap(),"fixture");
+        send_key(win,cx,"home");
+        assert_eq!(entity.read(cx).selection(),[folder.join("A.dwg")]);
+    }
+    send_key(win,cx,"ctrl-1");
 }
 
 pub(super) fn check_search_return(handle: gpui::AnyWindowHandle, cx: &mut App, entity: &Entity<Explorer>, root: &Path) {

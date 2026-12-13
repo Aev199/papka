@@ -701,7 +701,23 @@ impl Explorer {
             }
             return;
         }
-        if self.renaming.is_some() || self.marquee.is_some() || self.file_drag { return; }
+        if let Some(edit) = &self.renaming {
+            // An inline F2 field has no host once its row disappears. Drop
+            // the target before a queued Enter, but leave a submitted rename
+            // to its worker; its own successful move also removes the source.
+            if !edit.submitted && self.selected.as_ref() == Some(&edit.source)
+                && edit.source.parent() == Some(folder)
+                && self.dirs.cache.get(folder).is_some_and(|listing|
+                    !listing.truncated && entry_at(listing, &edit.source).is_none()) {
+                self.selected = None;
+                self.marked.clear();
+                self.anchor = None;
+                self.status = "Переименование отменено: элемента больше нет в папке.".into();
+                // dismiss_stale_rename restores focus on the next render.
+            }
+            return;
+        }
+        if self.marquee.is_some() || self.file_drag { return; }
         let key = (side, folder.to_path_buf());
         let Some(previous) = self.folder_views.get(&key) else { return };
         let (old, before) = (previous.listing.clone(), previous.indices.clone());

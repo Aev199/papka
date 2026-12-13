@@ -734,6 +734,7 @@ fn status_and_sidebar() {
                     if width == 640 && !light {
                         check_reopen_visit(win,cx,&entity,&root);
                         visits::check_entry_release(win,cx,&entity,&root);
+                        visits::check_rename_source(win,cx,&entity,&root);
                     }
                     if width == 640 && light { check_search_reveal(win,cx,&entity,&root); }
                     if width == 1200 && !light {
