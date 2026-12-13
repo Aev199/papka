@@ -36,6 +36,15 @@ pub(crate) const STATUS_BAR_HEIGHT: f32 = 32.;
 pub(crate) const NAV_BAR_HEIGHT: f32 = 36.;
 pub(crate) const SIDEBAR_ROW_HEIGHT: f32 = 28.;
 
+/// A project badge shares the header with the first visible tab, its
+/// padding and two fixed commands. Preserve the layer icon and project
+/// close target. Below 224 px the tab strip can still scroll.
+pub(crate) fn project_header_limits(pane_width: f32) -> (f32,f32) {
+    let shared = (pane_width - 2. * TOOLBAR_BUTTON_SIZE - 8. - 4.).max(0.);
+    let project = (shared * 0.5).min(shared - 96.).clamp(56.,180.);
+    (project, (shared - project).clamp(96.,200.))
+}
+
 /// Pair drives only for busy sidebars; asynchronous capacity replies
 /// and navigating between locations must not change the number of rows.
 pub(crate) fn drive_columns(drives: usize) -> usize {
@@ -159,6 +168,17 @@ mod tests {
         assert_eq!(drive_usage(0, u64::MAX), (1., true));
         assert!(drive_usage(999_999_999, 10_000_000_000).1);
         assert!(!drive_usage(u64::MAX, u64::MAX).1);
+    }
+
+    #[test]
+    fn a_project_and_one_tab_fit_without_stealing_toolbar_buttons() {
+        for width in 224..=1200 {
+            let (project,tab) = project_header_limits(width as f32);
+            assert!((56. ..=180.).contains(&project) && (96. ..=200.).contains(&tab));
+            assert!(project + tab + 2. * TOOLBAR_BUTTON_SIZE + 12. <= width as f32);
+        }
+        assert_eq!(project_header_limits(598.),(180.,200.));
+        assert_eq!(project_header_limits(150.),(56.,96.));
     }
 
     #[test]

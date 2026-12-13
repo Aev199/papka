@@ -449,6 +449,10 @@ impl Explorer {
         let tabs = &self.browser.group(group).unwrap().tabs;
         let active_index = self.browser.group(group).unwrap().active_tab;
         let titles = self.pane_tab_titles(group);
+        let project = self.browser.group(group).and_then(|g|g.project.as_ref()).map(|p|p.name.clone());
+        let (badge_max,tab_max) = if project.is_some() {
+            ui::project_header_limits(self.pane_width_for(group))
+        } else { (0.,200.) };
         let scroll = self.tab_scroll.entry(group).or_default().clone();
         let keep = self.motion.close_slot.filter(|(owner, _, _, _)| *owner == group);
         let hold = keep.filter(|(_, index, id, _)| tabs.get(*index).is_some_and(|tab| tab.id() == *id)
@@ -542,7 +546,7 @@ impl Explorer {
             let offset=tab_offsets.get(index).copied().unwrap_or(0.);
             let dragged=preview.is_some_and(|t|t.from==group && t.index==index);
             let tab_element=div().id(tab_id).group("tab").relative().flex_none().h(px(32.))
-                .min_w(px(96.)).max_w(px(200.)).pl_2().pr_1().flex().items_center().gap_2()
+                .min_w(px(96.)).max_w(px(tab_max)).pl_2().pr_1().flex().items_center().gap_2()
                 .when_some(hold.filter(|(_, slot, _, _)| *slot == index), |tab, (_, _, _, width)|
                     tab.min_w(px(width)).max_w(px(width)))
                 .rounded_t(px(4.)).cursor_pointer().left(px(offset))
@@ -550,7 +554,7 @@ impl Explorer {
                 // Held under dragged files it fills up until it opens.
                 .children(item_overlays(None, self.spring_fill(&crate::spring::SpringTarget::Tab(group, index))))
                 // A new tab widens into its place.
-                .when_some(opening,|tab,open|tab.min_w(px(96.*open)).max_w(px(200.*open)).overflow_hidden().opacity(open))
+                .when_some(opening,|tab,open|tab.min_w(px(96.*open)).max_w(px(tab_max*open)).overflow_hidden().opacity(open))
                 .when(active,|row|row.bg(gpui::rgb(self.pane_chrome(group).header)).text_color(rgb(if focused {TEXT} else {TEXT_MUTED})))
                 .when(active && focused && line.is_none(),|row|row.child(div().absolute().top_0().left(px(10.)).right(px(10.)).h(px(2.))
                     .rounded(px(1.)).bg(rgb(ACCENT))))
@@ -595,12 +599,10 @@ impl Explorer {
         if let Some((x, width)) = line {
             strip = strip.relative().child(div().absolute().top_0().left(px(x)).w(px(width)).h(px(2.)).rounded(px(1.)).bg(rgb(ACCENT)));
         }
-        // A project lives in this pane: its name leads the tab strip.
-        let project = self.browser.group(group).and_then(|g|g.project.as_ref()).map(|p|p.name.clone());
         // Never wider than its pane: overflowing tabs scroll inside the strip.
         div().h(px(34.)).w_full().flex_none().min_w_0().overflow_hidden().flex().items_center().bg(rgb(WINDOW))
             .when_some(project, |bar,name| bar.child(div().id(SharedString::from(format!("project-{}",group.0)))
-                .relative().flex_none().max_w(px(180.)).h(px(24.)).ml_1().pl_2().pr_0p5().flex().items_center().gap_1p5()
+                .relative().flex_none().max_w(px(badge_max)).h(px(24.)).ml_1().pl_2().pr_0p5().flex().items_center().gap_1p5()
                 .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(if card_open {SURFACE} else {ACCENT_SOFT})).text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT)).cursor_pointer()
                 // Open card: the name is the current "tab", marked like one.
                 .when(card_open && focused,|chip|chip.child(div().absolute().bottom(px(-5.)).left(px(10.)).right(px(10.)).h(px(2.))

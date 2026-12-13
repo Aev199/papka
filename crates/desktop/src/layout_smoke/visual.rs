@@ -384,12 +384,19 @@ fn check_sidebar_homonyms(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) 
 fn check_project_focus(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
     let side = entity.read(cx).active_side();
     let peer = entity.read(cx).browser.leaves().into_iter().find(|g|*g!=side).unwrap();
+    let pane_width = f32::from(rect("focused-nav").size.width);
+    let folder = PathBuf::from(std::env::var_os("PAPKA_LAYOUT_TEST").unwrap())
+        .join("cities/Иркутск/РД/Расчётные схемы и чертежи ограждения котлована");
+    std::fs::create_dir_all(&folder).unwrap();
     let names = ["Ограждение котлована жилого комплекса · Этап I",
         "Ограждение котлована жилого комплекса · Этап II","Проект в архиве"].map(str::to_owned);
     let original = entity.update(cx,|ui,cx| {
         let saved = std::mem::replace(&mut ui.workspace_names,names.to_vec());
         ui.browser.start_project(side,&names[0]).unwrap();
         ui.browser.start_project(peer,&names[1]).unwrap();
+        // This headless callback has not yet yielded to deferred pane measurement.
+        for group in [side,peer] { ui.pane_measured_widths.insert(group,pane_width); }
+        ui.navigate_side(side,&folder,None,cx);
         cx.notify();
         saved
     });
@@ -403,7 +410,31 @@ fn check_project_focus(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
         assert_eq!(entity.read(cx).active_side(),group);
         assert_eq!(RECTS.with_borrow(|r|r["focused-project"].clone()),[rows[index]]);
         assert_eq!(RECTS.with_borrow(|r|r["workspace-row"].clone()),rows);
+        let strip = entity.read(cx).tab_scroll[&group].bounds();
+        let tab = rect("focused-tab");
+        println!("project pane={pane_width} strip={:?} tab={:?}",strip.size.width,tab.size.width);
+        assert!(tab.left()>=strip.left() && tab.right()<=strip.right(),
+            "the project label clips the active folder or its close button: {tab:?} vs {strip:?}");
+        assert!(tab.size.width>=px(96.));
     }
+    // The active tab still has a reachable close target after adding a
+    // second long name. Do not close the project or the neighbouring pane.
+    let initial = entity.read(cx).browser.active_group().tabs.len();
+    entity.update(cx,|ui,cx|ui.add_tab(cx));
+    draw(win,cx);
+    draw(win,cx);
+    assert_eq!(entity.read(cx).browser.active_group().tabs.len(),initial+1);
+    let tab = rect("focused-tab");
+    let position = gpui::point(tab.right()-px(14.),tab.center().y);
+    assert!(entity.read(cx).tab_scroll[&side].bounds().contains(&position));
+    win.dispatch_event(PlatformInput::MouseMove(gpui::MouseMoveEvent {
+        position, pressed_button: None, ..Default::default()
+    }),cx);
+    draw(win,cx);
+    press_at(win,cx,MouseButton::Left,position);
+    assert_eq!(entity.read(cx).browser.active_group().tabs.len(),initial);
+    assert_eq!(entity.read(cx).browser.project_group(&names[0]),Some(side));
+    assert_eq!(entity.read(cx).browser.project_group(&names[1]),Some(peer));
     entity.update(cx,|ui,cx| {
         ui.browser.close_project(side).unwrap();
         ui.browser.close_project(peer).unwrap();
