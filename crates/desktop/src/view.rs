@@ -4811,7 +4811,10 @@ impl Explorer {
         else if self.creating_folder {Some(NewItem{file:self.creating_file,error:self.creation_error.clone(),pending:self.creation_pending,path:self.creation_parent.clone().unwrap_or_else(||self.pane_path(self.active_side())).display().to_string()})}
         else if let Some(target)=&self.project_to_delete {Some(DeleteProject(target.clone()))}
         else if self.saving_workspace {Some(Project{count:self.browser.active_group().tabs.len(),error:self.project_error.clone()})}
-        else {self.confirm_recycle.as_ref().map(|pending|Delete{
+        else if let Some(crate::DeleteRequest::Checking{count,..}) = &self.confirm_recycle {
+            Some(DeleteChecking(*count))
+        }
+        else if let Some(crate::DeleteRequest::Confirm(pending)) = &self.confirm_recycle {Some(Delete{
             what:match pending.plans.as_slice(){
                 [(path,_)]=>format!("«{}»",browser::display_name(path)),
                 [(first,_),(second,_)]=>format!("«{}» и «{}»",browser::display_name(first),browser::display_name(second)),
@@ -4819,7 +4822,7 @@ impl Explorer {
             },
             origin:pending.origin.clone(),
             permanent:pending.permanent,total:pending.plans.len(),approve:pending.approve,ticket:pending.ticket.clone(),
-        })}
+        })} else { None }
     }
 
     fn dialog(&self,state:&crate::popup_motion::Prompt,phase:crate::popup_motion::Phase,window:&Window,cx:&mut Context<Self>)->AnyElement {
@@ -4844,6 +4847,10 @@ impl Explorer {
                 .child("Сохранённые вкладки, карточка с заметками и идентификатор проекта будут удалены безвозвратно.")
                 .child("Папка проекта и файлы на диске останутся.")
                 .into_any_element(),"Удалить проект",ButtonKind::Danger),
+            DeleteChecking(count)=>("Проверяем перед удалением…",
+                chrome_control("delete-checking").text_size(px(ui::BODY_TEXT))
+                    .child(format!("Элементов: {count}. Файлы пока не меняются.")).into_any_element(),
+                "",ButtonKind::Ghost),
             Delete{what,origin,permanent,total,..}=>{
                 let (title,note,confirm)=if *permanent==0 {("Удалить в Корзину?","Объект можно будет восстановить из Корзины Windows.".to_owned(),"В Корзину")}
                     else if permanent==total {("Удалить безвозвратно?","Здесь нет Корзины Windows (сетевая папка или съёмный диск). Удалённое нельзя будет восстановить, Ctrl+Z не поможет.".to_owned(),"Удалить навсегда")}
@@ -4860,7 +4867,7 @@ impl Explorer {
         };
         let shown = state.clone();
         let submitted = matches!(state,NewItem{pending:true,..});
-        let cancel_default = matches!(state,DeleteProject(_) | Delete{approve:false,..});
+        let cancel_default = matches!(state,DeleteProject(_) | DeleteChecking(_) | Delete{approve:false,..});
         let cancel = text_button("dialog-cancel",if submitted { "Скрыть" } else { "Отмена" },if cancel_default { ButtonKind::Primary } else { ButtonKind::Ghost });
         let accept = text_button("dialog-confirm",confirm,kind)
             .when(matches!(state,Delete{approve:true,..}),|button|button.border_color(rgb(SELECTION_TEXT)));
@@ -4874,7 +4881,7 @@ impl Explorer {
                 .child(cancel
                     .on_click(cx.listener(|this,_,window,cx|this.key_dismiss(&keys::DismissOverlay,window,cx))))
                 .when(submitted,|row|row.child(div().text_color(rgb(TEXT_MUTED)).child("Создание…")))
-                .when(!submitted,|row|row.child(accept
+                .when(!submitted && !matches!(state,DeleteChecking(_)),|row|row.child(accept
                     .on_click(cx.listener(move |this,_,window,cx|{
                         // A retained or stale button must only approve what it displayed.
                         match &shown {
@@ -4883,7 +4890,8 @@ impl Explorer {
                                 window.remove_window();
                             }
                             _ if this.close_error.is_some() => {}
-                            Delete{ticket,..} if this.confirm_recycle.as_ref().is_some_and(|p|std::sync::Arc::ptr_eq(ticket,&p.ticket)) => {
+                            Delete{ticket,..} if matches!(this.confirm_recycle.as_ref(),
+                                Some(crate::DeleteRequest::Confirm(p)) if std::sync::Arc::ptr_eq(ticket,&p.ticket)) => {
                                 this.approve_delete(cx);
                                 window.focus(&this.focus_handle,cx);
                             }
@@ -5245,13 +5253,13 @@ impl Render for Explorer {
             .on_action(cx.listener(|this,_: &keys::TerminalAdmin,window,cx| { if this.list_focused(window) { this.open_terminal(true,cx); } }))
             .on_action(cx.listener(|this,event,window,cx| { Self::key_dismiss(this,event,window,cx); }))
             .on_action(cx.listener(|this,_:&keys::ToggleDeleteChoice,_,cx| {
-                if let Some(pending) = this.confirm_recycle.as_mut() {
+                if let Some(crate::DeleteRequest::Confirm(pending)) = this.confirm_recycle.as_mut() {
                     pending.approve = !pending.approve;
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this,_:&keys::AcceptDeleteChoice,window,cx| {
-                if let Some(pending) = &this.confirm_recycle {
+                if let Some(crate::DeleteRequest::Confirm(pending)) = &this.confirm_recycle {
                     if pending.approve { this.approve_delete(cx); }
                     else { this.key_dismiss(&keys::DismissOverlay,window,cx); }
                 }

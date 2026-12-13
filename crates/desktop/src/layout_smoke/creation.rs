@@ -91,7 +91,7 @@ fn new_items() {
             check_rename(cx,handle.into(),&entity,&files).await;
             cx.update_window(handle.into(),|_,win,cx|check_bulk_approval(win,cx,&entity,&files)).unwrap();
             check_bulk_snapshot(cx,handle.into(),&entity,&files).await;
-            cx.update_window(handle.into(),|_,win,cx| check_delete_keys(win,cx,&entity,&files)).unwrap();
+            check_delete_keys(cx,handle.into(),&entity,&files).await;
             cx.update_window(handle.into(),|_,win,cx|check_review(win,cx,&entity,&files)).unwrap();
             check_journal_feedback(cx,handle.into(),&entity,&root).await;
             transfer_workflows::check_retry(cx,handle.into(),&entity,&root).await;
@@ -472,72 +472,122 @@ async fn check_bulk_snapshot(cx:&mut gpui::AsyncApp,handle:gpui::AnyWindowHandle
     }).unwrap();
 }
 
-fn check_delete_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, files: &std::path::Path) {
-    // Disable both journal routes before probing approval. Even a regression
-    // cannot move or delete the marker: run_recycle requires an audit.
-    let journal = entity.update(cx,|ui,_| {
+async fn check_delete_keys(cx:&mut gpui::AsyncApp,handle:gpui::AnyWindowHandle,entity:&Entity<Explorer>,files:&std::path::Path) {
+    async fn checked(cx:&gpui::AsyncApp,entity:&Entity<Explorer>) {
+        for _ in 0..250 {
+            if cx.update(|cx| !matches!(entity.read(cx).confirm_recycle,Some(DeleteRequest::Checking{..}))) { return; }
+            cx.background_executor().timer(Duration::from_millis(20)).await;
+        }
+        panic!("delete preparation timed out");
+    }
+    // Disable both journal routes. No probe below may execute a deletion.
+    let journal = cx.update(|cx|entity.update(cx,|ui,_| {
         ui.transfers.parallel = None;
         ui.operation_journal.take().unwrap()
-    });
-    let marker = files.join("Занято.txt");
-    draw(win,cx);
-    assert_eq!(entity.read(cx).selection(),[marker.clone()]);
+    }));
+    let marker=files.join("Занято.txt");
     let other=files.join("Пояснение.txt");
+    cx.update_window(handle,|_,win,cx| {
+        draw(win,cx);
+        assert_eq!(entity.read(cx).selection(),[marker.clone()]);
+        // The update below cannot receive any worker result before it returns.
+        // Neither a held key nor a previous choice can skip the preparation phase.
+        send_key(win,cx,"delete");
+        assert!(entity.read(cx).confirm_recycle.is_some());
+        assert!(RECTS.with_borrow(|r|r.contains_key("dialog-cancel") && !r.contains_key("dialog-confirm")),
+            "Delete synchronously prepared and armed confirmation on the window thread");
+        send_key(win,cx,"tab");
+        send_key(win,cx,"enter");
+        assert!(entity.read(cx).confirm_recycle.is_some() && !entity.read(cx).transfers.busy);
+        send_key(win,cx,"escape");
+        assert!(entity.read(cx).confirm_recycle.is_none());
+        // Start another check before the previous worker can return.
+        send_key(win,cx,"delete");
+        entity.update(cx,|ui,_|ui.selected=Some(other.clone()));
+    }).unwrap();
+    checked(cx,entity).await;
+    cx.update(|cx| {
+        let ui=entity.read(cx);
+        assert!(ui.confirm_recycle.is_none() && ui.status.contains("Выделение изменилось"),"{}",ui.status);
+        assert_eq!(ui.selected.as_ref(),Some(&other));
+    });
     let original=files.parent().unwrap().join("delete-original.txt");
     for group in [false,true] {
         let replacement=files.parent().unwrap().join(format!("delete-replacement-{group}.txt"));
-        entity.update(cx,|ui,_| {
+        cx.update_window(handle,|_,win,cx| {
+            entity.update(cx,|ui,_| {
+                ui.dirs.cache.insert(files.to_owned(),Arc::new(browser::scan_directory(files,100).unwrap()));
+                ui.marked=if group {vec![other.clone(),marker.clone()].into()} else {Default::default()};
+                ui.selected=Some(marker.clone());
+            });
+            draw(win,cx);
+            std::fs::rename(&marker,&original).unwrap();
+            std::fs::write(&marker,"different drawing at the selected path").unwrap();
+            send_key(win,cx,"delete");
+            assert!(matches!(entity.read(cx).confirm_recycle,Some(DeleteRequest::Checking{..})));
+        }).unwrap();
+        checked(cx,entity).await;
+        cx.update(|cx| {
+            let ui=entity.read(cx);
+            assert!(ui.confirm_recycle.is_none(),"armed a delete for a file that replaced the selection");
+            assert!(ui.status.contains("изменил") && !ui.transfers.busy,"{}",ui.status);
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(),"different drawing at the selected path");
+            assert_eq!(std::fs::read_to_string(&original).unwrap(),"original");
+            assert_eq!(std::fs::read_to_string(&other).unwrap(),"");
+            std::fs::rename(&marker,&replacement).unwrap();
+            std::fs::rename(&original,&marker).unwrap();
+        });
+    }
+    cx.update_window(handle,|_,win,cx| {
+        entity.update(cx,|ui,cx| {
             ui.dirs.cache.insert(files.to_owned(),Arc::new(browser::scan_directory(files,100).unwrap()));
-            ui.marked=if group {vec![other.clone(),marker.clone()].into()} else {Default::default()};
-            ui.selected=Some(marker.clone());
+            ui.click_entry(ui.active_side(),files,marker.clone(),Default::default(),cx);
         });
         draw(win,cx);
-        std::fs::rename(&marker,&original).unwrap();
-        std::fs::write(&marker,"different drawing at the selected path").unwrap();
         send_key(win,cx,"delete");
-        let ui=entity.read(cx);
-        assert!(ui.confirm_recycle.is_none(),"armed a delete for a file that replaced the selection");
-        assert!(ui.status.contains("изменил") && !ui.transfers.busy,"{}",ui.status);
-        assert_eq!(std::fs::read_to_string(&marker).unwrap(),"different drawing at the selected path");
-        assert_eq!(std::fs::read_to_string(&original).unwrap(),"original");
-        assert_eq!(std::fs::read_to_string(&other).unwrap(),"");
-        std::fs::rename(&marker,&replacement).unwrap();
-        std::fs::rename(&original,&marker).unwrap();
-    }
-    entity.update(cx,|ui,cx| {
-        ui.dirs.cache.insert(files.to_owned(),Arc::new(browser::scan_directory(files,100).unwrap()));
-        ui.click_entry(ui.active_side(),files,marker.clone(),Default::default(),cx);
-    });
-    draw(win,cx);
-    send_key(win,cx,"delete");
-    assert!(entity.read(cx).confirm_recycle.is_some());
-    let origin=rect("delete-origin");
-    assert!(origin.bottom()<rect("dialog-cancel").top());
-    assert!(origin.left()>=px(0.) && origin.right()<=win.viewport_size().width);
-    win.dispatch_event(PlatformInput::KeyDown(gpui::KeyDownEvent {
-        keystroke:gpui::Keystroke::parse("delete").unwrap(), is_held:true, prefer_character_input:false,
-    }),cx);
-    draw(win,cx);
-    assert!(entity.read(cx).confirm_recycle.is_some(),"held Delete approved its own prompt");
-    for key in ["delete","ctrl-t","ctrl-a","home"] { send_key(win,cx,key); }
-    assert_eq!(entity.read(cx).browser.tab_count(),1);
-    assert_eq!(entity.read(cx).selection(),[marker.clone()]);
-    assert!(entity.read(cx).confirm_recycle.is_some());
-    send_key(win,cx,"escape");
-    assert!(entity.read(cx).confirm_recycle.is_none());
-    // Plain Recycle keeps its established Enter action.
-    send_key(win,cx,"delete");
-    send_key(win,cx,"enter");
-    assert!(entity.read(cx).status.contains("Журнал операций недоступен"));
+    }).unwrap();
+    checked(cx,entity).await;
+    cx.update_window(handle,|_,win,cx| {
+        draw(win,cx);
+        assert!(entity.read(cx).confirm_recycle.is_some());
+        let origin=rect("delete-origin");
+        assert!(origin.bottom()<rect("dialog-cancel").top());
+        assert!(origin.left()>=px(0.) && origin.right()<=win.viewport_size().width);
+        win.dispatch_event(PlatformInput::KeyDown(gpui::KeyDownEvent {
+            keystroke:gpui::Keystroke::parse("delete").unwrap(), is_held:true, prefer_character_input:false,
+        }),cx);
+        draw(win,cx);
+        assert!(entity.read(cx).confirm_recycle.is_some(),"held Delete approved its own prompt");
+        for key in ["delete","ctrl-t","ctrl-a","home"] { send_key(win,cx,key); }
+        assert_eq!(entity.read(cx).browser.tab_count(),1);
+        assert_eq!(entity.read(cx).selection(),[marker.clone()]);
+        assert!(entity.read(cx).confirm_recycle.is_some());
+        send_key(win,cx,"escape");
+        assert!(entity.read(cx).confirm_recycle.is_none());
+        // Plain Recycle keeps its established Enter action.
+        send_key(win,cx,"delete");
+    }).unwrap();
+    checked(cx,entity).await;
+    cx.update_window(handle,|_,win,cx| {
+        draw(win,cx);
+        send_key(win,cx,"enter");
+        assert!(entity.read(cx).status.contains("Журнал операций недоступен"));
+        check_delete_choices(win,cx,entity,files,&journal);
+        entity.update(cx,|ui,_|ui.operation_journal=Some(journal));
+    }).unwrap();
+}
+
+fn check_delete_choices(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,files:&std::path::Path,journal:&OperationJournal) {
+    let marker=files.join("Занято.txt");
     // A simulated non-recyclable destination uses the safe default. Only a
     // deliberate Tab+Enter or matching click can reach the absent journal.
     for action in ["enter","tab","click","retarget"] {
         entity.update(cx,|ui,_| {
             let plan = Plan::prepare(Action::Delete,&marker,None).unwrap();
-            ui.confirm_recycle = Some(PendingDelete::new(ui.browser.active_tab().id(),vec![(marker.clone(),plan)]));
+            ui.confirm_recycle = Some(DeleteRequest::Confirm(PendingDelete::new(ui.browser.active_tab().id(),vec![(marker.clone(),plan)])));
         });
         draw(win,cx);
-        assert!(!entity.read(cx).confirm_recycle.as_ref().unwrap().approve);
+        assert!(matches!(&entity.read(cx).confirm_recycle,Some(DeleteRequest::Confirm(pending)) if !pending.approve));
         assert!(rect("delete-origin").bottom()<rect("dialog-confirm").top());
         send_key(win,cx,"delete");
         match action {
@@ -600,7 +650,6 @@ fn check_delete_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, 
     });
     assert_eq!(journal.recent(10).unwrap().len(),2);
     assert_eq!(std::fs::read_to_string(marker).unwrap(),"original");
-    entity.update(cx,|ui,_|ui.operation_journal=Some(journal));
 }
 
 async fn check_archive_undo(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindowHandle, entity: &Entity<Explorer>, root:&std::path::Path) {

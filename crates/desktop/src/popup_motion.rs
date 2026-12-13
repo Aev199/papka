@@ -35,6 +35,7 @@ impl<T:Clone> Presence<T> {
 pub(crate) enum Prompt {
     CloseError(String), NewItem{file:bool,path:String,error:Option<String>,pending:bool},Project{count:usize,error:Option<String>},
     DeleteProject(crate::projects::ProjectRemoval),
+    DeleteChecking(usize),
     Delete{what:String,origin:Option<(String,String)>,permanent:usize,total:usize,approve:bool,ticket:std::sync::Arc<()>},
 }
 #[derive(Clone)]

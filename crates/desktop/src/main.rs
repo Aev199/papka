@@ -340,6 +340,17 @@ struct FolderView {
     stacks: Arc<HashMap<PathBuf, filemanager_core::versions::Stacked>>,
 }
 
+enum DeleteRequest {
+    // The window owns the only strong reference while checking. Esc drops
+    // it, so a delayed read cannot reopen or approve a dismissed prompt.
+    Checking { count: usize, request: Arc<()> },
+    Confirm(PendingDelete),
+}
+enum DeleteIssue {
+    Changed(browser::Entry),
+    Unavailable(String),
+}
+
 struct PendingDelete {
     plans: Vec<(PathBuf, Plan)>,
     tab: u64,
@@ -349,6 +360,27 @@ struct PendingDelete {
     ticket: Arc<()>,
 }
 impl PendingDelete {
+    fn prepare(
+        tab: u64,
+        sources: Vec<browser::Entry>,
+        request: std::sync::Weak<()>,
+    ) -> Option<Result<Self,DeleteIssue>> {
+        let mut prepared = Vec::with_capacity(sources.len());
+        for entry in sources {
+            // An in-progress OS read may take time to return. Do not start
+            // another read, even if another prompt now has the same paths.
+            if request.strong_count() == 0 { return None; }
+            match Plan::prepare_listed_removal(&entry) {
+                Ok(Some(plan)) => prepared.push((entry.path,plan)),
+                Ok(None) => return Some(Err(DeleteIssue::Changed(entry))),
+                Err(error) => return Some(Err(DeleteIssue::Unavailable(
+                    format!("Удаление невозможно ({}): {error}",entry.name)
+                ))),
+            }
+        }
+        Some(Ok(Self::new(tab, prepared)))
+    }
+
     fn new(tab: u64, plans: Vec<(PathBuf, Plan)>) -> Self {
         let permanent = plans.iter().filter(|(_,plan)| plan.action == Action::Delete).count();
         let origin = plans.first().and_then(|(p,_)| p.parent())
@@ -538,7 +570,7 @@ struct Explorer {
     unwatched_folders: std::collections::HashSet<PathBuf>,
     /// Validated Recycle plans awaiting confirmation. Confirming submits
     /// exactly these plans, never re-prepared ones.
-    confirm_recycle: Option<PendingDelete>,
+    confirm_recycle: Option<DeleteRequest>,
     /// Extra selected items (Ctrl/Shift); empty means only `selected`.
     marked: marked::Marked,
     /// Fixed end of a Shift range.
@@ -2272,34 +2304,53 @@ impl Explorer {
             cx.notify();
             return;
         };
-        let mut prepared = Vec::with_capacity(sources.len());
-        for entry in sources {
-            match Plan::prepare_listed_removal(&entry) {
-                Ok(Some(plan)) => prepared.push((entry.path,plan)),
-                Ok(None) => {
-                    self.selected = None;
-                    self.marked.clear();
-                    self.anchor = None;
-                    self.refresh_parent_of(&entry.path,cx);
-                    self.status = format!("Элемент «{}» изменился. Удаление отменено, выберите заново.", entry.name);
-                    cx.notify();
+        let tab = self.browser.active_tab().id();
+        let request = Arc::new(());
+        let identity = Arc::downgrade(&request);
+        self.confirm_recycle = Some(DeleteRequest::Checking { count:sources.len(), request });
+        let worker = identity.clone();
+        let task = cx.background_spawn(async move { PendingDelete::prepare(tab,sources,worker) });
+        cx.spawn(async move |weak,cx| {
+            let Some(result) = task.await else { return };
+            let _ = weak.update(cx, |this,cx| {
+                if !matches!(this.confirm_recycle.as_ref(),
+                    Some(DeleteRequest::Checking{request,..}) if identity.ptr_eq(&Arc::downgrade(request)))
+                {
                     return;
                 }
-                Err(error) => {
-                    self.status = format!("Удаление невозможно ({}): {error}", entry.name);
-                    cx.notify();
-                    return;
+                this.confirm_recycle = None;
+                if this.search.active || this.browser.active_tab().id()!=tab || this.selection()!=paths {
+                    this.status = "Выделение изменилось. Удаление отменено.".into();
+                } else if this.transfers.busy || this.transfers.deletion_conflicts(&paths) {
+                    this.status = "Удаление отменено. Дождитесь завершения передачи.".into();
+                } else {
+                    match result {
+                        Ok(pending) => {
+                            this.status = if pending.permanent != 0 {
+                                "Подтвердите безвозвратное удаление"
+                            } else {
+                                "Подтвердите удаление в Корзину"
+                            }.into();
+                            this.confirm_recycle = Some(DeleteRequest::Confirm(pending));
+                        }
+                        Err(DeleteIssue::Changed(entry)) => {
+                            this.selected = None;
+                            this.marked.clear();
+                            this.anchor = None;
+                            this.refresh_parent_of(&entry.path,cx);
+                            this.status = format!("Элемент «{}» изменился. Удаление отменено, выберите заново.",entry.name);
+                        }
+                        Err(DeleteIssue::Unavailable(message)) => this.status = message,
+                    }
                 }
-            }
-        }
-        let pending = PendingDelete::new(self.browser.active_tab().id(),prepared);
-        self.status = if pending.permanent != 0 { "Подтвердите безвозвратное удаление" } else { "Подтвердите удаление в Корзину" }.into();
-        self.confirm_recycle = Some(pending);
+                cx.notify();
+            });
+        }).detach();
         cx.notify();
     }
 
     fn approve_delete(&mut self, cx: &mut Context<Self>) {
-        let Some(pending) = self.confirm_recycle.take() else { return };
+        let Some(DeleteRequest::Confirm(pending)) = self.confirm_recycle.take() else { return };
         if self.search.active || pending.tab != self.browser.active_tab().id()
             || !pending.plans.iter().map(|(path,_)|path).eq(self.selection().iter()) {
             self.status = "Выделение изменилось. Удаление отменено.".into();
