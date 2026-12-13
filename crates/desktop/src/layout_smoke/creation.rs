@@ -94,6 +94,7 @@ fn new_items() {
             check_delete_keys(cx,handle.into(),&entity,&files).await;
             cx.update_window(handle.into(),|_,win,cx|check_review(win,cx,&entity,&files)).unwrap();
             check_journal_feedback(cx,handle.into(),&entity,&root).await;
+            check_bulk_completion(cx,handle.into(),&entity,&files).await;
             transfer_workflows::check_retry(cx,handle.into(),&entity,&root).await;
             transfer_workflows::check_missing_retry(cx,handle.into(),&entity,&root).await;
             transfer_workflows::check_replacement(cx,handle.into(),&entity,&root).await;
@@ -406,14 +407,110 @@ fn check_bulk_approval(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,file
     assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(),"");
 }
 
-async fn check_bulk_snapshot(cx:&mut gpui::AsyncApp,handle:gpui::AnyWindowHandle,entity:&Entity<Explorer>,files:&std::path::Path) {
-    async fn ready(cx:&gpui::AsyncApp,entity:&Entity<Explorer>) {
+async fn bulk_preview_ready(cx:&gpui::AsyncApp,entity:&Entity<Explorer>) {
+    for _ in 0..250 {
+        if cx.update(|cx|!entity.read(cx).bulk_rename.as_ref().unwrap().loading) { return; }
+        cx.background_executor().timer(Duration::from_millis(20)).await;
+    }
+    panic!("group preview timed out");
+}
+
+async fn check_bulk_completion(cx:&mut gpui::AsyncApp,handle:gpui::AnyWindowHandle,entity:&Entity<Explorer>,files:&std::path::Path) {
+    for scenario in ["new-selection","new-tab","original"] {
+        let paths = vec![files.join(format!("{scenario}-A.txt")),files.join(format!("{scenario}-B.txt"))];
+        for (i,path) in paths.iter().enumerate() { std::fs::write(path,format!("fixture {i}")).unwrap(); }
+        let marker = files.join("Занято.txt");
+        let other = files.join("Пояснение.txt");
+        // Closing the previous tab triggers a real rescan. Use that same
+        // pipeline, never inject a synthetic listing ahead of its response.
+        cx.update(|cx|entity.update(cx,|ui,cx|ui.load_directory(files.to_owned(),true,cx)));
         for _ in 0..250 {
-            if cx.update(|cx|!entity.read(cx).bulk_rename.as_ref().unwrap().loading) { return; }
+            if cx.update(|cx| !entity.read(cx).dirs.is_loading(files)) { break; }
             cx.background_executor().timer(Duration::from_millis(20)).await;
         }
-        panic!("group preview timed out");
+        cx.update_window(handle,|_,win,cx| {
+            entity.update(cx,|ui,cx| {
+                assert!(!ui.dirs.is_loading(files));
+                assert!(paths.iter().all(|p|ui.dirs.cache[files].entries.iter().any(|row|&row.path==p)));
+                // Explicit clicks also supersede pending tab restoration.
+                ui.click_entry(ui.active_side(),files,paths[0].clone(),Default::default(),cx);
+                ui.click_entry(ui.active_side(),files,paths[1].clone(),gpui::Modifiers { control:true,..Default::default() },cx);
+                assert_eq!(ui.selection(),paths);
+            });
+            draw(win,cx);
+            send_key(win,cx,"f2");
+        }).unwrap();
+        bulk_preview_ready(cx,entity).await;
+        let (destinations,tab,depth,focus) = cx.update_window(handle,|_,win,cx| {
+            draw(win,cx);
+            let ui=entity.read(cx);
+            let initial=ui.browser.active_tab().id();
+            let focus=crate::bulk_rename::RenameFocus::capture(ui);
+            let depth=ui.undo_stack.len();
+            let shown=ui.bulk_rename.as_ref().unwrap().preview.as_ref().unwrap();
+            assert!(shown.can_apply());
+            assert_eq!(ui.selection(),paths);
+            assert!(shown.entries.iter().map(|row|&row.source).eq(paths.iter()));
+            let targets:Vec<_>=shown.entries.iter().map(|e|e.destination.clone()).collect();
+            // Both destinations become occupied after preview. This tests
+            // the real, audited refusal on any OS, not a substitute move.
+            for path in &targets { std::fs::write(path,"occupied").unwrap(); }
+            click("bulk-apply",win,cx);
+            assert!(entity.read(cx).transfers.busy);
+            // Still in one UI callback: the worker cannot report yet.
+            if scenario=="new-tab" {
+                send_key(win,cx,"ctrl-t");
+                assert_ne!(entity.read(cx).browser.active_tab().id(),initial);
+            }
+            if scenario!="original" {
+                entity.update(cx,|ui,cx| {
+                    ui.click_entry(ui.active_side(),files,marker.clone(),Default::default(),cx);
+                    ui.click_entry(ui.active_side(),files,other.clone(),gpui::Modifiers { control:true,..Default::default() },cx);
+                });
+                assert_eq!(entity.read(cx).selection(),[marker.clone(),other.clone()]);
+            }
+            (targets,entity.read(cx).browser.active_tab().id(),depth,focus)
+        }).unwrap();
+        wait_for_operation(cx,entity).await;
+        cx.update_window(handle,|_,win,cx| {
+            draw(win,cx);
+            let ui=entity.read(cx);
+            assert_eq!(ui.browser.active_tab().id(),tab);
+            assert_eq!(ui.undo_stack.len(),depth);
+            assert_eq!(ui.bulk_rename_errors.len(),2,"{}",ui.status);
+            for (i,dest) in destinations.iter().enumerate() {
+                assert_eq!(std::fs::read_to_string(dest).unwrap(),"occupied");
+                assert_eq!(std::fs::read_to_string(&paths[i]).unwrap(),format!("fixture {i}"));
+            }
+            send_key(win,cx,"escape");
+            let ui=entity.read(cx);
+            assert!(ui.bulk_rename_errors.is_empty());
+            if scenario=="original" {
+                assert_eq!(ui.selection(),paths);
+            } else {
+                assert_eq!(ui.selection(),[marker.clone(),other.clone()],"{scenario}: rename replaced the new selection");
+            }
+            // In isolation, exercise the same UI completion with a last
+            // destination. No successful MoveFileW or receipt is simulated.
+            entity.update(cx,|ui,_|focus.complete(ui,destinations.last().cloned()));
+            let ui=entity.read(cx);
+            if scenario=="original" {
+                assert_eq!(ui.selected.as_ref(),destinations.last());
+                assert_eq!(ui.anchor.as_ref(),destinations.last());
+                assert!(ui.marked.is_empty());
+            } else {
+                assert_eq!(ui.selection(),[marker.clone(),other.clone()]);
+                assert_eq!(ui.selected.as_ref(),Some(&other));
+                assert_eq!(ui.anchor.as_ref(),Some(&other));
+                send_key(win,cx,"ctrl-c");
+                assert_eq!(clipboard::read_files().unwrap().unwrap().paths,[marker.clone(),other.clone()]);
+                if scenario=="new-tab" { send_key(win,cx,"ctrl-w"); }
+            }
+        }).unwrap();
     }
+}
+
+async fn check_bulk_snapshot(cx:&mut gpui::AsyncApp,handle:gpui::AnyWindowHandle,entity:&Entity<Explorer>,files:&std::path::Path) {
 
     let old=files.join("Занято.txt");
     let other=files.join("Пояснение.txt");
@@ -428,7 +525,7 @@ async fn check_bulk_snapshot(cx:&mut gpui::AsyncApp,handle:gpui::AnyWindowHandle
         draw(win,cx);
         send_key(win,cx,"f2");
     }).unwrap();
-    ready(cx,entity).await;
+    bulk_preview_ready(cx,entity).await;
     cx.update_window(handle,|_,win,cx| {
         draw(win,cx);
         let ui=entity.read(cx);
@@ -446,7 +543,7 @@ async fn check_bulk_snapshot(cx:&mut gpui::AsyncApp,handle:gpui::AnyWindowHandle
         });
         input.update(cx,|edit,cx|edit.replace_all("РД-{n}{ext}",win,cx));
     }).unwrap();
-    ready(cx,entity).await;
+    bulk_preview_ready(cx,entity).await;
     cx.update_window(handle,|_,win,cx| {
         draw(win,cx);
         let ui=entity.read(cx);

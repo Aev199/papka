@@ -8,6 +8,40 @@ pub(crate) struct BulkRenameDialog {
     pub(crate) error: Option<String>,
 }
 
+// Completion belongs to the tab and selection that started the rename.
+// Marked::drag_snapshot shares immutable storage with the current listing.
+pub(super) struct RenameFocus {
+    tab: u64,
+    cursor: Option<PathBuf>,
+    marked: Arc<Vec<PathBuf>>,
+    anchor: Option<PathBuf>,
+}
+
+impl RenameFocus {
+    pub(super) fn capture(ui: &Explorer) -> Self {
+        Self {
+            tab: ui.browser.active_tab().id(),
+            cursor: ui.selected.clone(),
+            marked: ui.marked.drag_snapshot(),
+            anchor: ui.anchor.clone(),
+        }
+    }
+
+    pub(super) fn complete(self, ui: &mut Explorer, destination: Option<PathBuf>) {
+        // If the whole group failed, keep the selection for correction.
+        let Some(dest) = destination else { return };
+        if ui.browser.active_tab().id() != self.tab || ui.search.active
+            || ui.selected != self.cursor || *ui.marked != *self.marked || ui.anchor != self.anchor
+            || dest.parent() != Some(ui.pane_path(ui.active_side()).as_path())
+        {
+            return;
+        }
+        ui.marked.clear();
+        ui.anchor = Some(dest.clone());
+        ui.selected = Some(dest);
+    }
+}
+
 impl Explorer {
     pub(crate) fn begin_bulk_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.transfers.copying || self.transfers.busy {
@@ -135,6 +169,7 @@ impl Explorer {
         self.transfers.copying = true;
         let control = Arc::new(CopyControl::default());
         self.transfers.control = Some(Arc::clone(&control));
+        let focus = RenameFocus::capture(self);
         let folder = self.browser.active().active().path.clone();
         self.start_transfer_progress("Переименование", folder, cx);
         let task = cx.background_spawn(async move { queue.run_all_audited(&control, &audit) });
@@ -152,8 +187,8 @@ impl Explorer {
                 let total = report.total;
                 this.bulk_rename_errors = Arc::new(report.errors);
                 let done = receipts.len();
-                this.marked.clear(); this.anchor = None;
-                this.selected = crate::normalized(receipts.last().and_then(|receipt| receipt.destination.clone()));
+                let last = crate::normalized(receipts.last().and_then(|receipt| receipt.destination.clone()));
+                focus.complete(this, last);
                 this.status = match this.bulk_rename_errors.first() {
                     Some(error) => format!("Переименовано {done}/{total}. {error}. Завершённые действия можно отменить Ctrl+Z."),
                     None => format!("Переименовано: {done}. Ctrl+Z — отменить группу."),
