@@ -90,6 +90,7 @@ fn new_items() {
             }
             check_rename(cx,handle.into(),&entity,&files).await;
             cx.update_window(handle.into(),|_,win,cx|check_bulk_approval(win,cx,&entity,&files)).unwrap();
+            check_bulk_snapshot(cx,handle.into(),&entity,&files).await;
             cx.update_window(handle.into(),|_,win,cx| check_delete_keys(win,cx,&entity,&files)).unwrap();
             transfer_workflows::check_retry(cx,handle.into(),&entity,&root).await;
             transfer_workflows::check_missing_retry(cx,handle.into(),&entity,&root).await;
@@ -316,6 +317,72 @@ fn check_bulk_approval(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,file
     });
     assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(),"original");
     assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(),"");
+}
+
+async fn check_bulk_snapshot(cx:&mut gpui::AsyncApp,handle:gpui::AnyWindowHandle,entity:&Entity<Explorer>,files:&std::path::Path) {
+    async fn ready(cx:&gpui::AsyncApp,entity:&Entity<Explorer>) {
+        for _ in 0..250 {
+            if cx.update(|cx|!entity.read(cx).bulk_rename.as_ref().unwrap().loading) { return; }
+            cx.background_executor().timer(Duration::from_millis(20)).await;
+        }
+        panic!("group preview timed out");
+    }
+
+    let old=files.join("Занято.txt");
+    let other=files.join("Пояснение.txt");
+    let parked=files.parent().unwrap().join("group-original.txt");
+    let replacement=files.parent().unwrap().join("group-new.txt");
+    cx.update_window(handle,|_,win,cx| {
+        entity.update(cx,|ui,_| {
+            ui.dirs.cache.insert(files.to_owned(),Arc::new(browser::scan_directory(files,100).unwrap()));
+            ui.marked=vec![other.clone(),old.clone()].into();
+            ui.selected=Some(other.clone());
+        });
+        draw(win,cx);
+        send_key(win,cx,"f2");
+    }).unwrap();
+    ready(cx,entity).await;
+    cx.update_window(handle,|_,win,cx| {
+        draw(win,cx);
+        let ui=entity.read(cx);
+        let first=ui.bulk_rename.as_ref().unwrap().preview.as_ref().unwrap();
+        assert!(first.can_apply());
+        assert_eq!(first.entries[0].source,other);
+        assert_eq!(first.entries[1].source,old);
+        let input=ui.bulk_template_input.clone();
+        // Replace the second file *after* the first successful preview.
+        // Even a refreshed listing must not silently enrol the replacement.
+        std::fs::rename(&old,&parked).unwrap();
+        std::fs::write(&old,"new drawing at same path").unwrap();
+        entity.update(cx,|ui,_|{
+            ui.dirs.cache.insert(files.to_owned(),Arc::new(browser::scan_directory(files,100).unwrap()));
+        });
+        input.update(cx,|edit,cx|edit.replace_all("РД-{n}{ext}",win,cx));
+    }).unwrap();
+    ready(cx,entity).await;
+    cx.update_window(handle,|_,win,cx| {
+        draw(win,cx);
+        let ui=entity.read(cx);
+        let second=ui.bulk_rename.as_ref().unwrap().preview.as_ref().unwrap();
+        assert_eq!(second.entries[0].destination,files.join("РД-1.txt"));
+        assert!(second.entries[0].error.is_none());
+        assert!(!second.can_apply(),"template edit silently accepted a replacement file in the group");
+        let message=crate::messages::bulk_rename_error(second.entries[1].error.as_ref().unwrap());
+        assert!(message.contains("изменился") && message.contains("заново"),"{message}");
+        assert!(RECTS.with_borrow(|r|r.contains_key("bulk-errors") && !r.contains_key("bulk-apply")));
+        assert_eq!(ui.operation_journal.as_ref().unwrap().recent(5).unwrap().len(),2);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(),"");
+        assert_eq!(std::fs::read_to_string(&old).unwrap(),"new drawing at same path");
+        assert_eq!(std::fs::read_to_string(&parked).unwrap(),"original");
+        assert!(!files.join("РД-1.txt").exists() && !files.join("РД-2.txt").exists());
+        click("bulk-cancel",win,cx);
+        std::fs::rename(&old,&replacement).unwrap();
+        std::fs::rename(&parked,&old).unwrap();
+        entity.update(cx,|ui,cx| {
+            ui.dirs.cache.insert(files.to_owned(),Arc::new(browser::scan_directory(files,100).unwrap()));
+            ui.click_entry(ui.active_side(),files,old.clone(),Default::default(),cx);
+        });
+    }).unwrap();
 }
 
 fn check_delete_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, files: &std::path::Path) {

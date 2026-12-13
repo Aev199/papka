@@ -75,6 +75,7 @@ pub fn bulk_rename_error(message: &str) -> String {
         "Select between 1 and 1000 items" => "Выберите от 1 до 1 000 элементов",
         "Template exceeds 1024 UTF-16 units" => "Сократите шаблон до 1 024 единиц UTF-16",
         "Filename cannot be represented in the template" => "Имя не удаётся подставить в шаблон",
+        "Group source changed since selection" => "Элемент изменился. Закройте окно, обновите папку и выберите группу заново",
         "The same source appears more than once" => "Элемент выбран несколько раз",
         "Generated names collide" => "Имена совпадают. Проверьте нумерацию {n}",
         "Parent and child cannot be renamed in the same group" => "Переименуйте папку и её содержимое отдельно",

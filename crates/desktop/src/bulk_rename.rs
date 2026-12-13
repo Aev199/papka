@@ -2,7 +2,7 @@ use crate::*;
 use filemanager_core::bulk_rename::RenamePreview;
 
 pub(crate) struct BulkRenameDialog {
-    paths: Vec<PathBuf>,
+    sources: Arc<Vec<browser::Entry>>,
     pub(crate) preview: Option<Arc<RenamePreview>>,
     pub(crate) loading: bool,
     pub(crate) error: Option<String>,
@@ -19,11 +19,35 @@ impl Explorer {
         if paths.is_empty() {
             return;
         }
+        if paths.len() > filemanager_core::bulk_rename::MAX_GROUP {
+            self.status = messages::bulk_rename_error("Select between 1 and 1000 items");
+            cx.notify();
+            return;
+        }
+        // Keep display order for {n}. Scan each cached listing at most once;
+        // never read the filesystem or keep a whole large listing alive here.
+        let mut wanted: HashMap<_,_> = paths.iter().enumerate().map(|(i,p)|(p,i)).collect();
+        let mut entries = vec![None; paths.len()];
+        let folders: HashSet<_> = paths.iter().filter_map(|path| path.parent()).collect();
+        for folder in folders {
+            let Some(listing) = self.dirs.cache.get(folder) else { continue };
+            for entry in &listing.entries {
+                if let Some(i) = wanted.remove(&entry.path) {
+                    entries[i] = Some(entry.clone());
+                    if wanted.is_empty() { break; }
+                }
+            }
+        }
+        let Some(sources) = entries.into_iter().collect::<Option<Vec<_>>>() else {
+            self.status = "Список изменился. Обновите папку и выберите элементы заново.".into();
+            cx.notify();
+            return;
+        };
         self.context_menu = None;
         self.bulk_rename_errors = Arc::default();
         self.renaming = None;
         self.bulk_rename = Some(BulkRenameDialog {
-            paths,
+            sources: Arc::new(sources),
             preview: None,
             loading: true,
             error: None,
@@ -54,19 +78,19 @@ impl Explorer {
                     }
                     this.bulk_rename.as_ref().map(|dialog| {
                         (
-                            dialog.paths.clone(),
+                            Arc::clone(&dialog.sources),
                             this.bulk_template_input.read(cx).value().to_string(),
                         )
                     })
                 })
                 .ok()
                 .flatten();
-            let Some((paths, template)) = request else {
+            let Some((sources, template)) = request else {
                 return;
             };
             let result = cx
                 .background_spawn(async move {
-                    filemanager_core::bulk_rename::preview(&paths, &template)
+                    filemanager_core::bulk_rename::preview_listed(&sources, &template)
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {

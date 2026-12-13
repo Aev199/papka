@@ -125,8 +125,23 @@ fn parse(template: &str) -> io::Result<Vec<Fragment>> {
     Ok(result)
 }
 
+pub const MAX_GROUP: usize = 1000;
+
 pub fn preview(paths: &[PathBuf], template: &str) -> io::Result<RenamePreview> {
-    if paths.is_empty() || paths.len() > 1000 {
+    prepare_preview(paths.iter().map(|path| (path, None)), template)
+}
+
+/// Keep the rows selected at F2, not whichever files occupy their paths
+/// after the next template edit. Call on a worker, like the path-only API.
+pub fn preview_listed(listed: &[crate::browser::Entry], template: &str) -> io::Result<RenamePreview> {
+    prepare_preview(listed.iter().map(|entry| (&entry.path, Some(entry))), template)
+}
+
+fn prepare_preview<'a>(
+    sources: impl ExactSizeIterator<Item = (&'a PathBuf, Option<&'a crate::browser::Entry>)>,
+    template: &str,
+) -> io::Result<RenamePreview> {
+    if sources.len() == 0 || sources.len() > MAX_GROUP {
         return Err(io::Error::other("Select between 1 and 1000 items"));
     }
     if template.encode_utf16().count() > 1024 {
@@ -135,7 +150,7 @@ pub fn preview(paths: &[PathBuf], template: &str) -> io::Result<RenamePreview> {
     let fragments = parse(template)?;
     let mut entries = Vec::new();
     let mut plans = Vec::new();
-    for (index, supplied) in paths.iter().enumerate() {
+    for (index, (supplied, listed)) in sources.enumerate() {
         let mut source = supplied.clone();
         let mut destination = supplied.clone();
         let prepared = (|| {
@@ -181,6 +196,12 @@ pub fn preview(paths: &[PathBuf], template: &str) -> io::Result<RenamePreview> {
             validate_leaf_name(&new_name)?;
             if source == destination {
                 return Ok(None);
+            }
+            if let Some(entry) = listed {
+                return match Plan::prepare_listed_rename(entry, &destination)? {
+                    Some(plan) => Ok(Some(plan)),
+                    None => Err(io::Error::other("Group source changed since selection")),
+                };
             }
             Plan::prepare(Action::Rename, &source, Some(&destination)).map(Some)
         })();
@@ -232,6 +253,26 @@ pub fn preview(paths: &[PathBuf], template: &str) -> io::Result<RenamePreview> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn editing_a_pattern_does_not_replace_the_listed_group() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("A.txt"), "original").unwrap();
+        fs::write(temp.path().join("B.dwg"), "second").unwrap();
+        let mut listing = crate::browser::scan_directory(temp.path(), 10).unwrap().entries;
+        listing.sort_by(|a, b| b.name.cmp(&a.name));
+        let first = preview_listed(&listing, "{n}-{stem}{ext}").unwrap();
+        assert!(first.can_apply());
+        assert!(first.entries[0].destination.ends_with("1-B.dwg"));
+        fs::write(&listing[1].path, "now a different drawing").unwrap();
+        let second = preview_listed(&listing, "РД-{n}{ext}").unwrap();
+        assert!(second.entries[0].error.is_none());
+        assert_eq!(second.entries[1].error.as_deref(), Some("Group source changed since selection"));
+        assert!(second.into_queue().is_err());
+        let fresh = crate::browser::scan_directory(temp.path(), 10).unwrap().entries;
+        assert!(preview_listed(&fresh, "РД-{n}{ext}").unwrap().can_apply());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
 
     #[test]
     fn unicode_case_equivalent_destinations_block_the_group() {
