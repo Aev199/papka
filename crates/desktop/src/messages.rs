@@ -66,6 +66,22 @@ pub fn localize(text: &str) -> String {
     out
 }
 
+/// Translate diagnostics only, never the two filenames on either side of →.
+pub fn bulk_rename_error(message: &str) -> String {
+    match message {
+        "Unmatched template brace" => "Лишняя закрывающая скобка } в шаблоне",
+        "Unclosed template token" => "Добавьте закрывающую скобку }",
+        "Use only {stem}, {ext} and {n} template tokens" => "В шаблоне допустимы только {stem}, {ext} и {n}",
+        "Select between 1 and 1000 items" => "Выберите от 1 до 1 000 элементов",
+        "Template exceeds 1024 UTF-16 units" => "Сократите шаблон до 1 024 единиц UTF-16",
+        "Filename cannot be represented in the template" => "Имя не удаётся подставить в шаблон",
+        "The same source appears more than once" => "Элемент выбран несколько раз",
+        "Generated names collide" => "Имена совпадают. Проверьте нумерацию {n}",
+        "Parent and child cannot be renamed in the same group" => "Переименуйте папку и её содержимое отдельно",
+        _ => return localize(message),
+    }.into()
+}
+
 const OPENED_FOLDER: &str = "Открыта папка ";
 
 pub fn opened_folder(path: &std::path::Path) -> String {
@@ -92,6 +108,20 @@ pub fn status_labels(text: &str) -> (String,String) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bulk_errors_are_actionable_without_rewriting_similarly_named_files() {
+        assert_eq!(super::bulk_rename_error("Generated names collide"),"Имена совпадают. Проверьте нумерацию {n}");
+        assert!(super::bulk_rename_error("Destination already exists").contains("уже существует"));
+        assert!(super::bulk_rename_error("Reserved Windows device name").contains("Зарезервированное"));
+        for pattern in ["{broken}","{unclosed","unmatched}"] {
+            let err = filemanager_core::bulk_rename::preview(&["drawing.dwg".into()],pattern).unwrap_err();
+            let localized = super::bulk_rename_error(&err.to_string());
+            assert!(localized.contains("{stem}") || localized.contains("скобк"),"{localized}");
+        }
+        assert_eq!(super::localize("Generated names collide.txt"),"Generated names collide.txt");
+        assert_eq!(super::bulk_rename_error("OS error 87"),"OS error 87");
+    }
+
     #[test]
     fn address_feedback_leads_with_the_destination_but_keeps_the_full_path() {
         for (raw,shown,full) in [

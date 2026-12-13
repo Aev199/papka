@@ -200,6 +200,12 @@ mod tests {
         (x.max(y)+0.05)/(x.min(y)+0.05)
     }
     #[test]
+    fn rename_errors_are_readable_on_the_preview_surface() {
+        for light in [false,true] {
+            assert!(contrast(resolve(light,DANGER),resolve(light,SURFACE)) >= 4.5);
+        }
+    }
+    #[test]
     fn the_current_menu_command_has_a_visible_focus_rail() {
         for light in [false,true] {
             for scheme in 0..ACCENT_SCHEMES.len() {

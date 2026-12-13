@@ -4654,13 +4654,17 @@ impl Explorer {
         let mut rows = div().id("bulk-rename-rows").min_h_0().flex_1().max_h(px(320.)).overflow_y_scrollbar()
             .flex().flex_col().gap_2().p_2().rounded(px(ui::CONTROL_RADIUS)).bg(rgb(SURFACE));
         if state.loading { rows = rows.child("Проверка имён…"); }
-        if let Some(error) = &state.error { rows = rows.child(error.clone()); }
+        if let Some(error) = &state.error {
+            rows = rows.child(chrome_control("bulk-template-problem").text_color(rgb(DANGER))
+                .child(crate::messages::bulk_rename_error(error)));
+        }
         if let Some(preview) = &state.preview {
             for entry in &preview.entries {
                 let mut row = div().flex().flex_col().gap_1().text_size(px(ui::SECONDARY_TEXT))
                     .child(format!("{} → {}", browser::display_name(&entry.source), browser::display_name(&entry.destination)));
                 if let Some(error) = &entry.error {
-                    row = row.child(div().text_color(rgb(0xe07a7a)).child(format!("Ошибка: {error}")));
+                    row = row.child(div().text_color(rgb(DANGER))
+                        .child(format!("Ошибка: {}", crate::messages::bulk_rename_error(error))));
                 }
                 rows = rows.child(row);
             }
@@ -4677,8 +4681,17 @@ impl Explorer {
             let template = self.bulk_template_input.read(cx).value();
             buttons = buttons.child(text_button("bulk-apply", "Переименовать группу", ButtonKind::Primary)
                 .on_click(cx.listener(move |this, _, window, cx| this.apply_bulk_rename(&shown, &template, window, cx))));
-        } else {
-            buttons = buttons.child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM)).child("Применение недоступно"));
+        } else if let Some(preview) = state.preview.as_ref().filter(|_| !state.loading) {
+            let errors = preview.entries.iter().filter(|entry| entry.error.is_some()).count();
+            let (key, caption) = if errors > 0 {
+                ("bulk-errors", format!("Строк с ошибками: {errors}"))
+            } else if self.transfers.busy || self.transfers.copying {
+                ("bulk-busy", "Дождитесь конца операции".into())
+            } else {
+                ("bulk-no-change", "Имена не изменятся".into())
+            };
+            buttons = buttons.child(chrome_control(key).flex().items_center().text_size(px(ui::SECONDARY_TEXT))
+                .text_color(rgb(TEXT_MUTED)).child(caption));
         }
         div().id("bulk-rename-backdrop").absolute().inset_0().flex().items_center().justify_center()
             .bg(rgba(0x0000008C)).opacity(phase.alpha)

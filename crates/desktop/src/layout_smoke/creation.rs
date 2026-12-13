@@ -284,6 +284,30 @@ fn check_bulk_approval(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,file
     draw(win,cx);
     click("bulk-apply",win,cx);
     assert!(entity.read(cx).status.contains("Журнал операций недоступен"),"the visible group did not reach the approval gate");
+    // Use the actual core preview for no-op, invalid and colliding names.
+    for (pattern,key) in [("{stem}{ext}","bulk-no-change"),("CON.{n}","bulk-errors"),("РД{ext}","bulk-errors")] {
+        input.update(cx,|edit,cx|edit.replace_all(pattern,win,cx));
+        let preview = filemanager_core::bulk_rename::preview(&paths,pattern).unwrap();
+        assert!(!preview.can_apply());
+        assert_eq!(preview.entries.iter().filter(|e|e.error.is_some()).count(),if key=="bulk-errors"{2}else{0});
+        stage(cx,Arc::new(preview));
+        draw(win,cx);
+        let notice=rect(key);
+        assert!(notice.size.width > px(20.) && notice.left() >= rect("bulk-cancel").right());
+        assert!(RECTS.with_borrow(|r|!r.contains_key("bulk-apply")));
+        println!("bulk blocked {pattern}: {key} {:?}",notice.size);
+    }
+    input.update(cx,|edit,cx|edit.replace_all("{unknown}",win,cx));
+    let error=filemanager_core::bulk_rename::preview(&paths,"{unknown}").unwrap_err();
+    entity.update(cx,|ui,_| {
+        let dialog=ui.bulk_rename.as_mut().unwrap();
+        dialog.loading=false;
+        dialog.preview=None;
+        dialog.error=Some(error.to_string());
+    });
+    draw(win,cx);
+    assert!(rect("bulk-template-problem").bottom() <= rect("bulk-cancel").top());
+    assert!(RECTS.with_borrow(|r|!r.contains_key("bulk-apply")));
     click("bulk-cancel",win,cx);
     assert!(entity.read(cx).bulk_rename.is_none());
     entity.update(cx,|ui,cx| {
