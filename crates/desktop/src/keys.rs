@@ -707,12 +707,16 @@ impl Explorer {
             // to its worker; its own successful move also removes the source.
             if !edit.submitted && self.selected.as_ref() == Some(&edit.source)
                 && edit.source.parent() == Some(folder)
-                && self.dirs.cache.get(folder).is_some_and(|listing|
-                    !listing.truncated && entry_at(listing, &edit.source).is_none()) {
+                && let Some(listing) = self.dirs.cache.get(folder)
+                && entry_at(listing, &edit.source).is_none() {
                 self.selected = None;
                 self.marked.clear();
                 self.anchor = None;
-                self.status = "Переименование отменено: элемента больше нет в папке.".into();
+                self.status = if listing.truncated {
+                    "Папка прочитана не полностью. Переименование отменено."
+                } else {
+                    "Переименование отменено: элемента больше нет в папке."
+                }.into();
                 // dismiss_stale_rename restores focus on the next render.
             }
             return;
@@ -722,8 +726,10 @@ impl Explorer {
         let Some(previous) = self.folder_views.get(&key) else { return };
         let (old, before) = (previous.listing.clone(), previous.indices.clone());
         let Some((listing, order)) = self.folder_view(side, folder) else { return };
-        if Arc::ptr_eq(&old, &listing) || old.truncated || listing.truncated { return; }
-        if crate::theme::animations() && !self.miller(side) && !self.thumbs_view(side)
+        if Arc::ptr_eq(&old, &listing) { return; }
+        // Only the animation needs complete snapshots. Commands must still
+        // lose targets that are outside a bounded or partially read listing.
+        if !old.truncated && !listing.truncated && crate::theme::animations() && !self.miller(side) && !self.thumbs_view(side)
             && !self.motion.spatial.get(&side).is_some_and(|m| m.active()) {
             let moving = self.motion.lists.remove(&key);
             if let Some(motion) = crate::list_motion::ListMotion::refresh(&old, &before, listing.clone(),
@@ -743,6 +749,9 @@ impl Explorer {
         // A disappearing row must not rebind them to the next file or a
         // reduced batch. Preserve the menu across an unrelated refresh.
         let retargeted = original_marks != self.marked.len() || (original_marks == 0 && now.is_none());
+        if retargeted && self.confirm_recycle.take().is_some() {
+            self.status = "Выделение изменилось. Удаление отменено.".into();
+        }
         if retargeted && matches!(self.context_menu.as_ref().map(|menu| &menu.target),
             Some(crate::MenuTarget::Entry(path)) if path.parent() == Some(folder)) {
             self.context_menu = None;
@@ -751,6 +760,9 @@ impl Explorer {
             // Keep a surviving mark, then the next row, or the last one if
             // the removed entry ended the list. Never retain an absent path.
             self.selected = self.marked.last().cloned().or_else(|| {
+                // A partial read does not establish deletion. Never promote
+                // an unrelated neighbour to a new command target in its place.
+                if listing.truncated { return None; }
                 let i = neighbour(was?, &order)?;
                 Some(listing.entries[i].path.clone())
             });

@@ -213,6 +213,71 @@ fn refresh_drawings(cx:&mut App,entity:&Entity<Explorer>,folder:&Path) {
     });
 }
 
+/// A bounded scan can omit a real, still accessible file. Unlike an
+/// offscreen virtual row, it is not part of this listing at all.
+pub(super) fn check_partial_refresh(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,root:&Path) {
+    let (folder,all) = drawings(root,"partial-refresh");
+    let refresh = |cx:&mut App| refresh_drawings(cx,entity,&folder);
+    refresh(cx);
+    entity.update(cx,|ui,cx|ui.navigate_side(ui.active_side(),&folder,None,cx));
+    draw(win,cx);
+    for mode in ["ctrl-1","ctrl-2","ctrl-3"] {
+        send_key(win,cx,mode);
+        for action in ["group","single","rename"] {
+            let group = action=="group";
+            let partial = browser::scan_directory(&folder,2).unwrap();
+            assert!(partial.truncated);
+            let shown: Vec<_> = partial.entries.iter().map(|e|e.path.clone()).collect();
+            let omitted = all.iter().find(|p|!shown.contains(p)).unwrap();
+            if group {
+                send_key(win,cx,"ctrl-a");
+                assert_eq!(entity.read(cx).selection(),all);
+            } else {
+                entity.update(cx,|ui,cx|ui.click_entry(ui.active_side(),&folder,omitted.clone(),Default::default(),cx));
+                draw(win,cx);
+                assert_eq!(entity.read(cx).selection(),[omitted.clone()]);
+            }
+            if action=="rename" {
+                send_key(win,cx,"f2");
+                let input = entity.read(cx).rename_input.clone();
+                input.update(cx,|edit,cx|edit.replace_all("Правка.dwg",win,cx));
+                assert!(input.focus_handle(cx).is_focused(win));
+            } else {
+                send_key(win,cx,"delete");
+                assert!(entity.read(cx).confirm_recycle.is_some());
+            }
+            entity.update(cx,|ui,_| {
+                let request = ui.dirs.begin(&folder,true).unwrap();
+                let visible = [folder.clone()].into_iter().collect();
+                assert_eq!(ui.dirs.finish(&folder,request,Ok(partial),&visible),directories::Finished::Stored);
+                ui.listing_replaced(&folder);
+            });
+            draw(win,cx);
+            let expected = if group { shown } else { Vec::new() };
+            if action=="rename" {
+                let ui = entity.read(cx);
+                assert!(ui.renaming.is_none(),"{mode}: unseen F2 still owns an omitted file");
+                assert!(ui.focus_handle.is_focused(win) && ui.status.contains("не полностью"));
+                entity.update(cx,|ui,cx|ui.commit_rename(win,cx));
+                assert!(!entity.read(cx).transfers.busy);
+            }
+            assert_eq!(entity.read(cx).selection(),expected,"{mode}: a partial scan left hidden targets");
+            assert!(entity.read(cx).confirm_recycle.is_none());
+            assert_ne!(entity.read(cx).anchor.as_ref(),Some(omitted));
+            clipboard::write_files(std::slice::from_ref(&folder),false).unwrap();
+            send_key(win,cx,"ctrl-c");
+            let actual = clipboard::read_files().unwrap().unwrap().paths;
+            if group { assert_eq!(actual,expected); } else { assert_eq!(actual,[folder.clone()]); }
+            refresh(cx);
+            draw(win,cx);
+            assert_eq!(entity.read(cx).selection(),expected,"a retry re-armed a hidden target");
+            assert!(all.iter().all(|p|std::fs::read_to_string(p).unwrap()=="fixture"));
+        }
+        send_key(win,cx,"home");
+        assert_eq!(entity.read(cx).selection(),[all[0].clone()]);
+    }
+}
+
 /// A successful refresh can remove the very row hosting the F2 input.
 /// Ordinary refreshes must preserve the text and focus instead.
 pub(super) fn check_rename_source(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,root:&Path) {
