@@ -184,9 +184,10 @@ fn document_thumbnail(path: &Path) -> QuickContent {
         .unwrap_or_else(|_| QuickContent::Message("Для этого файла Windows не дала картинку. «Подробный предпросмотр» откроет его целиком.".into()))
 }
 
-fn table(path: &Path, sheet: usize) -> QuickContent {
+pub(super) fn table(path: &Path, sheet: usize) -> QuickContent {
     match filemanager_core::table::read(path, sheet, TABLE_ROWS, TABLE_COLUMNS) {
-        Ok(table) if table.rows.is_empty() => QuickContent::Message("Лист пуст".into()),
+        // Only a standalone empty table can dispense with the sheet rail.
+        Ok(table) if table.rows.is_empty() && table.sheets.len() < 2 => QuickContent::Message("Лист пуст".into()),
         Ok(table) => QuickContent::Table(Arc::new(table)),
         Err(error) => QuickContent::Message(format!("Таблицу прочитать не удалось: {error}")),
     }

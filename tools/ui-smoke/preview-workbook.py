@@ -33,6 +33,9 @@ with ZipFile(Path(argv[1]), "x", ZIP_DEFLATED) as archive:
 {links}
 </Relationships>""")
     for i in ids:
+        if layout and i == 10:
+            archive.writestr(f"xl/worksheets/sheet{i}.xml", f'<worksheet xmlns="{sheet}"><sheetData/></worksheet>')
+            continue
         tiny = '<c r="C1"><v>4.75E-13</v></c><c r="D1"><v>-3.125E-14</v></c>' if layout and i == 12 else ""
         archive.writestr(f"xl/worksheets/sheet{i}.xml", f"""<worksheet xmlns="{sheet}">
 <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Проверка</t></is></c>

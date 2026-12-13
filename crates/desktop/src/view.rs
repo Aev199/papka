@@ -1214,6 +1214,11 @@ impl Explorer {
     /// A table in the quick look: columns as wide as their text (within
     /// bounds), first row as a header, scrolled both ways.
     fn quick_table(table: &filemanager_core::table::Table) -> AnyElement {
+        if table.rows.is_empty() {
+            return div().size_full().flex().items_center().justify_center()
+                .child(chrome_control("quick-empty-sheet").relative().text_color(rgb(TEXT_MUTED)).child("Лист пуст"))
+                .into_any_element();
+        }
         let columns = table.rows.iter().map(Vec::len).max().unwrap_or(0);
         let widths: Vec<f32> = (0..columns).map(|column| {
             let chars = table.rows.iter().take(60).filter_map(|row| row.get(column))

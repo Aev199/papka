@@ -140,6 +140,27 @@ pub(super) fn check_sheets(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,
     assert_eq!(commands.map(rect),standard);
     let previous_tab = tabs()[10];
     assert!(previous_tab.left()>=strip.left() && previous_tab.right()<=strip.right(),"arrow selected an offscreen sheet");
+
+    // An empty intermediate sheet must not strand the user without tabs.
+    click("quick-sheet-prev",win,cx);
+    assert!(pending(cx));
+    let empty = crate::quick_look::table(&path,9);
+    assert!(matches!(&empty, QuickContent::Table(book) if book.rows.is_empty() && book.sheet==9),
+        "blank worksheet discarded the workbook and all its sibling tabs");
+    entity.update(cx,|ui,_|ui.quick_look.as_mut().unwrap().stage(empty));
+    draw(win,cx);
+    assert_eq!(commands.map(rect),standard);
+    assert_eq!(tabs().len(),12);
+    assert!(rect("quick-empty-sheet").bottom()<strip.top());
+    assert!(!has_warning());
+    click("quick-sheet-next",win,cx);
+    assert!(pending(cx),"cannot leave an empty worksheet");
+    let filled = crate::quick_look::table(&path,10);
+    assert!(matches!(&filled, QuickContent::Table(book) if book.rows[0][1]=="11"));
+    entity.update(cx,|ui,_|ui.quick_look.as_mut().unwrap().stage(filled));
+    draw(win,cx);
+    assert_eq!(commands.map(rect),standard);
+    assert_eq!(entity.read(cx).selected.as_ref(),Some(&path));
     entity.update(cx,|ui,_| {
         ui.quick_look = None;
         ui.selected = previous;
