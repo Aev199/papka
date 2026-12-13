@@ -636,13 +636,34 @@ fn check_search_reveal(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>
 fn check_sidebar(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, height: usize, other: &std::path::Path) {
     entity.update(cx, |ui,cx| { ui.zone.clear(); ui.transfers = Default::default(); cx.notify(); });
     draw(win,cx);
-    assert_eq!(rect("save-workspace").center().y, px(130.));
-    entity.update(cx, |ui,cx| { ui.collapsed.insert("Места".into()); cx.notify(); });
+    // The old 96-DPI command points must still dispatch to the same
+    // target with Places open or folded; no change to the Windows script.
+    for (folded,old_y,center_y) in [(false,130.,124.),(true,102.,96.)] {
+        if folded {
+            entity.update(cx, |ui,cx| { ui.collapsed.insert("Места".into()); cx.notify(); });
+            draw(win,cx);
+        }
+        let plus = rect("save-workspace");
+        assert_eq!(plus.center().y,px(center_y));
+        let point = gpui::point(px(195.),px(old_y));
+        assert!(plus.contains(&point));
+        press_at(win,cx,MouseButton::Left,point);
+        assert!(entity.read(cx).saving_workspace);
+        send_key(win,cx,"escape");
+        assert!(!entity.read(cx).saving_workspace);
+    }
+    entity.update(cx, |ui,cx| { ui.workspace_names = vec!["Alpha".into(),"Beta".into()]; cx.notify(); });
     draw(win,cx);
-    assert_eq!(rect("save-workspace").center().y, px(102.));
-    entity.update(cx, |ui,cx| { ui.collapsed.remove("Места"); cx.notify(); });
+    assert_eq!(rect("save-workspace").center().y,px(96.));
+    RECTS.with_borrow(|r| {
+        for (row,y) in r["location"][..2].iter().zip([130.,158.]) {
+            assert_eq!(row.size.height,px(28.));
+            assert!(row.contains(&gpui::point(px(62.),px(y))),"{row:?} y={y}");
+        }
+    });
+    entity.update(cx, |ui,cx| { ui.workspace_names.clear(); ui.collapsed.remove("Места"); cx.notify(); });
     draw(win,cx);
-    click("favorite-add",win,cx);
+    press_at(win,cx,MouseButton::Left,gpui::point(px(195.),px(102.)));
     assert_eq!(entity.read(cx).favorites.len(),1);
     click("operation-review",win,cx);
     assert!(entity.read(cx).operation_review);

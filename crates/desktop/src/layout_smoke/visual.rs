@@ -96,6 +96,13 @@ fn check_disclosures(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
         text.left()==px(40.) && text.size.width>=px(110.))));
     assert!(plus.contains(&gpui::point(px(195.),plus.center().y)));
     assert_eq!(plus.center().x,rect("favorite-add").center().x);
+    for button in [plus,rect("favorite-add")] {
+        assert_eq!(button.size,size(px(24.),px(24.)));
+    }
+    if entity.read(cx).favorites.is_empty() && entity.read(cx).workspace_names.is_empty() {
+        let span = rect("Диски").top()-rect("Избранное").top();
+        assert_eq!(span,px(48.),"empty sections still consume full destination rows");
+    }
     for key in ["Избранное","Проекты"] {
         let before = rect(key);
         click(key,win,cx);

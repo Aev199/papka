@@ -1529,7 +1529,9 @@ impl Explorer {
     /// A sidebar section title; a click folds the section away or back.
     fn section(&self, key: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
         let folded = self.collapsed.contains(key);
-        div().id(SharedString::from(format!("section-{key}"))).mx_1().px_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).flex_none().flex().items_center().gap_1()
+        // Category headers follow the actual + / disclosure hit target, not
+        // the larger destination row. Keep the rhythm as entries come and go.
+        div().id(SharedString::from(format!("section-{key}"))).mx_1().px_2().h(px(ui::STATUS_BUTTON_SIZE)).flex_none().flex().items_center().gap_1()
             .rounded_sm().cursor_pointer().group("section")
             .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).font_weight(gpui::FontWeight::SEMIBOLD)
             .hover(|style| style.text_color(rgb(TEXT)))
@@ -1546,7 +1548,7 @@ impl Explorer {
         let current = self.pane_path(self.active_side());
         let all: Vec<Place> = self.places.iter().chain(self.drives.iter()).cloned().collect();
         let active_place = containing_place(&all, &current).map(|place| place.path.clone());
-        let mut side = div().id("sidebar").flex_1().min_h_0().flex().flex_col().pb_3()
+        let mut side = div().id("sidebar").flex_1().min_h_0().flex().flex_col().pt_1().pb_3()
             .overflow_y_scrollbar().text_size(px(ui::BODY_TEXT))
             .child(self.section("Места", cx)
                 .on_mouse_down(MouseButton::Right,cx.listener(|this,event: &MouseDownEvent,_,cx|this.open_menu(event.position,MenuTarget::Place(None),cx))));
