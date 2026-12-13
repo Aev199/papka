@@ -68,6 +68,7 @@ pub(super) fn check_pane_chrome(cx:&mut App) {
                     check_compact_path(win,cx,&entity);
                     check_empty_list(win,cx,&entity);
                     check_pane_zoom(win,cx,&entity);
+                    if count==2 { check_tab_resize(win,cx,&entity); }
                     check_project_focus(win,cx,&entity);
                     let hot = entity.read(cx).pane_chrome(entity.read(cx).active_side());
                     println!("chrome width={width} light={light} panes={count} nav={shape:?} fill={:06x} frame={:06x}",hot.header,hot.frame);
@@ -441,5 +442,46 @@ fn check_project_focus(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
         ui.workspace_names = original;
         cx.notify();
     });
+    draw(win,cx);
+}
+
+/// Sidebar reflow changes the strip, not the active tab identity.
+fn check_tab_resize(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
+    let side = entity.read(cx).active_side();
+    let folder = PathBuf::from(std::env::var_os("PAPKA_LAYOUT_TEST").unwrap())
+        .join("cities/Тула/РД/Продольные сечения и расчётные схемы");
+    std::fs::create_dir_all(&folder).unwrap();
+    let previous = entity.update(cx,|ui,cx| {
+        let previous = ui.browser.clone();
+        ui.show_sidebar = false;
+        for _ in 0..3 { ui.browser.new_tab(side,&folder).unwrap(); }
+        cx.notify();
+        previous
+    });
+    let scroll = entity.read(cx).tab_scroll[&side].clone();
+    let tab_id = entity.read(cx).browser.active_tab().id();
+    for show in [false,true] {
+        entity.update(cx,|ui,cx| { ui.show_sidebar = show; cx.notify(); });
+        draw(win,cx);
+        draw(win,cx);
+        let strip = scroll.bounds();
+        let tab = rect("focused-tab");
+        println!("strip sidebar={show} width={:?} tab overflow={:?}",strip.size.width,tab.right()-strip.right());
+        assert_eq!(entity.read(cx).browser.active_tab().id(),tab_id);
+        assert!(tab.left()>=strip.left() && tab.right()<=strip.right(), "current tab disappeared during resize");
+    }
+    // An intentional scroll toward an earlier tab must not snap back.
+    scroll.set_offset(Default::default());
+    draw(win,cx);
+    draw(win,cx);
+    assert_eq!(scroll.offset().x,px(0.));
+    assert!(rect("focused-tab").right()>scroll.bounds().right());
+    for show in [false,true] {
+        entity.update(cx,|ui,cx| { ui.show_sidebar = show; cx.notify(); });
+        draw(win,cx);
+        draw(win,cx);
+        assert_eq!(scroll.offset().x,px(0.));
+    }
+    entity.update(cx,|ui,cx| { ui.browser=previous; cx.notify(); });
     draw(win,cx);
 }

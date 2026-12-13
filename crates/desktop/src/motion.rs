@@ -149,6 +149,14 @@ pub(crate) fn tab_place(scroll: &gpui::ScrollHandle, index: usize) -> Option<(f3
     Some((f32::from(tab.origin.x - first.origin.x) + 4., f32::from(tab.size.width)))
 }
 
+/// The scroll offset is not included in the slot's stored bounds.
+pub(crate) fn tab_fully_visible(scroll: &gpui::ScrollHandle, index: usize) -> bool {
+    let strip = scroll.bounds();
+    let offset = scroll.offset().x;
+    scroll.bounds_for_item(index).is_some_and(|slot|
+        slot.left() + offset >= strip.left() && slot.right() + offset <= strip.right())
+}
+
 /// Whether `group`'s line has to move toward (x, width): after layout, a
 /// renamed or added tab can shift it with nothing else being redrawn.
 pub(crate) fn line_behind(lines: &RefCell<HashMap<GroupId, TabLine>>, group: GroupId, x: f32, width: f32) -> bool {

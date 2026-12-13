@@ -622,12 +622,20 @@ impl Explorer {
             // one more frame.
             .child({
                 let (lines, waiting, drawn) = (self.motion.tab_lines.clone(), focused_strip && !laid_out, line.is_some());
+                // A narrower pane can hide the same active tab without
+                // changing its identity. Respect an intentional scroll away.
+                let old_width = scroll.bounds().size.width;
+                let keep_visible = hold.is_none() && gap.is_none() && preview.is_none() && !reordering
+                    && !card_open && crate::motion::tab_fully_visible(&scroll,active_index);
                 gpui::canvas(move |_, window, _| {
                     // Only the strip that draws the line: another pane's old
                     // line must not ask for frames forever.
                     let behind = drawn && crate::motion::tab_place(&scroll, active_index)
                         .is_some_and(|(x, width)| crate::motion::line_behind(&lines, group, x + 10., (width - 20.).max(0.)));
-                    if waiting || behind { window.request_animation_frame(); }
+                    let clipped = keep_visible && scroll.bounds().size.width < old_width
+                        && !crate::motion::tab_fully_visible(&scroll,active_index);
+                    if clipped { scroll.scroll_to_item(active_index); }
+                    if waiting || behind || clipped { window.request_animation_frame(); }
                 }, |_, _, _, _| {}).absolute().size_0()
             })
             .child(icon_button("new-tab","fm/plus.svg","Новая вкладка (Ctrl+T)",false,true)
