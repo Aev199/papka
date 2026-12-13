@@ -106,4 +106,6 @@
 
 Облачные диски, FTP/SFTP и плагины.
 
+[Повторный обзор Beta 114](docs/UI_REVIEW_BETA_114.md) · [План доработок после Beta 114](docs/UI_PLAN_AFTER_BETA_114.md)
+
 [Обзор интерфейса Beta 113](docs/UI_REVIEW_BETA_113.md) · [План полировки и приёмка](docs/UI_POLISH_PLAN_2026_12.md)
