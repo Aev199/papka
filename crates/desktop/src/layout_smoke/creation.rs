@@ -89,6 +89,7 @@ fn new_items() {
                 }
             }
             check_rename(cx,handle.into(),&entity,&files).await;
+            cx.update_window(handle.into(),|_,win,cx|check_bulk_approval(win,cx,&entity,&files)).unwrap();
             cx.update_window(handle.into(),|_,win,cx| check_delete_keys(win,cx,&entity,&files)).unwrap();
             transfer_workflows::check_retry(cx,handle.into(),&entity,&root).await;
             transfer_workflows::check_missing_retry(cx,handle.into(),&entity,&root).await;
@@ -244,6 +245,53 @@ async fn check_rename(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindowHandle, en
             ui.click_entry(ui.active_side(),files,marker.clone(),Default::default(),cx);
         });
     }).unwrap();
+}
+
+fn check_bulk_approval(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,files:&std::path::Path) {
+    let paths = vec![files.join("Занято.txt"),files.join("Пояснение.txt")];
+    let first = Arc::new(filemanager_core::bulk_rename::preview(&paths,"{stem} ({n}){ext}").unwrap());
+    let second = Arc::new(filemanager_core::bulk_rename::preview(&paths,"РД-{n}{ext}").unwrap());
+    assert!(first.can_apply() && second.can_apply());
+    assert_ne!(first.entries[0].destination,second.entries[0].destination);
+    // Prevent any filesystem work even if an old click reaches Apply.
+    let journal = entity.update(cx,|ui,_| {
+        ui.marked=paths.clone().into();
+        ui.selected=Some(paths[0].clone());
+        ui.operation_journal.take().unwrap()
+    });
+    draw(win,cx);
+    send_key(win,cx,"f2");
+    let stage = |cx:&mut App,preview|entity.update(cx,|ui,_| {
+        let dialog=ui.bulk_rename.as_mut().unwrap();
+        dialog.preview=Some(preview);
+        dialog.loading=false;
+        ui.status.clear();
+    });
+    stage(cx,first);
+    draw(win,cx);
+    let old_button=rect("bulk-apply");
+    let input=entity.read(cx).bulk_template_input.clone();
+    input.update(cx,|edit,cx|edit.replace_all("РД-{n}{ext}",win,cx));
+    // Deliver a newer result before the next frame. The rendered button
+    // still belongs to the old preview and must not submit the new group.
+    stage(cx,second.clone());
+    assert!(Arc::ptr_eq(entity.read(cx).bulk_rename.as_ref().unwrap().preview.as_ref().unwrap(), &second));
+    press_at(win,cx,MouseButton::Left,old_button.center());
+    let ui=entity.read(cx);
+    assert!(!ui.status.contains("Журнал операций недоступен"),"an old click tried to approve an unseen group");
+    assert!(ui.bulk_rename.is_some() && !ui.transfers.busy);
+    stage(cx,second);
+    draw(win,cx);
+    click("bulk-apply",win,cx);
+    assert!(entity.read(cx).status.contains("Журнал операций недоступен"),"the visible group did not reach the approval gate");
+    click("bulk-cancel",win,cx);
+    assert!(entity.read(cx).bulk_rename.is_none());
+    entity.update(cx,|ui,cx| {
+        ui.operation_journal=Some(journal);
+        ui.click_entry(ui.active_side(),files,paths[0].clone(),Default::default(),cx);
+    });
+    assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(),"original");
+    assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(),"");
 }
 
 fn check_delete_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, files: &std::path::Path) {

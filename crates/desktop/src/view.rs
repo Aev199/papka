@@ -4665,13 +4665,18 @@ impl Explorer {
                 rows = rows.child(row);
             }
         }
-        let can_apply = state.preview.as_ref().is_some_and(|preview| preview.can_apply()) && !self.transfers.busy;
+        let reviewed = state.preview.as_ref().filter(|preview|
+            !state.loading && !self.transfers.busy && !self.transfers.copying && preview.can_apply()
+        );
         let mut buttons = div().flex().justify_end().gap_2()
             .child(text_button("bulk-cancel", "Отмена", ButtonKind::Ghost)
                 .on_click(cx.listener(|this, _, window, cx| this.key_dismiss(&keys::DismissOverlay, window, cx))));
-        if can_apply {
+        if let Some(preview) = reviewed {
+            // A replacement preview may arrive between painting and the click.
+            let shown = std::sync::Arc::downgrade(preview);
+            let template = self.bulk_template_input.read(cx).value();
             buttons = buttons.child(text_button("bulk-apply", "Переименовать группу", ButtonKind::Primary)
-                .on_click(cx.listener(|this, _, window, cx| this.apply_bulk_rename(window, cx))));
+                .on_click(cx.listener(move |this, _, window, cx| this.apply_bulk_rename(&shown, &template, window, cx))));
         } else {
             buttons = buttons.child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM)).child("Применение недоступно"));
         }

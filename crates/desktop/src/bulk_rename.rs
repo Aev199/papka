@@ -88,8 +88,21 @@ impl Explorer {
         cx.notify();
     }
 
-    pub(crate) fn apply_bulk_rename(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+    pub(crate) fn apply_bulk_rename(
+        &mut self,
+        shown: &std::sync::Weak<RenamePreview>,
+        template: &str,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.transfers.busy || self.transfers.copying {
+            return;
+        }
+        let current = self.bulk_rename.as_ref().filter(|d| !d.loading).and_then(|d| d.preview.as_ref());
+        if !current.is_some_and(|p| shown.ptr_eq(&Arc::downgrade(p)) && p.can_apply())
+            || &*self.bulk_template_input.read(cx).value() != template
+        {
+            cx.notify();
             return;
         }
         let Some(audit) = self.operation_journal.as_ref().cloned() else {
@@ -97,14 +110,6 @@ impl Explorer {
             cx.notify();
             return;
         };
-        if !self
-            .bulk_rename
-            .as_ref()
-            .and_then(|d| d.preview.as_ref())
-            .is_some_and(|p| p.can_apply())
-        {
-            return;
-        }
         let dialog = self.bulk_rename.take().unwrap();
         window.focus(&self.focus_handle, cx);
         let mut queue = match Arc::unwrap_or_clone(dialog.preview.unwrap()).into_queue() {
