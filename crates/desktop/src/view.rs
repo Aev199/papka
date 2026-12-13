@@ -3116,10 +3116,19 @@ impl Explorer {
                     .child(text_button("queue-cancel", if self.transfers.running.len()>1 {"Отменить все"}else{"Отменить передачу"}, ButtonKind::Ghost)
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_copy(cx))));
             }
-            if self.operation_alerts.is_empty() {
-                panel = panel.child(div().text_color(rgb(TEXT_DIM)).child("Записей пока нет."));
-            }
-            for entry in &self.operation_alerts {
+            let entries = match &self.operation_alerts {
+                None => return panel.child(chrome_control("review-loading")
+                    .text_color(rgb(TEXT_MUTED)).child("Читаем журнал…")).into_any_element(),
+                Some(Err(message)) => return panel.child(chrome_control("review-problem").flex().flex_col().gap_1()
+                    .child(div().text_color(rgb(DANGER)).child("Не удалось прочитать журнал"))
+                    .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
+                        .child(crate::messages::localize(message)))
+                    .child("Повторяем автоматически.")).into_any_element(),
+                Some(Ok(records)) if records.is_empty() => return panel.child(chrome_control("review-empty")
+                    .text_color(rgb(TEXT_MUTED)).child("Записей пока нет.")).into_any_element(),
+                Some(Ok(records)) => records,
+            };
+            for entry in entries {
                 let (title,destination) = crate::messages::operation_labels(entry);
                 let problem = matches!(entry.status.as_str(),"failed"|"interrupted");
                 let row = div().p_2().rounded(px(ui::CONTROL_RADIUS)).bg(rgb(RAISED))
@@ -3141,7 +3150,7 @@ impl Explorer {
                     }.map(str::to_owned))
                     .children(entry.error.as_ref().filter(|text|entry.recovery.as_ref()!=Some(text)).cloned())
                     .children(entry.recovery.clone())
-                    .child(div().text_color(rgb(TEXT_MUTED)).child(format!("Откуда: {}",entry.source.display())))
+                    .child(div().text_color(rgb(TEXT_MUTED)).child(format!("Откуда: {}",crate::messages::readable_paths(&entry.source.display().to_string()))))
                     .children(destination.map(|text|div().text_color(rgb(TEXT_MUTED)).child(text)));
                 #[cfg(all(test, target_os = "linux"))]
                 let row = row.relative().child(crate::layout_smoke::probe("review-entry"));

@@ -526,7 +526,7 @@ struct Explorer {
     operation_journal: Option<Arc<OperationJournal>>,
     operation_review: bool,
     operation_review_epoch: u64,
-    operation_alerts: Vec<InterruptedAction>,
+    operation_alerts: Option<Result<Vec<InterruptedAction>,String>>,
     watcher: Option<DirectoryWatch>,
     live_watch_started: bool,
     live_watch_error: Option<String>,
@@ -811,7 +811,7 @@ impl Explorer {
             operation_journal,
             operation_review: false,
             operation_review_epoch: 0,
-            operation_alerts: Vec::new(),
+            operation_alerts: None,
             watcher: None, live_watch_started: false, live_watch_error: None,
             watched_root: None, history_paused: !history_recording, history_recording: Arc::new(std::sync::Mutex::new(history_recording)), unwatched_folders: Default::default(), confirm_recycle: None,
             clipboard_notice: 0,
@@ -2663,7 +2663,7 @@ impl Explorer {
 
     fn toggle_operation_review(&mut self, cx: &mut Context<Self>) {
         self.operation_review_epoch = self.operation_review_epoch.wrapping_add(1);
-        self.operation_alerts.clear();
+        self.operation_alerts = None;
         if std::mem::take(&mut self.operation_review) { cx.notify(); return; }
         let Some(journal) = self.operation_journal.as_ref().cloned() else {
             self.status = "Журнал операций недоступен".into();
@@ -2682,10 +2682,9 @@ impl Explorer {
                 let result = cx.background_spawn(async move { worker_journal.recent(30) }).await;
                 let active = weak.update(cx, |this, cx| {
                     if !this.operation_review || this.operation_review_epoch != epoch { return false; }
-                    match result {
-                        Ok(jobs) => this.operation_alerts = jobs,
-                        Err(error) => this.status = format!("Не удалось прочитать журнал операций: {error}"),
-                    }
+                    // A read problem belongs to this panel. Background retries
+                    // must not overwrite feedback from a transfer or command.
+                    this.operation_alerts = Some(result.map_err(|error| error.to_string()));
                     cx.notify(); true
                 }).unwrap_or(false);
                 if !active { break; }

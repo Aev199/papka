@@ -51,7 +51,7 @@ const PHRASES: &[(&str, &str)] = &[
     ("The system cannot find the path specified.", "Путь не найден."),
 ];
 
-fn readable_paths(text: &str) -> String {
+pub(crate) fn readable_paths(text: &str) -> String {
     text.replace(r"\\?\UNC\", r"\\").replace(r"\\?\", "")
 }
 

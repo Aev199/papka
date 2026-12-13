@@ -93,6 +93,7 @@ fn new_items() {
             check_bulk_snapshot(cx,handle.into(),&entity,&files).await;
             cx.update_window(handle.into(),|_,win,cx| check_delete_keys(win,cx,&entity,&files)).unwrap();
             cx.update_window(handle.into(),|_,win,cx|check_review(win,cx,&entity,&files)).unwrap();
+            check_journal_feedback(cx,handle.into(),&entity,&root).await;
             transfer_workflows::check_retry(cx,handle.into(),&entity,&root).await;
             transfer_workflows::check_missing_retry(cx,handle.into(),&entity,&root).await;
             transfer_workflows::check_replacement(cx,handle.into(),&entity,&root).await;
@@ -123,7 +124,7 @@ fn check_review(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,files:&std:
         let old=ui.show_inspector;
         ui.show_inspector=true;
         ui.operation_review=true;
-        ui.operation_alerts=entries;
+        ui.operation_alerts=Some(Ok(entries));
         old
     });
     draw(win,cx);
@@ -136,11 +137,57 @@ fn check_review(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,files:&std:
         println!("operation review {:?}: {:?} / {:?}",shell.size,rows[0].size,rows[1].size);
     });
     entity.update(cx,|ui,_| {
-        ui.operation_review=false; ui.operation_alerts.clear(); ui.show_inspector=visible;
+        ui.operation_review=false; ui.operation_alerts=None; ui.show_inspector=visible;
     });
     draw(win,cx);
     assert_eq!(std::fs::read_to_string(marker).unwrap(),"original");
     assert_eq!(std::fs::read_to_string(other).unwrap(),"");
+}
+
+async fn check_journal_feedback(cx:&mut gpui::AsyncApp,handle:gpui::AnyWindowHandle,entity:&Entity<Explorer>,root:&std::path::Path) {
+    async fn wait_for(cx:&mut gpui::AsyncApp,handle:gpui::AnyWindowHandle,key:&'static str) {
+        for _ in 0..60 {
+            cx.background_executor().timer(Duration::from_millis(80)).await;
+            if cx.update_window(handle,|_,win,cx|{
+                draw(win,cx);
+                RECTS.with_borrow(|r|r.contains_key(key))
+            }).unwrap() {return;}
+        }
+        panic!("journal did not show {key}");
+    }
+    // A private database is temporarily unavailable and then returns empty.
+    let database=root.join("journal-feedback.sqlite");
+    let saved=root.join("journal-feedback-saved.sqlite");
+    let scratch=OperationJournal::open(&database).unwrap();
+    std::fs::rename(&database,&saved).unwrap();
+    std::fs::create_dir(&database).unwrap();
+    let previous=cx.update_window(handle,|_,win,cx| {
+        let previous=entity.update(cx,|ui,cx| {
+            let previous=ui.operation_journal.replace(Arc::new(scratch));
+            ui.status="Уже скопировано: 2".into();
+            ui.toggle_operation_review(cx);
+            previous
+        });
+        draw(win,cx);
+        assert!(RECTS.with_borrow(|r|r.contains_key("review-loading") && !r.contains_key("review-empty")),
+            "initial journal read presented as an empty result");
+        previous
+    }).unwrap();
+    wait_for(cx,handle,"review-problem").await;
+    assert!(RECTS.with_borrow(|r|!r.contains_key("review-empty")));
+    assert_eq!(cx.update(|cx|entity.read(cx).status.clone()),"Уже скопировано: 2");
+    std::fs::rename(&database,root.join("journal-feedback-blocker")).unwrap();
+    std::fs::rename(&saved,&database).unwrap();
+    wait_for(cx,handle,"review-empty").await;
+    assert!(RECTS.with_borrow(|r|!r.contains_key("review-problem") && !r.contains_key("review-loading")));
+    cx.update_window(handle,|_,win,cx| {
+        entity.update(cx,|ui,cx| {
+            assert_eq!(ui.status,"Уже скопировано: 2");
+            ui.toggle_operation_review(cx);
+            ui.operation_journal=previous;
+        });
+        draw(win,cx);
+    }).unwrap();
 }
 
 async fn wait_for_operation(cx: &gpui::AsyncApp, entity: &Entity<Explorer>) {
