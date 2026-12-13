@@ -2428,8 +2428,7 @@ impl Explorer {
                             // briefly tear down the list (or its scroll layout).
                             this.load_directory(folder, true, cx);
                         } else {
-                            this.dirs.cache.remove(&folder);
-                            this.folder_views.retain(|(_,path),_|path != &folder);
+                            this.invalidate_hidden_directory(&folder,cx);
                         }
                     }
                     true
@@ -2495,8 +2494,7 @@ impl Explorer {
                     directories::Finished::Stale => {}
                     directories::Finished::Reload => {
                         if network && !visible.contains(&folder) {
-                            this.dirs.invalidate_hidden(&folder);
-                            this.finish_refresh(&folder);
+                            this.invalidate_hidden_directory(&folder,cx);
                         } else {
                             this.load_directory(folder, true, cx);
                         }
@@ -2505,7 +2503,7 @@ impl Explorer {
                         // A fast refresh can precede the first post-drop render.
                         this.reconcile_file_drag(cx.has_active_drag());
                         this.listing_replaced(&folder);
-                        this.finish_refresh(&folder);
+                        this.finish_refresh(&folder,cx);
                         cx.notify();
                     }
                 }
@@ -2540,13 +2538,19 @@ impl Explorer {
         let visible: HashSet<_> = self.visible_directories().into_iter().collect();
         let hidden: Vec<_> = self.network.deferred_refresh.iter().filter(|p| !visible.contains(*p)).cloned().collect();
         for folder in hidden {
-            self.network.deferred_refresh.remove(&folder);
-            self.dirs.invalidate_hidden(&folder);
-            self.finish_refresh(&folder);
+            self.invalidate_hidden_directory(&folder,cx);
         }
     }
 
-    fn finish_refresh(&mut self, folder: &std::path::Path) {
+    fn invalidate_hidden_directory(&mut self, folder: &std::path::Path, cx: &mut Context<Self>) {
+        self.network.deferred_refresh.remove(folder);
+        self.dirs.invalidate_hidden(folder);
+        self.folder_views.retain(|(_,path),_|path != folder);
+        self.forget_thumbs(folder);
+        self.finish_refresh(folder,cx);
+    }
+
+    fn finish_refresh(&mut self, folder: &std::path::Path, cx: &mut Context<Self>) {
         let Some(result) = self.dirs.refresh_ended(folder) else { return; };
         // A late network response must not replace a newer operation notice.
         if self.status == "Обновление…" {
@@ -2554,6 +2558,7 @@ impl Explorer {
                 directories::Refresh::Complete => "Обновлено",
                 directories::Refresh::Partial => "Обновлено; часть папок не прочитана",
             }.into();
+            cx.notify();
         }
     }
 

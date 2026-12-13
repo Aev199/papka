@@ -58,6 +58,11 @@ impl<L> DirectoryCache<L> {
     }
 
     pub(crate) fn invalidate_hidden(&mut self, folder: &Path) {
+        // A watch event can arrive after switching away, while the old
+        // scan is still in flight. Forget its token, not the worker: its
+        // completion still releases the network slot, but cannot store rows.
+        self.loading.remove(folder);
+        self.dirty.remove(folder);
         self.cache.remove(folder);
         self.errors.remove(folder);
         self.order.retain(|path| path != folder);
@@ -189,6 +194,39 @@ mod tests {
         dirs.invalidate_hidden(a);
         assert_eq!(dirs.refresh_ended(a), Some(Refresh::Partial));
         assert_eq!(dirs.refresh_ended(a), None);
+    }
+
+    #[test]
+    fn invalidating_a_hidden_folder_retires_its_pending_scan_and_dirty_retry() {
+        let folder = Path::new("project/RD");
+        for failed in [false,true] {
+            for before_return in [true,false] {
+                for dirty in [false,true] {
+                    let mut dirs = DirectoryCache::<u32>::default();
+                    let first = dirs.begin(folder,false).unwrap();
+                    dirs.finish(folder,first,Ok(1),&none());
+                    dirs.start_refresh([folder.to_owned()]);
+                    let old = dirs.begin(folder,true).unwrap();
+                    if dirty { assert_eq!(dirs.begin(folder,true),None); }
+                    // A watcher event arrived after switching away or entering search.
+                    dirs.invalidate_hidden(folder);
+                    assert_eq!(dirs.refresh_ended(folder),Some(Refresh::Partial));
+                    assert_eq!(dirs.refresh_ended(folder),None);
+                    let stale = || if failed { Err("offline".into()) } else { Ok(2) };
+                    if before_return {
+                        assert_eq!(dirs.finish(folder,old,stale(),&none()),Finished::Stale);
+                    }
+                    assert!(!dirs.is_loading(folder));
+                    let fresh = dirs.begin(folder,false).expect("return must read the directory");
+                    assert_eq!(dirs.finish(folder,fresh,Ok(3),&none()),Finished::Stored);
+                    if !before_return {
+                        assert_eq!(dirs.finish(folder,old,stale(),&none()),Finished::Stale);
+                    }
+                    assert_eq!(*dirs.cache[folder],3);
+                    assert!(!dirs.errors.contains_key(folder));
+                }
+            }
+        }
     }
 
     #[test]

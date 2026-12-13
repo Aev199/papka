@@ -33,6 +33,22 @@ pub(super) fn check_reopen_visit(win: &mut Window, cx: &mut App, entity: &Entity
     assert_eq!(entity.read(cx).selection(), [first.clone(), middle.clone(), last.clone()]);
     send_key(win,cx,"ctrl-w");
     assert_eq!(entity.read(cx).browser.tab_count(), 1);
+    // A delayed watch event for a now hidden folder must retire the read
+    // without replacing an unrelated message.
+    entity.update(cx, |ui,cx| {
+        let snapshot = browser::scan_directory(&folder,100).unwrap();
+        let request = ui.dirs.begin(&folder,true).unwrap();
+        ui.dirs.start_refresh([folder.clone()]);
+        ui.status = "Скопировано".into();
+        let parked = root.join("hidden-B.dwg");
+        std::fs::rename(&middle,&parked).unwrap();
+        ui.invalidate_hidden_directory(&folder,cx);
+        assert_eq!(ui.dirs.finish(&folder,request,Ok(snapshot),&Default::default()),directories::Finished::Stale);
+        assert!(!ui.dirs.cache.contains_key(&folder));
+        assert_eq!(ui.status,"Скопировано");
+        assert_eq!(ui.dirs.refresh_ended(&folder),None);
+        std::fs::rename(parked,&middle).unwrap();
+    });
     let stale = entity.update(cx, |ui,_| ui.dirs.begin(&folder,true).unwrap());
     let old = browser::scan_directory(&folder,100).unwrap();
     std::fs::remove_file(middle).unwrap();
