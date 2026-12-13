@@ -50,6 +50,52 @@ pub(super) fn check_reopen_visit(win: &mut Window, cx: &mut App, entity: &Entity
     assert_eq!(ui.anchor.as_ref(), Some(&first));
     send_key(win,cx,"shift-up");
     assert_eq!(entity.read(cx).selection(), [first]);
+
+    // The listing can fail while individual files are still reachable.
+    // A stale mark must not open a destructive prompt on the error surface.
+    let replace = |cx:&mut App,path:&Path,listing| entity.update(cx,|ui,_| {
+        let request = ui.dirs.begin(path,true).unwrap();
+        assert_eq!(ui.dirs.finish(path,request,listing,&[folder.clone()].into_iter().collect()),directories::Finished::Stored);
+        ui.listing_replaced(path);
+    });
+    send_key(win,cx,"ctrl-a");
+    let both = entity.read(cx).selection();
+    assert_eq!(both.len(),2);
+    replace(cx,&root.join("elsewhere"),Err("other folder".into()));
+    assert_eq!(entity.read(cx).selection(),both,"late failure in another pane stole selection");
+    for state in ["list","confirm","menu","rename"] {
+        match state {
+            "confirm" => {
+                send_key(win,cx,"delete");
+                assert!(entity.read(cx).confirm_recycle.is_some());
+            }
+            "menu" => {
+                entity.update(cx,|ui,cx|ui.open_menu(gpui::point(px(20.),px(24.)),MenuTarget::Entry(both[0].clone()),cx));
+                draw(win,cx);
+                assert!(entity.read(cx).context_menu.is_some());
+            }
+            "rename" => {
+                send_key(win,cx,"f2");
+                assert!(entity.read(cx).renaming.is_some());
+            }
+            _ => {}
+        }
+        replace(cx,&folder,Err("access denied".into()));
+        draw(win,cx);
+        if state=="list" { send_key(win,cx,"delete"); }
+        let ui = entity.read(cx);
+        assert!(ui.confirm_recycle.is_none(),"failed listing left an actionable Delete prompt");
+        assert!(ui.selection().is_empty() && ui.anchor.is_none() && ui.selected.is_none());
+        assert!(ui.dirs.errors.contains_key(&folder));
+        assert!(ui.context_menu.is_none() && ui.renaming.is_none());
+        if state=="confirm" { assert!(ui.status.contains("Удаление отменено")); }
+        replace(cx,&folder,Ok(browser::scan_directory(&folder,100).unwrap()));
+        draw(win,cx);
+        assert!(entity.read(cx).selection().is_empty(),"retry must not re-arm a hidden command");
+        send_key(win,cx,"home");
+        assert_eq!(entity.read(cx).selection(),[both[0].clone()]);
+        assert!(both.iter().all(|path|std::fs::read_to_string(path).unwrap()=="fixture"));
+    }
 }
 
 pub(super) fn check_search_return(handle: gpui::AnyWindowHandle, cx: &mut App, entity: &Entity<Explorer>, root: &Path) {

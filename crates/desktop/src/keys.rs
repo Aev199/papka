@@ -663,16 +663,33 @@ impl Explorer {
         true
     }
 
-    /// Reconcile only a successful replacement of the active visit. An
-    /// initial load, pending history restore or late answer for a different
-    /// directory must not select or scroll anything.
+    /// Reconcile the active visit only. A late answer for a different
+    /// directory must not select, clear or scroll anything.
     pub(crate) fn listing_replaced(&mut self, folder: &Path) {
         let rename = if self.motion.renamed.as_ref().is_some_and(|(from,_)| from.parent() == Some(folder)) {
             self.motion.renamed.take()
         } else { None };
         let side = self.active_side();
-        if self.search.active || self.renaming.is_some() || self.marquee.is_some() || self.file_drag
-            || folder != self.pane_path(side) || self.browser.active_pane().pending_view().is_some() { return; }
+        if self.search.active || folder != self.pane_path(side) || self.browser.active_pane().pending_view().is_some() { return; }
+        if self.dirs.errors.contains_key(folder) {
+            // A failed scan has already removed the rows, even if individual
+            // paths remain accessible. No invisible command or prior approval
+            // may survive on the error surface or come back on a retry.
+            self.selected = None;
+            self.marked.clear();
+            self.anchor = None;
+            self.marquee = None;
+            self.selected_history_event = None;
+            if self.confirm_recycle.take().is_some() {
+                self.status = "Не удалось прочитать папку. Удаление отменено.".into();
+            }
+            if matches!(self.context_menu.as_ref().map(|menu| &menu.target),
+                Some(crate::MenuTarget::Entry(path)) if path.parent() == Some(folder)) {
+                self.context_menu = None;
+            }
+            return;
+        }
+        if self.renaming.is_some() || self.marquee.is_some() || self.file_drag { return; }
         let key = (side, folder.to_path_buf());
         let Some(previous) = self.folder_views.get(&key) else { return };
         let (old, before) = (previous.listing.clone(), previous.indices.clone());
