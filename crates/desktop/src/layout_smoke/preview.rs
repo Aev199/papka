@@ -53,6 +53,43 @@ pub(super) fn check_open(win: &mut Window, cx: &mut App, entity: &Entity<Explore
 
 /// Deterministic page metadata; this checks the real keyboard route, not
 /// the Windows PDF renderer. No document is sent to a desktop application.
+pub(super) fn check_pager(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,width:usize) {
+    use crate::quick_look::{QuickContent,QuickLook};
+    let image = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/app/icon.png");
+    let path = PathBuf::from(std::env::var_os("PAPKA_LAYOUT_TEST").unwrap()).join("Стадия РД.pdf");
+    let previous = entity.update(cx,|ui,_| {
+        let old = ui.selected.replace(path.clone());
+        ui.quick_look = Some(QuickLook::new(path.clone(),QuickContent::Pdf {image,page:27,pages:134}));
+        old
+    });
+    draw(win,cx);
+    let caption = "Страница 28 из 134";
+    let run = gpui::TextRun {len:caption.len(),font:win.text_style().font(),color:gpui::black(),
+        background_color:None,underline:None,strikethrough:None,letter_spacing:None};
+    let needed = win.text_system().shape_line(caption.into(),px(ui_tokens::CAPTION_TEXT),&[run],None).width;
+    let buttons = ["quick-look-prev","quick-look-next"];
+    let before = buttons.map(rect);
+    for loading in [false,true] {
+        if loading { click("quick-look-next",win,cx); }
+        let [prev,next] = buttons.map(rect);
+        let help = rect("quick-look-hint");
+        let room = next.left()-prev.right()-px(16.);
+        println!("PDF {width} loading={loading} caption={room:?}/{needed:?} right gap={:?}",help.left()-next.right());
+        assert!(room+px(1.)>=needed,"PDF page caption cannot fit between the arrows");
+        assert!(next.right()+px(12.)<=help.left());
+        if loading {
+            let progress = rect("quick-look-loading");
+            assert!(next.right()+px(12.)<=progress.left());
+            assert!(progress.right()+px(12.)<=help.left());
+        }
+        assert_eq!([prev,next],before);
+        assert_eq!(entity.read(cx).quick_look.as_ref().unwrap().path,path);
+        entity.update(cx,|ui,_|assert_eq!(ui.quick_look.as_mut().unwrap().sample(std::time::Instant::now(),false).2,loading));
+    }
+    entity.update(cx,|ui,_|{ui.quick_look=None;ui.selected=previous;});
+    draw(win,cx);
+}
+
 pub(super) fn check_pages(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, root: &std::path::Path) {
     use crate::quick_look::{QuickContent,QuickLook};
     let folder = root.join("pages");

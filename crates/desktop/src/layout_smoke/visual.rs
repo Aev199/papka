@@ -24,6 +24,7 @@ pub(super) fn check_pane_chrome(cx:&mut App) {
             let entity = explorer.unwrap();
             cx.update_window(handle.into(),|_,win,cx| {
                 super::surfaces::check(win,cx,&entity);
+                super::preview::check_pager(win,cx,&entity,width);
                 // The additional minimum-window case covers the inspector and
                 // modal. Keep the four-pane comparisons on the 720 px baseline.
                 if height==480 { return; }

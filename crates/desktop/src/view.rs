@@ -1027,7 +1027,7 @@ impl Explorer {
             .into_any_element()
     }
 
-    fn quick_look_view(&self, shell_alpha:f32, content_alpha:f32, loading:bool, cx: &mut Context<Self>) -> AnyElement {
+    fn quick_look_view(&self, shell_alpha:f32, content_alpha:f32, loading:bool, window_width:f32, cx: &mut Context<Self>) -> AnyElement {
         use crate::quick_look::QuickContent;
         let look = self.quick_look.as_ref().unwrap();
         let path = look.path.clone();
@@ -1101,13 +1101,19 @@ impl Explorer {
             QuickContent::Word(preview) => div().child(if preview.truncated {
                 "Начало документа · без исходного оформления"
             } else { "Текст документа · без исходного оформления" }).into_any_element(),
-            QuickContent::Pdf { page, pages, .. } => div().flex().items_center().gap_2()
-                .child(icon_button("quick-look-prev", "fm/arrow-left.svg", "Предыдущая страница (← или PageUp)", false, *page > 0)
-                    .on_click(cx.listener(|this,_,_,cx| this.quick_look_page(-1, cx))))
-                .child(format!("Страница {} из {pages}", page + 1))
-                .child(icon_button("quick-look-next", "fm/arrow-right.svg", "Следующая страница (→ или PageDown)", false, page + 1 < *pages)
-                    .on_click(cx.listener(|this,_,_,cx| this.quick_look_page(1, cx))))
-                .into_any_element(),
+            QuickContent::Pdf { page, pages, .. } => {
+                let button = |id: &'static str, icon: &'static str, tip: &'static str, enabled: bool, step: i64| {
+                    let control = icon_button(id,icon,tip,false,enabled);
+                    #[cfg(all(test, target_os = "linux"))]
+                    let control = control.child(crate::layout_smoke::probe(id));
+                    control.on_click(cx.listener(move |this,_,_,cx|this.quick_look_page(step,cx)))
+                };
+                div().flex().items_center().gap_2()
+                    .child(button("quick-look-prev","fm/arrow-left.svg","Предыдущая страница (← или PageUp)",*page>0,-1))
+                    .child(format!("Страница {} из {pages}",page+1))
+                    .child(button("quick-look-next","fm/arrow-right.svg","Следующая страница (→ или PageDown)",page+1<*pages,1))
+                    .into_any_element()
+            },
             QuickContent::Table(table) if table.sheets.len() > 1 => div().flex().items_center().gap_1().min_w_0().overflow_hidden()
                 .children(table.sheets.iter().enumerate().map(|(index, name)| {
                     let chosen = index == table.sheet;
@@ -1121,6 +1127,15 @@ impl Explorer {
             QuickContent::Table(table) if table.cut => div().child("Показано начало таблицы").into_any_element(),
             _ => div().into_any_element(),
         };
+        // Reserve the PDF pager and its loading indicator before choosing
+        // the secondary hint. Changing pages must never displace an arrow.
+        let full_hint = if look.zoomable() {
+            "Колесо — крупнее · двойной щелчок — ×2 · ↑ ↓ — соседние файлы · Пробел, Esc — закрыть"
+        } else {
+            "Пробел или Esc — закрыть · ↑ ↓ — соседние файлы"
+        };
+        let compact_pdf = matches!(look.content,QuickContent::Pdf { .. }) && window_width < 1024.;
+        let hint = if compact_pdf { "Колесо — масштаб · ↑ ↓ — файлы · Esc — закрыть" } else { full_hint };
         let (open, preview) = (path.clone(), path.clone());
         let open_button = text_button("quick-look-open", "Открыть", ButtonKind::Ghost);
         #[cfg(all(test, target_os = "linux"))]
@@ -1141,12 +1156,9 @@ impl Explorer {
             .child(div().flex_1().min_h_0().p_2().flex().items_center().justify_center().child(body))
             .child(div().h(px(30.)).flex_none().px_3().flex().items_center().gap_3().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
                 .child(div().flex_1().min_w_0().child(footer))
-                .when(loading,|bar|bar.child("Загрузка…"))
-                .child(div().flex_none().child(if look.zoomable() {
-                    "Колесо — крупнее · двойной щелчок — ×2 · ↑ ↓ — соседние файлы · Пробел, Esc — закрыть"
-                } else {
-                    "Пробел или Esc — закрыть · ↑ ↓ — соседние файлы"
-                })));
+                .when(loading,|bar|bar.child(chrome_control("quick-look-loading").relative().flex_none().child("Загрузка…")))
+                .child(chrome_control("quick-look-hint").relative().flex_none().child(hint)
+                    .when(compact_pdf,|tip|tip.tooltip(move |win,cx|Tooltip::new(full_hint).build(win,cx)))));
         div().id("quick-look-backdrop").absolute().inset_0().flex().items_center().justify_center()
             .bg(rgba(0x00000080))
             .on_mouse_down(MouseButton::Left, cx.listener(|this,_,_,cx| {this.close_quick_look(cx);}))
@@ -5229,7 +5241,7 @@ impl Render for Explorer {
             root = root.child(feedback.badge(window, true, None, 1.));
         }
         if let Some((shell,content,loading)) = preview_frame {
-            root = root.child(self.quick_look_view(shell,content,loading,cx));
+            root = root.child(self.quick_look_view(shell,content,loading,window_width,cx));
         }
         if let Some((state,phase))=self.motion.surfaces.comparison.sample(self.comparison.clone(),now,animate) {
             if phase.active {window.request_animation_frame();}root=root.child(self.comparison_view(&state,phase,cx));
