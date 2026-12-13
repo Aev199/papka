@@ -67,9 +67,15 @@ pub(crate) struct StatusLayout {
     pub indicators: f32,
 }
 
+impl StatusLayout {
+    pub fn divider_margin(&self) -> f32 {
+        (4. - self.gap).max(0.)
+    }
+}
+
 pub(crate) fn status_layout(width: f32) -> StatusLayout {
     if width < 750. {
-        StatusLayout { input: if width < 600. {88.} else {108.}, chip: 0., gap: 2., transfer: STATUS_BUTTON_SIZE, indicators: 48. }
+        StatusLayout { input: if width < 600. {84.} else {108.}, chip: 0., gap: 2., transfer: STATUS_BUTTON_SIZE, indicators: 48. }
     } else if width < 1000. {
         StatusLayout { input: 132., chip: 48., gap: 4., transfer: STATUS_BUTTON_SIZE, indicators: 56. }
     } else if width < 1200. {
@@ -175,7 +181,8 @@ mod tests {
             let commands = 6. * STATUS_BUTTON_SIZE + 6. * 2. + 9. + 8. + 4.;
             let transfer = layout.transfer + 2. * STATUS_BUTTON_SIZE + 3. * 4.;
             let filters = layout.input + 2. * layout.chip + 3. * STATUS_BUTTON_SIZE + 12.;
-            let free = width - commands - transfer - filters - 7. * layout.gap;
+            let divider = 1. + 2. * layout.divider_margin();
+            let free = width - commands - transfer - filters - divider - 8. * layout.gap;
             assert!(free >= if width < 600. {90.} else if width < 1200. {112.} else {170.}, "{width}: {free}");
         }
     }

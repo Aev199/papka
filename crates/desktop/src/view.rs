@@ -3268,6 +3268,8 @@ impl Explorer {
             })
         }) };
         let filter_shown = !card && self.filter_open;
+        let separate_count = counts.is_some();
+        let detail = selection.is_some() || !self.status.trim().is_empty();
 
         // Mandatory controls precede the only flexible lane. Notification
         // text, the selected name and passive indicators can never push a
@@ -3345,8 +3347,13 @@ impl Explorer {
                         .on_click(cx.listener(|this, _, _, cx| this.set_label_filter(None, cx))))))
             .when_some(counts, |this,(short,full)| this.child(chrome_control("status-count").flex_none().child(short)
                 .tooltip(move |window,cx| Tooltip::new(full.clone()).build(window,cx))))
+            // Keep the same gutter when the detail lane clears, but don't
+            // paint a dangling rule after a count on its own.
+            .when(separate_count, |bar| bar.child(chrome_control("status-divider")
+                .relative().flex_none().w(px(1.)).h(px(12.)).mx(px(layout.divider_margin()))
+                .when(detail, |line| line.bg(rgb(BORDER_STRONG)))))
             .when_some(selection, |this, text| this.child(chrome_control("status-selection").flex_1().min_w_0()
-                .max_w(px(ui::status_selection_width(width))).truncate().child(text.clone())
+                .max_w(px(ui::status_selection_width(width))).truncate().text_color(rgb(TEXT)).child(text.clone())
                 .tooltip(move|window,cx|Tooltip::new(text.clone()).build(window,cx))))
             .child({
                 let status=crate::messages::localize(&self.status);

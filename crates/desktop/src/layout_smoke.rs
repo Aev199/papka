@@ -110,12 +110,14 @@ fn check_status(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, width
         assert!(r.left() >= info.left() && r.size.width > px(0.) && r.right() <= info.right(), "{r:?} vs {info:?}");
     }
     assert!(before.windows(2).all(|pair| pair[0].right() <= pair[1].left()), "{before:?}");
+    visual::check_status_divider(width);
     assert!(before.last().unwrap().right() <= rect("status-bar").right());
     println!("D {width} light={light} quick={:?} count={:?} selected={:?} cancel={:?}",
         before[0].size.width, before[4].size.width, before[5].size.width, before[8].origin.x);
     entity.update(cx, |ui,cx| { ui.status.clear(); ui.transfers.fraction = Some(1.); cx.notify(); });
     draw(win,cx);
     assert_eq!(before, controls.map(rect), "a notification moved a control");
+    visual::check_status_divider(width);
     entity.update(cx, |ui,cx| {
         ui.filter_open = true;
         let folder = ui.pane_path(ui.active_side());
@@ -126,6 +128,7 @@ fn check_status(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, width
     });
     draw(win,cx);
     let group = ["filter-field","kind-filter","kind-filter-clear","label-filter-clear","status-count","status-selection","transfer-status"].map(rect);
+    visual::check_status_divider(width);
     assert!(group.iter().all(|r| r.size.width > px(0.)) && group.windows(2).all(|p| p[0].right() <= p[1].left()), "{group:?}");
     assert_eq!(rect("cancel-copy"), before[8]);
     click("pause-copy",win,cx);

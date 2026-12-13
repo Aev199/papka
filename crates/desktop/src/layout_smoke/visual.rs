@@ -93,3 +93,15 @@ fn check_disclosures(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
     }
     assert_eq!(rect("save-workspace"),plus);
 }
+
+pub(super) fn check_status_divider(width:usize) {
+    let count = rect("status-count");
+    let selected = rect("status-selection");
+    let gap = selected.left()-count.right();
+    println!("status width={width} count-to-selection={gap:?}");
+    assert!(gap >= px(9.),"adjacent captions appear as one");
+    let line = rect("status-divider");
+    assert_eq!(line.size,size(px(1.),px(12.)));
+    assert_eq!(line.left()-count.right(),selected.left()-line.right());
+    assert!(f32::from(line.center().y - count.center().y).abs() <= 1.);
+}
