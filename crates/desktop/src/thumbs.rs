@@ -32,7 +32,44 @@ pub(crate) struct Thumbs {
     /// None: asked for, or no picture.
     map: HashMap<PathBuf, Option<PathBuf>>,
     queue: VecDeque<PathBuf>,
-    running: bool,
+    // The single worker can still be busy even if every path in its
+    // batch was invalidated. Only the remaining paths may publish a result.
+    running: Option<HashSet<PathBuf>>,
+}
+
+impl Thumbs {
+    fn request(&mut self, path: &Path) {
+        if self.map.len() > 4000 {
+            self.map.clear();
+            self.queue.clear();
+            if let Some(batch) = &mut self.running { batch.clear(); }
+        }
+        self.map.insert(path.to_owned(),None);
+        self.queue.push_back(path.to_owned());
+    }
+
+    fn begin_batch(&mut self) -> Vec<PathBuf> {
+        let batch: Vec<_> = self.queue.drain(..self.queue.len().min(12)).collect();
+        self.running = Some(batch.iter().cloned().collect());
+        batch
+    }
+
+    fn finish_batch(&mut self, made: Vec<(PathBuf,Option<PathBuf>)>, mut arrived: impl FnMut(&Path)) {
+        let Some(mut valid) = self.running.take() else { return };
+        for (path,picture) in made {
+            if !valid.remove(&path) { continue; }
+            let Some(slot) = self.map.get_mut(&path) else { continue };
+            if picture.is_some() { arrived(&path); }
+            *slot = picture;
+        }
+    }
+
+    fn forget(&mut self, folder: &Path) {
+        let keep = |path: &PathBuf| path.parent() != Some(folder);
+        self.map.retain(|path,_|keep(path));
+        self.queue.retain(keep);
+        if let Some(batch) = &mut self.running { batch.retain(keep); }
+    }
 }
 
 /// Tiles in a row of a pane `width` wide.
@@ -123,16 +160,13 @@ impl Explorer {
         let wanted = crate::wants_shell_thumbnail(path) || is_picture(path)
             || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dwg"));
         if !wanted || filemanager_core::archive::is_inside(path) { return None; }
-        // Browsing many folders must not keep every picture.
-        if self.thumbs.map.len() > 4000 { self.thumbs.map.clear(); }
-        self.thumbs.map.insert(path.to_path_buf(), None);
-        self.thumbs.queue.push_back(path.to_path_buf());
+        self.thumbs.request(path);
         self.pump_thumbs(cx);
         None
     }
 
     fn pump_thumbs(&mut self, cx: &mut Context<Self>) {
-        if self.thumbs.running { return; }
+        if self.thumbs.running.is_some() { return; }
         // Folders no longer shown in tiles wait until they are again.
         let shown: Vec<PathBuf> = self.browser.leaves().into_iter()
             .filter(|&side| self.thumbs_view(side)).map(|side| self.pane_path(side)).collect();
@@ -141,8 +175,7 @@ impl Explorer {
         for path in drop { self.thumbs.map.remove(&path); }
         self.thumbs.queue = keep;
         if self.thumbs.queue.is_empty() { return; }
-        self.thumbs.running = true;
-        let batch: Vec<PathBuf> = (0..12).filter_map(|_| self.thumbs.queue.pop_front()).collect();
+        let batch = self.thumbs.begin_batch();
         let task = cx.background_spawn(async move {
             let exe = std::env::current_exe().ok();
             batch.into_iter().map(|path| {
@@ -161,11 +194,9 @@ impl Explorer {
         cx.spawn(async move |this, cx| {
             let made = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.thumbs.running = false;
-                for (path, picture) in made {
-                    if picture.is_some() { this.motion.picture_arrived(format!("thumb:{}", path.display())); }
-                    if let Some(slot) = this.thumbs.map.get_mut(&path) { *slot = picture; }
-                }
+                this.thumbs.finish_batch(made,|path| {
+                    this.motion.picture_arrived(format!("thumb:{}",path.display()));
+                });
                 this.pump_thumbs(cx);
                 cx.notify();
             });
@@ -174,12 +205,52 @@ impl Explorer {
 
     /// A folder changed: its pictures are made again.
     pub(crate) fn forget_thumbs(&mut self, folder: &Path) {
-        self.thumbs.map.retain(|path, _| path.parent() != Some(folder));
+        self.thumbs.forget(folder);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_replaced_drawing_never_shows_the_previous_preview() {
+        use std::path::PathBuf;
+        let mut thumbs = super::Thumbs::default();
+        let a = PathBuf::from("Alpha/РД/Схема.dwg");
+        let b = PathBuf::from("Beta/РД/Схема.dwg");
+        thumbs.request(&a);
+        thumbs.request(&b);
+        assert_eq!(thumbs.begin_batch(),[a.clone(),b.clone()]);
+        thumbs.request(&PathBuf::from("Alpha/РД/Убрано.dwg"));
+        thumbs.forget(a.parent().unwrap());
+        thumbs.request(&a);
+        let mut arrived = Vec::new();
+        thumbs.finish_batch(vec![(a.clone(),Some("before.png".into())),(b.clone(),Some("beta.png".into()))],
+            |path|arrived.push(path.to_owned()));
+        assert_eq!(thumbs.map[&a],None,"obsolete image reached the replacement slot");
+        assert_eq!(thumbs.map[&b],Some("beta.png".into()));
+        assert_eq!(arrived,[b],"only a fresh picture should animate");
+        assert_eq!(thumbs.begin_batch(),[a.clone()]);
+        thumbs.finish_batch(vec![(a.clone(),Some("after.png".into()))],|path|assert_eq!(path,a));
+        assert_eq!(thumbs.map[&a],Some("after.png".into()));
+    }
+
+    #[test]
+    fn evicting_the_cache_cannot_resurrect_old_work_or_start_two_workers() {
+        use std::path::PathBuf;
+        let mut thumbs = super::Thumbs::default();
+        let path = PathBuf::from("active.dwg");
+        thumbs.request(&path);
+        thumbs.begin_batch();
+        for i in 0..4000 { thumbs.request(&PathBuf::from(format!("{i}.dwg"))); }
+        thumbs.request(&PathBuf::from("new.dwg"));
+        thumbs.request(&path);
+        assert!(thumbs.running.as_ref().unwrap().is_empty());
+        thumbs.finish_batch(vec![(path.clone(),Some("before.png".into()))], |_| panic!("obsolete arrival"));
+        assert!(thumbs.running.is_none());
+        assert_eq!(thumbs.map[&path],None);
+        assert_eq!(thumbs.begin_batch(),[PathBuf::from("new.dwg"),path]);
+    }
+
     #[test]
     fn tiles_fill_the_pane_and_never_vanish() {
         assert_eq!(super::columns(0.), 1);
