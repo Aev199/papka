@@ -98,6 +98,64 @@ pub(super) fn check_reopen_visit(win: &mut Window, cx: &mut App, entity: &Entity
     }
 }
 
+// Use separate mouse down and up: a directory notification can land between
+// them. A plain right press should not navigate until the original row is
+// known to still exist in this pane.
+pub(super) fn check_entry_release(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,root:&Path) {
+    let (folder,[first,_,last]) = drawings(root,"right-release");
+    let parked = root.join("outside.dwg");
+    let refresh = |cx:&mut App| entity.update(cx,|ui,_| {
+        let request = ui.dirs.begin(&folder,true).unwrap();
+        let read = browser::scan_directory(&folder,100).unwrap();
+        let visible = [folder.clone()].into_iter().collect();
+        assert_eq!(ui.dirs.finish(&folder,request,Ok(read),&visible),directories::Finished::Stored);
+        ui.listing_replaced(&folder);
+    });
+    refresh(cx);
+    entity.update(cx,|ui,cx|ui.navigate_side(ui.active_side(),&folder,None,cx));
+    draw(win,cx);
+    for action in ["remove","filter","offline","keep"] {
+        send_key(win,cx,"home");
+        assert_eq!(entity.read(cx).selection(),[first.clone()]);
+        let position = RECTS.with_borrow(|r|r["list-entry-name"].iter().max_by(|a,b|a.bottom().partial_cmp(&b.bottom()).unwrap()).unwrap().center());
+        win.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+            button:MouseButton::Right,position,click_count:1,..Default::default()
+        }),cx);
+        assert_eq!(entity.read(cx).right_drag.as_ref().unwrap().clicked,last);
+        match action {
+            "remove" => { std::fs::rename(&last,&parked).unwrap(); refresh(cx); }
+            "filter" => entity.update(cx,|ui,cx|ui.set_kind_filter(Some(Kind::Sheets),cx)),
+            "offline" => entity.update(cx,|ui,_| {
+                let request = ui.dirs.begin(&folder,true).unwrap();
+                let visible = [folder.clone()].into_iter().collect();
+                assert_eq!(ui.dirs.finish(&folder,request,Err("offline".into()),&visible),directories::Finished::Stored);
+                ui.listing_replaced(&folder);
+            }),
+            _ => refresh(cx),
+        }
+        draw(win,cx);
+        let before = entity.read(cx).selection();
+        win.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+            button:MouseButton::Right,position,click_count:1,..Default::default()
+        }),cx);
+        draw(win,cx);
+        let ui = entity.read(cx);
+        assert!(ui.right_drag.is_none());
+        if action=="keep" {
+            assert!(matches!(ui.context_menu.as_ref().map(|m|&m.target),Some(MenuTarget::Entry(path)) if path==&last));
+            assert_eq!(ui.selection(),[last.clone()]);
+            send_key(win,cx,"escape");
+        } else {
+            assert!(ui.context_menu.is_none(),"{action}: stale row reopened its menu");
+            assert_eq!(ui.selection(),before);
+            if action=="remove" { std::fs::rename(&parked,&last).unwrap(); refresh(cx); }
+            else if action=="offline" { refresh(cx); }
+            else { entity.update(cx,|ui,cx|ui.set_kind_filter(None,cx)); }
+            draw(win,cx);
+        }
+    }
+}
+
 pub(super) fn check_search_return(handle: gpui::AnyWindowHandle, cx: &mut App, entity: &Entity<Explorer>, root: &Path) {
     let (folder,[first,middle,last]) = drawings(root,"search-return");
     cx.update_window(handle, |_,win,cx| {

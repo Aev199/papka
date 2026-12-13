@@ -555,7 +555,19 @@ impl Explorer {
     /// commands. Never open an actionable menu on a different or stale batch.
     pub(crate) fn focus_entry_menu(&mut self, press: &crate::RightDrag, cx: &mut Context<Self>) -> bool {
         let Some(group) = self.browser.group(press.side) else { return false };
-        if group.tabs[group.active_tab].id() != press.tab { return false; }
+        if group.tabs[group.active_tab].id() != press.tab || self.interface_modal() || self.search.active
+            || self.cards.shown_in(press.side) || !self.pane_columns(press.side).contains(&press.folder) {
+            return false;
+        }
+        // Mouse-up may follow a refresh, a lost listing or a filter change.
+        // Check the full displayed order before selecting anything: a plain
+        // click otherwise reinstates the stale path and passes its own check.
+        if !self.folder_view(press.side, &press.folder).is_some_and(|(listing, order)|
+            position_of(&listing, &order, &press.clicked).is_some()) {
+            self.status = "Список изменился. Повторите щелчок".into();
+            cx.notify();
+            return false;
+        }
         // A keyboard cursor can be highlighted outside the marked set.
         // In that case the command must target exactly the clicked entry.
         if self.browser.entry_batch(press.side, &press.clicked, &self.marked).is_some() {

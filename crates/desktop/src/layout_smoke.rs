@@ -704,7 +704,10 @@ fn status_and_sidebar() {
                 let mut reflow = None;
                 cx.update_window(handle.into(), |_,win,cx| {
                     check_status(win,cx,&entity,width,light);
-                    if width == 640 && !light { check_reopen_visit(win,cx,&entity,&root); }
+                    if width == 640 && !light {
+                        check_reopen_visit(win,cx,&entity,&root);
+                        visits::check_entry_release(win,cx,&entity,&root);
+                    }
                     if width == 640 && light { check_search_reveal(win,cx,&entity,&root); }
                     if width == 1200 && !light {
                         check_search_keys(win,cx,&entity);
