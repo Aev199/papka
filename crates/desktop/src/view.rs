@@ -1378,6 +1378,10 @@ impl Explorer {
             }
             let last = index + 1 == chain.len();
             let target = folder.clone();
+            let label = browser::display_name(folder);
+            // A short drive or РД can yield space. A longer segment needs
+            // at least a readable prefix, not just a second ellipsis.
+            let prefix = if label.chars().nth(2).is_some() { 44. } else { 28. };
             let crumb = div().id(("crumb", index)).relative().overflow_hidden();
             #[cfg(all(test, target_os = "linux"))]
             let crumb = crumb.when(side == self.active_side(), |c| c.child(
@@ -1391,12 +1395,12 @@ impl Explorer {
                     // every one to the same slice of an otherwise empty bar.
                     .when_else(last,
                         |crumb| crumb.flex_none().min_w_0().max_w(px(current_width)).font_weight(gpui::FontWeight::SEMIBOLD),
-                        |crumb| crumb.min_w(px(ancestor_width.min(28.))).max_w(px(crate::layout::BREADCRUMB_MAX)))
+                        |crumb| crumb.min_w(px(ancestor_width.min(prefix))).max_w(px(crate::layout::BREADCRUMB_MAX)))
                     .truncate().px_1p5().py_0p5()
                     .rounded_sm().cursor_pointer()
                     .text_color(rgb(if last { TEXT } else { TEXT_MUTED }))
                     .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                    .child(browser::display_name(folder))
+                    .child(label)
                     .tooltip({ let full = folder.display().to_string();
                         move |window, cx| Tooltip::new(full.clone()).build(window, cx) })
                     // A plain click on the leaf bubbles to the address editor.

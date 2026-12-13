@@ -33,6 +33,7 @@ pub(super) fn check_pane_chrome(cx:&mut App) {
                 check_name_header(win,cx,&entity);
                 if width==860 { check_modified_column(win,cx,&entity); }
                 check_navigation_buttons(win,cx,&entity);
+                if width==1024 { check_inspector_path(win,cx,&entity); }
                 check_path_strip(win,cx,&entity);
                 check_sidebar_homonyms(win,cx,&entity);
                 let first = entity.read(cx).active_side();
@@ -238,6 +239,47 @@ fn check_modified_column(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
         ui.show_inspector=false;
         ui.motion.layout.inspector_width=initial;
         ui.pane_measured_widths.remove(&side);
+    });
+    draw(win,cx);
+}
+
+// Windows 55-light-804: beside the inspector, _temp turned into a second
+// bare ellipsis, indistinguishable from the leading hidden-ancestors menu.
+fn check_inspector_path(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
+    let parent = PathBuf::from(std::env::var_os("PAPKA_LAYOUT_TEST").unwrap()).join("a/_temp");
+    let path = parent.join("Papka-Review-27a0b9c2-b8c4-453c-9a43-26dfdfbef943/status");
+    std::fs::create_dir_all(&path).unwrap();
+    let (side,initial,width) = entity.update(cx,|ui,cx| {
+        let side=ui.active_side();
+        let initial=ui.pane_path(side);
+        ui.show_inspector=true;
+        let width=std::mem::replace(&mut ui.motion.layout.inspector_width,300.);
+        ui.navigate_side(side,&path,None,cx);
+        (side,initial,width)
+    });
+    draw(win,cx);
+    let pane=rect("focused-nav");
+    entity.update(cx,|ui,_|{ ui.pane_measured_widths.insert(side,f32::from(pane.size.width)); });
+    draw(win,cx);
+    let ancestors=RECTS.with_borrow(|r|r["path-ancestor"].clone());
+    assert_eq!(ancestors.len(),3);
+    let prefix="_t…";
+    let run=gpui::TextRun {len:prefix.len(),font:win.text_style().font(),color:gpui::black(),
+        background_color:None,underline:None,strikethrough:None,letter_spacing:None};
+    let needed=win.text_system().shape_line(prefix.into(),px(ui_tokens::BODY_TEXT),&[run],None).width+px(12.);
+    let middle=ancestors[1];
+    let leaf=rect("path-leaf");
+    println!("path inspector={:?} parents={:?} needed={needed:?} leaf={:?}",pane.size.width,
+        ancestors.iter().map(|r|r.size.width).collect::<Vec<_>>(),leaf.size.width);
+    assert!(middle.size.width+px(1.)>=needed,"parent collapsed into another bare ellipsis");
+    assert!(ancestors[2].right()<leaf.left() && leaf.right()+px(20.)<=rect("path-strip").right());
+    press_at(win,cx,MouseButton::Left,middle.center());
+    assert_eq!(entity.read(cx).pane_path(side),parent);
+    entity.update(cx,|ui,cx| {
+        ui.show_inspector=false;
+        ui.motion.layout.inspector_width=width;
+        ui.pane_measured_widths.remove(&side);
+        ui.navigate_side(side,&initial,None,cx);
     });
     draw(win,cx);
 }
