@@ -25,6 +25,7 @@ pub(super) fn check_pane_chrome(cx:&mut App) {
             cx.update_window(handle.into(),|_,win,cx| {
                 check_disclosures(win,cx,&entity);
                 check_name_header(win,cx,&entity);
+                check_navigation_buttons(win,cx,&entity);
                 check_path_strip(win,cx,&entity);
                 let first = entity.read(cx).active_side();
                 let single = entity.read(cx).pane_chrome(first);
@@ -219,4 +220,35 @@ fn check_compact_path(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
     assert_eq!(entity.read(cx).address_editing,Some(side));
     send_key(win,cx,"escape");
     entity.update(cx,|ui,cx|ui.navigate_side(side,&initial,None,cx));
+}
+
+/// Exercise the arrows at their real centres. Pending requests are backed
+/// only by the local fixture; no UNC connection or network timeout needed.
+fn check_navigation_buttons(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
+    draw(win,cx);
+    let bar = rect("focused-nav");
+    let press = |i:usize,win:&mut Window,cx:&mut App| {
+        let pos = gpui::point(bar.left()+px(23.+34.*i as f32),bar.center().y);
+        press_at(win,cx,MouseButton::Left,pos);
+        assert_eq!(rect("focused-nav"),bar);
+    };
+    let side = entity.read(cx).active_side();
+    let from = entity.read(cx).pane_path(side);
+    let pane = entity.read(cx).browser.active_pane();
+    assert!(!pane.can_go_back() && !pane.can_go_forward());
+    for index in 0..=1 {
+        entity.update(cx,|ui,cx| assert!(ui.open_network_location(from.clone(),cx)));
+        press(index,win,cx);
+        entity.update(cx,|ui,cx| ui.go_back(index==1,cx)); // Same command from the keyboard.
+        assert_eq!(entity.read(cx).pane_path(side),from);
+        entity.update(cx,|ui,_| assert!(ui.network.cancel_open(), "disabled arrow cancelled pending visit"));
+    }
+    press(2,win,cx);
+    assert_eq!(entity.read(cx).pane_path(side),from.parent().unwrap());
+    press(0,win,cx);
+    assert_eq!(entity.read(cx).pane_path(side),from);
+    press(1,win,cx);
+    assert_eq!(entity.read(cx).pane_path(side),from.parent().unwrap());
+    press(0,win,cx);
+    assert_eq!(entity.read(cx).pane_path(side),from);
 }

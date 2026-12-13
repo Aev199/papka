@@ -265,7 +265,7 @@ pub(crate) fn icon_button(
     enabled: bool,
 ) -> Stateful<Div> {
     let id=id.into();
-    let color = if !enabled { TEXT_DIM } else if active { ACCENT } else { TEXT_MUTED };
+    let color = if !enabled { ICON_DISABLED } else if active { ACCENT } else { TEXT_MUTED };
     div().id(id.clone()).relative().overflow_hidden().flex_none().size(px(ui::TOOLBAR_BUTTON_SIZE)).rounded(px(ui::CONTROL_RADIUS)).flex().items_center().justify_center()
         .when(active, |this| this.bg(rgb(ACCENT_SOFT)))
         .when(enabled, |this| this.cursor_pointer().on_hover(|_,window,_|window.refresh())
@@ -1375,11 +1375,17 @@ impl Explorer {
             if side == self.active_side() { "focused-nav" } else { "other-nav" }));
         bar.bg(gpui::rgb(self.pane_chrome(side).header)).border_b_1().border_color(rgb(BORDER))
             .child(icon_button("back", "fm/arrow-left.svg", "Назад (Alt+←)", false, can_back)
-                .on_click(cx.listener(move |this, _, window, cx| {this.focus_group(side,cx);this.go_back(false,cx);window.focus(&this.focus_handle,cx);})))
+                .when(can_back, |button| button.on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus_group(side,cx); this.go_back(false,cx); window.focus(&this.focus_handle,cx);
+                }))))
             .child(icon_button("forward", "fm/arrow-right.svg", "Вперёд (Alt+→)", false, can_forward)
-                .on_click(cx.listener(move |this, _, window, cx| {this.focus_group(side,cx);this.go_back(true,cx);window.focus(&this.focus_handle,cx);})))
+                .when(can_forward, |button| button.on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus_group(side,cx); this.go_back(true,cx); window.focus(&this.focus_handle,cx);
+                }))))
             .child(icon_button("up", "fm/arrow-up.svg", "Вверх (Backspace)", false, can_up)
-                .on_click(cx.listener(move |this, _, window, cx| {this.focus_group(side,cx);this.go_up(cx);window.focus(&this.focus_handle,cx);})))
+                .when(can_up, |button| button.on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus_group(side,cx); this.go_up(cx); window.focus(&this.focus_handle,cx);
+                }))))
             .child(div().w_2())
             .child(self.breadcrumbs(side,cx))
             .child(icon_button("favorite-current","fm/star.svg",

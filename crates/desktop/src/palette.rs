@@ -27,6 +27,8 @@ pub const ACTIVE_PANE: u32 = 0x34497A;
 pub const TEXT: u32 = 0xDEDEE2;
 pub const TEXT_MUTED: u32 = 0x9C9CA3;
 pub const TEXT_DIM: u32 = 0x8D8D94;
+/// Unavailable commands only. Do not dim readable captions or metadata.
+pub const ICON_DISABLED: u32 = 0x606066;
 
 pub const FOLDER: u32 = 0xE6B54A;
 pub const DANGER: u32 = 0xEF6F7A;
@@ -145,6 +147,7 @@ pub fn resolve(light: bool, color: u32) -> u32 {
             TEXT => 0x202631,
             TEXT_MUTED => 0x505B6D,
             TEXT_DIM => 0x626D80,
+            ICON_DISABLED => 0x989FAE,
             FOLDER => 0xB9831B,
             DANGER => 0xBD3343,
             DANGER_SOFT => 0xFCE8EB,
@@ -180,12 +183,27 @@ mod tests {
         };
         0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
     }
+    fn contrast(a:u32,b:u32) -> f64 {
+        let (x,y) = (luminance(a),luminance(b));
+        (x.max(y)+0.05)/(x.min(y)+0.05)
+    }
+    #[test]
+    fn unavailable_arrows_are_visible_but_not_mistaken_for_enabled_commands() {
+        for light in [false,true] {
+            let disabled = resolve(light,ICON_DISABLED);
+            let enabled = resolve(light,TEXT_MUTED);
+            assert!(contrast(enabled,disabled) >= 2.);
+            for scheme in 0..ACCENT_SCHEMES.len() {
+                for (split,active) in [(false,true),(true,false),(true,true)] {
+                    let bar = pane_chrome(light,scheme,split,active).header;
+                    assert!(contrast(enabled,bar) >= 4.5);
+                    assert!((2.0..3.2).contains(&contrast(disabled,bar)));
+                }
+            }
+        }
+    }
     #[test]
     fn active_pane_is_identifiable_without_recolouring_a_single_window() {
-        let contrast = |a,b| {
-            let (x,y) = (luminance(a),luminance(b));
-            (x.max(y)+0.05)/(x.min(y)+0.05)
-        };
         for light in [false,true] {
             for (scheme,choice) in ACCENT_SCHEMES.iter().enumerate() {
                 let single = pane_chrome(light,scheme,false,true);

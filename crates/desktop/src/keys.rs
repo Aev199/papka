@@ -839,14 +839,16 @@ impl Explorer {
     }
 
     pub(crate) fn go_back(&mut self, forward: bool, cx: &mut Context<Self>) {
-        self.network.invalidate_open();
         let side = self.active_side();
         let before = self.pane_path(side);
         self.remember_navigation_view();
-        self.history_column_offset.remove(&side);
         let pane = self.browser.active_mut().active_mut();
         let moved = if forward { pane.forward() } else { pane.back() };
         if moved {
+            // An empty history shortcut is not a new visit. Only an
+            // actual transition supersedes a pending destination.
+            self.network.invalidate_open();
+            self.history_column_offset.remove(&side);
             self.selected = None; self.marked.clear(); self.anchor = None;
             self.marquee = None;
             self.select_first_when_loaded = false;
