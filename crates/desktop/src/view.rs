@@ -1558,14 +1558,24 @@ impl Explorer {
         for (index, name) in self.workspace_names.iter().enumerate() {
             let open_name = name.clone();
             let delete_name = name.clone();
+            let owner = self.browser.project_group(name);
+            let focused = owner == Some(self.active_side());
+            let hint = if focused { "Текущий проект" }
+                else if owner.is_some() { "Перейти к открытой панели проекта" }
+                else { "Открыть проект" };
             let row = sidebar_row_style(div().id(SharedString::from(format!("workspace-{name}")))
                 .group("workspace").mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(),
-                self.browser.project_group(name).is_some());
+                focused);
             #[cfg(all(test, target_os = "linux"))]
-            let row = row.child(crate::layout_smoke::probe("workspace-row"));
+            let row = row.child(crate::layout_smoke::probe("workspace-row"))
+                .when(focused, |row| row.child(crate::layout_smoke::probe("focused-project")));
             body = body.child(
-                row.child(icon("fm/sidebar-project.svg", if self.browser.project_group(name).is_some() { ACCENT } else { TEXT_MUTED }))
-                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                // An accent icon means open somewhere; only the active pane
+                // owns the selection rail. Keep the delete target separate.
+                row.child(icon("fm/sidebar-project.svg", if owner.is_some() { ACCENT } else { TEXT_MUTED }))
+                    .child(div().id(hint).flex_1().min_w_0().truncate().child(name.clone())
+                        .tooltip({ let name = name.clone(); move |window,cx|
+                            Tooltip::new(format!("{hint} «{name}»")).build(window,cx) }))
                     .child(div().id(("workspace-delete", index)).size(px(20.)).rounded_sm().flex()
                         .items_center().justify_center().invisible().group_hover("workspace", |style| style.visible())
                         .hover(|style| style.bg(rgb(PRESSED)))

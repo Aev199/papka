@@ -68,6 +68,7 @@ pub(super) fn check_pane_chrome(cx:&mut App) {
                     check_compact_path(win,cx,&entity);
                     check_empty_list(win,cx,&entity);
                     check_pane_zoom(win,cx,&entity);
+                    check_project_focus(win,cx,&entity);
                     let hot = entity.read(cx).pane_chrome(entity.read(cx).active_side());
                     println!("chrome width={width} light={light} panes={count} nav={shape:?} fill={:06x} frame={:06x}",hot.header,hot.frame);
                 }
@@ -378,4 +379,36 @@ fn check_sidebar_homonyms(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) 
         ui.favorites=favorites;
         ui.recent=recent;
     });
+}
+
+fn check_project_focus(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
+    let side = entity.read(cx).active_side();
+    let peer = entity.read(cx).browser.leaves().into_iter().find(|g|*g!=side).unwrap();
+    let names = ["Ограждение котлована жилого комплекса · Этап I",
+        "Ограждение котлована жилого комплекса · Этап II","Проект в архиве"].map(str::to_owned);
+    let original = entity.update(cx,|ui,cx| {
+        let saved = std::mem::replace(&mut ui.workspace_names,names.to_vec());
+        ui.browser.start_project(side,&names[0]).unwrap();
+        ui.browser.start_project(peer,&names[1]).unwrap();
+        cx.notify();
+        saved
+    });
+    draw(win,cx);
+    let rows = RECTS.with_borrow(|r|r["workspace-row"].clone());
+    assert_eq!(rows.len(),3);
+    for (index,group) in [(0,side),(1,peer),(0,side)] {
+        if entity.read(cx).active_side()!=group {
+            press_at(win,cx,MouseButton::Left,rows[index].center());
+        }
+        assert_eq!(entity.read(cx).active_side(),group);
+        assert_eq!(RECTS.with_borrow(|r|r["focused-project"].clone()),[rows[index]]);
+        assert_eq!(RECTS.with_borrow(|r|r["workspace-row"].clone()),rows);
+    }
+    entity.update(cx,|ui,cx| {
+        ui.browser.close_project(side).unwrap();
+        ui.browser.close_project(peer).unwrap();
+        ui.workspace_names = original;
+        cx.notify();
+    });
+    draw(win,cx);
 }
