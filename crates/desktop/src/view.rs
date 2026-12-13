@@ -2650,8 +2650,7 @@ impl Explorer {
                         .when(entry.hidden, |svg| svg.opacity(0.55)).into_any_element(),
                 }));
         tile = if renaming {
-            tile.child(div().w_full().h(px(24.)).flex().items_center().text_color(rgb(TEXT))
-                .child(Input::new(&self.rename_input).readonly(self.rename_pending()).xsmall().h(px(22.)).w_full().text_size(px(ui::SECONDARY_TEXT))))
+            tile.child(self.rename_field(div().w_full().h(px(24.)),22.,ui::SECONDARY_TEXT))
         } else {
             // The work label, as a dot before the name.
             let label = self.label_of(&path).map(|label| div().size(px(8.)).flex_none().rounded_full().bg(gpui::rgb(crate::labels::color(label))));
@@ -2814,8 +2813,7 @@ impl Explorer {
         // F2 edits the name in place; Enter applies, Esc or a click elsewhere cancels.
         row = if self.renaming.is_some() && side == self.active_side() && self.selected.as_ref() == Some(&path) {
             // A compact field that fits the 24 px row and starts where the name does.
-            row.child(name_cell().h(px(row_height())).flex().items_center().ml(px(-5.)).mr(px(5.)).text_color(rgb(TEXT))
-                .child(Input::new(&self.rename_input).readonly(self.rename_pending()).xsmall().h(px(20.)).w_full().text_size(px(ui::BODY_TEXT))))
+            row.child(self.rename_field(name_cell().h(px(row_height())).ml(px(-5.)).mr(px(5.)),20.,ui::BODY_TEXT))
         } else {
             let badge = |text: String| div().flex_none().px_1p5().rounded_sm().text_size(px(ui::CAPTION_TEXT))
                 .bg(rgb(crate::palette::mix(themed(ACCENT_SOFT), themed(BORDER), ink))).text_color(rgb(themed(TEXT_MUTED)))
@@ -3465,6 +3463,17 @@ impl Explorer {
 
     // -------------------------------------------------------- status bar
 
+    // The error marker overlays the existing row. Don't resize the field,
+    // move the caret, cover the name or introduce another clickable button.
+    fn rename_field(&self, frame: Div, height: f32, size: f32) -> Div {
+        frame.relative().flex().items_center().text_color(rgb(TEXT))
+            .child(Input::new(&self.rename_input).readonly(self.rename_pending()).xsmall()
+                .h(px(height)).w_full().text_size(px(size)))
+            .when(self.renaming.as_ref().is_some_and(|edit|edit.issue.is_some()),|field|
+                field.child(chrome_control("rename-warning").absolute().left(px(4.)).right(px(4.)).bottom_0()
+                    .h(px(2.)).rounded_sm().bg(rgb(DANGER))))
+    }
+
     fn status_bar(&mut self, width: f32, edge_moving: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let layout = ui::status_layout(width);
         let (kind_caption, label_caption) = layout.filter_captions(self.transfers.copying);
@@ -3482,7 +3491,8 @@ impl Explorer {
             self.dirs.cache.get(&current).and_then(|listing| self.marked.file_bytes(listing)).map(format_size)
         } else { None };
         let counts = status_count(count, if multi {marked} else {0}, width, bytes.as_deref());
-        let selection = if card { None } else if multi { bytes } else { self.selected.clone().and_then(|selected| {
+        let rename_issue = self.renaming.as_ref().and_then(|edit|edit.issue.as_ref()) == Some(&self.status);
+        let selection = if card || rename_issue { None } else if multi { bytes } else { self.selected.clone().and_then(|selected| {
             let folder = selected.parent()?.to_path_buf();
             let (listing, _) = self.folder_view(self.browser.active, &folder)?;
             crate::keys::entry_at(&listing, &selected).map(|entry| {
@@ -3586,7 +3596,7 @@ impl Explorer {
                 .tooltip(move|window,cx|Tooltip::new(text.clone()).build(window,cx))))
             .child({
                 let (caption,status)=crate::messages::status_labels(&self.status);
-                chrome_control("status-message").flex_1().min_w_0().truncate().text_color(rgb(TEXT_DIM))
+                chrome_control("status-message").flex_1().min_w_0().truncate().text_color(rgb(if rename_issue { DANGER } else { TEXT_DIM }))
                     .child(caption).tooltip(move|window,cx|Tooltip::new(status.clone()).build(window,cx))
             });
 

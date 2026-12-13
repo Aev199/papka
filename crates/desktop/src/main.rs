@@ -358,6 +358,7 @@ struct InlineRename {
     tab: u64,
     source: browser::Entry,
     submitted: bool,
+    issue: Option<String>,
 }
 
 struct Explorer {
@@ -623,6 +624,12 @@ impl Explorer {
         let rename_subscription = cx.subscribe_in(&rename_input, window, |this, _, event: &InputEvent, window, cx| {
             match event {
                 InputEvent::PressEnter { .. } if this.renaming.is_some() => this.commit_rename(window,cx),
+                InputEvent::Change => {
+                    if let Some(issue) = this.renaming.as_mut().and_then(|edit|edit.issue.take()) {
+                        if this.status == issue { this.status.clear(); }
+                        cx.notify();
+                    }
+                }
                 // Clicking elsewhere ends in-place renaming without changes.
                 InputEvent::Blur if window.is_window_active() && this.renaming.is_some() => {
                     this.renaming = None;
@@ -1874,10 +1881,15 @@ impl Explorer {
                 None => input.select_all(window, cx),
             }
         });
-        self.renaming = Some(InlineRename { tab:self.browser.active_tab().id(), source, submitted:false });
+        self.renaming = Some(InlineRename { tab:self.browser.active_tab().id(), source, submitted:false, issue:None });
         let focus = self.rename_input.focus_handle(cx);
         window.focus(&focus, cx);
         cx.notify();
+    }
+
+    fn show_rename_issue(&mut self, message: &str) {
+        self.status = messages::localize(message);
+        if let Some(edit) = &mut self.renaming { edit.issue = Some(self.status.clone()); }
     }
 
     fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1904,19 +1916,19 @@ impl Explorer {
         }
         let name = name.trim();
         if let Err(error) = filemanager_core::operations::validate_leaf_name(name) {
-            self.status = messages::localize(&error.to_string());
+            self.show_rename_issue(&error.to_string());
             cx.notify();
             return;
         }
         let dest = source.with_file_name(name);
         let Some(audit) = self.operation_journal.as_ref().cloned() else {
-            self.status = "Операция отклонена: журнал SQLite недоступен".into();
+            self.show_rename_issue("Операция отклонена: журнал SQLite недоступен");
             cx.notify();
             return;
         };
         self.transfers.busy = true;
         self.status = "Переименование…".into();
-        if let Some(edit) = &mut self.renaming { edit.submitted = true; }
+        if let Some(edit) = &mut self.renaming { edit.submitted = true; edit.issue = None; }
         cx.notify();
         let task = cx.background_spawn(async move {
             // Includes metadata and canonicalization; the source may be on SMB.
@@ -1970,7 +1982,13 @@ impl Explorer {
                         this.push_undo(vec![receipt], label);
                     }
                     Err(error) => {
-                        this.status = messages::localize(&format!("Переименование «{}» отклонено: {error}",browser::display_name(&source)));
+                        if pending {
+                            // The name is already in the editor. Lead with
+                            // the reason, not a clipped copy of the path.
+                            this.show_rename_issue(&error.to_string());
+                        } else {
+                            this.status = messages::localize(&format!("Переименование «{}» отклонено: {error}",browser::display_name(&source)));
+                        }
                         this.motion.flash_as(motion::Flash::Failed, [source]);
                     }
                 }

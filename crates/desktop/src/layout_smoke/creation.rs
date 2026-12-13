@@ -126,6 +126,8 @@ async fn check_rename(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindowHandle, en
         }).unwrap();
         for text in ["bad/name","CON.txt","Занято.txt","Пояснение.txt"] {
             cx.update_window(handle,|_,win,cx| {
+                draw(win,cx);
+                assert!(RECTS.with_borrow(|r|!r.contains_key("rename-warning")),"a corrected name kept a stale error marker");
                 input.update(cx,|edit,cx| edit.replace_all(text.to_owned(),win,cx));
                 send_key(win,cx,"enter");
             }).unwrap();
@@ -146,8 +148,22 @@ async fn check_rename(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindowHandle, en
                     assert_eq!(input.read(cx).value().as_ref(),text);
                     let expected = match text { "bad/name"=>"Недопустимое", "CON.txt"=>"Зарезервированное", _=>"уже существует" };
                     assert!(ui.status.contains(expected),"{}",ui.status);
+                    assert!(RECTS.with_borrow(|r|r.contains_key("rename-warning")),"{view}: no error at the F2 field");
+                    let warning=rect("rename-warning");
+                    assert_eq!(warning.size.height,px(2.));
+                    assert!(warning.size.width>px(20.));
+                    let notice=rect("status-message");
+                    assert!(warning.bottom()<=notice.top());
+                    assert!(RECTS.with_borrow(|r|!r.contains_key("status-selection")),"the old file name is taking space from the error");
+                    let message=ui.status.clone();
+                    let run=gpui::TextRun {len:message.len(),font:win.text_style().font(),color:gpui::black(),
+                        background_color:None,underline:None,strikethrough:None,letter_spacing:None};
+                    let needed=win.text_system().shape_line(message.into(),px(ui_tokens::SECONDARY_TEXT),&[run],None).width;
+                    println!("F2 issue {view}: field={:?} available={:?} needed={needed:?}",warning.size,notice.size.width);
+                    assert!(needed<=notice.size.width+px(1.),"error did not fit");
                     send_key(win,cx,"ctrl-t");
                     assert_eq!(entity.read(cx).browser.tab_count(),1);
+                    assert!(win.dispatch_keystroke(gpui::Keystroke::parse("x").unwrap(),cx));
                 }
             }).unwrap();
         }
