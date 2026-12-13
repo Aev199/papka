@@ -1984,6 +1984,8 @@ impl Explorer {
         let spec = self.sort_for(side);
         let header = |id: &'static str, label: &'static str, key: SortKey, cx: &mut Context<Self>| {
             let active = spec.key == key && !self.manual_orders.enabled(&self.pane_path(side));
+            #[cfg(all(test, target_os = "linux"))]
+            let label = div().relative().child(crate::layout_smoke::probe(id)).child(label);
             div().id(id).h_full().px_2().flex().items_center().gap_1().cursor_pointer()
                 .text_color(rgb(if active { TEXT } else { TEXT_DIM }))
                 .hover(|style| style.text_color(rgb(TEXT)))
@@ -1999,6 +2001,11 @@ impl Explorer {
                 }))
         };
         let widths = self.list_widths_for(side);
+        // Align the title with names, not icons. As the user narrows
+        // the column, yield the inset before clipping the title and arrow.
+        let space = (widths[0] - crate::layout::LIST_MIN).max(0.);
+        let right = space.min(LIST_GAP);
+        let left = (space - right).min(LIST_ICON);
         let cell = |index: usize, cell: Stateful<Div>| cell.w(px(widths[index])).flex_none().overflow_hidden();
         let dividers = crate::layout::list_dividers(&widths);
         let grip = crate::layout::LIST_GRIP;
@@ -2025,7 +2032,7 @@ impl Explorer {
         }).collect::<Vec<_>>();
         div().relative().h(px(28.)).flex_none().flex().items_center().gap(px(LIST_GAP)).pl(px(LIST_LEFT))
             .border_b_1().border_color(rgb(BORDER)).text_size(px(ui::SECONDARY_TEXT)).bg(rgb(SURFACE))
-            .child(cell(0, header("sort-name", "Имя", SortKey::Name, cx)))
+            .child(cell(0, header("sort-name", "Имя", SortKey::Name, cx).pl(px(left)).pr(px(right))))
             .child(cell(1, header("sort-modified", "Изменён", SortKey::Modified, cx)))
             .child(cell(2, header("sort-kind", "Тип", SortKey::Kind, cx)))
             .child(cell(3, header("sort-size", "Размер", SortKey::Size, cx).justify_end()))
@@ -2048,6 +2055,7 @@ impl Explorer {
         let title = ["Имя", "Изменён", "Тип", "Размер"][index];
         // The title's own padding and the sort arrow.
         let mut widest = measure(title.to_string(), 12.) + 20.;
+        if index == 0 { widest += LIST_ICON - LIST_GAP; }
         for &position in indices.iter().take(5000) {
             let entry = &listing.entries[position];
             let width = match index {
@@ -2630,6 +2638,8 @@ impl Explorer {
                     });
                 }
             }
+            #[cfg(all(test, target_os = "linux"))]
+            if list_mode { label = label.relative().child(crate::layout_smoke::probe("list-entry-name")); }
             let name = name_cell().flex().items_center().gap_1p5().child(label);
             let name = match &stack {
                 Some(Stacked::Head { key, label, others, expanded }) => {

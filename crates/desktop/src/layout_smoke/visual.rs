@@ -24,6 +24,7 @@ pub(super) fn check_pane_chrome(cx:&mut App) {
             let entity = explorer.unwrap();
             cx.update_window(handle.into(),|_,win,cx| {
                 check_disclosures(win,cx,&entity);
+                check_name_header(win,cx,&entity);
                 let first = entity.read(cx).active_side();
                 let single = entity.read(cx).pane_chrome(first);
                 assert_eq!(single.header,theme::themed(theme::SURFACE));
@@ -104,4 +105,56 @@ pub(super) fn check_status_divider(width:usize) {
     assert_eq!(line.size,size(px(1.),px(12.)));
     assert_eq!(line.left()-count.right(),selected.left()-line.right());
     assert!(f32::from(line.center().y - count.center().y).abs() <= 1.);
+}
+
+/// Compare the text origins, not the left edges of the interactive cells.
+fn check_name_header(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
+    use filemanager_core::sort::SortKey;
+    let side = entity.update(cx,|ui,cx| {
+        let side = ui.active_side();
+        let folder = ui.pane_path(side);
+        ui.dirs.cache.insert(folder.clone(), Arc::new(browser::scan_directory(&folder,100).unwrap()));
+        ui.set_view(false,false,cx);
+        side
+    });
+    let widths = entity.read(cx).list_widths_for(side);
+    for width in [260., 108., crate::layout::LIST_MIN] {
+        entity.update(cx, |ui,_| {
+            let mut test = widths;
+            test[0] = width;
+            ui.pane_list_widths.insert(side, test);
+        });
+        draw(win,cx);
+        let heading = rect("sort-name");
+        let first = rect("list-entry-name");
+        println!("list width={width} title={:?} text={:?}",heading.left(),first.left());
+        if width >= 108. {
+            assert_eq!(heading.left(),first.left());
+        } else {
+            assert!(heading.left()<first.left(), "keep room for the sort arrow");
+        }
+        assert_eq!(rect("sort-modified").left(),first.left()+px(width-8.));
+        let sort = entity.read(cx).sort_for(side);
+        click("sort-name",win,cx);
+        assert_eq!(entity.read(cx).sort_for(side),sort.toggled(SortKey::Name));
+        assert_eq!(rect("sort-name").left(),heading.left());
+        assert_eq!(rect("list-entry-name").left(),first.left());
+    }
+    // The right-edge grip stays at the same coordinate. Double-clicking
+    // from the minimum width must fit names, not sort again or resize dates.
+    let position = gpui::point(rect("sort-modified").left()-px(12.),rect("sort-name").center().y);
+    let sort = entity.read(cx).sort_for(side);
+    win.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+        button:MouseButton::Left, position, click_count:2, ..Default::default()
+    }),cx);
+    win.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+        button:MouseButton::Left, position, click_count:2, ..Default::default()
+    }),cx);
+    draw(win,cx);
+    let fitted = entity.read(cx).list_widths_for(side);
+    assert!(fitted[0] > 108.);
+    assert_eq!(fitted[1..],widths[1..]);
+    assert_eq!(entity.read(cx).sort_for(side),sort);
+    assert_eq!(rect("sort-name").left(), rect("list-entry-name").left());
+    entity.update(cx,|ui,_| { ui.pane_list_widths.insert(side,widths); });
 }
