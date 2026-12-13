@@ -66,6 +66,7 @@ pub(super) fn check_pane_chrome(cx:&mut App) {
                     }
                     check_compact_path(win,cx,&entity);
                     check_empty_list(win,cx,&entity);
+                    check_pane_zoom(win,cx,&entity);
                     let hot = entity.read(cx).pane_chrome(entity.read(cx).active_side());
                     println!("chrome width={width} light={light} panes={count} nav={shape:?} fill={:06x} frame={:06x}",hot.header,hot.frame);
                 }
@@ -290,4 +291,41 @@ fn check_empty_list(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
     });
     scroll.set_offset(Default::default());
     draw(win,cx);
+}
+
+fn check_pane_zoom(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
+    let side = entity.read(cx).active_side();
+    let groups = entity.read(cx).browser.leaves();
+    let phase = entity.update(cx,|ui,cx|{
+        let folder = ui.pane_path(side);
+        let (listing,order) = ui.folder_view(side,&folder).unwrap();
+        let file = listing.entries[order[0]].path.clone();
+        ui.click_entry(side,&folder,file,Default::default(),cx);
+        win.focus(&ui.focus_handle,cx);
+        // Exercise the narrow title with the existing update indicator present.
+        let phase = ui.updates.phase.clone();
+        if groups.len() == 4 { ui.updates.phase = crate::updates::Phase::RolledBack; }
+        phase
+    });
+    draw(win,cx);
+    let files = entity.read(cx).selection();
+    assert_eq!(files.len(),1);
+    let drag = rect("title-drag");
+    assert!(!RECTS.with_borrow(|r|r.contains_key("restore-layout")));
+    send_key(win,cx,"f11");
+    assert_eq!(entity.read(cx).expanded_pane,Some(side));
+    let control = rect("restore-layout");
+    let reduced = rect("title-drag");
+    println!("zoom panes={} action={:?} drag={:?}",groups.len(),control.size,reduced.size.width);
+    assert!(reduced.right()<=control.left() && reduced.size.width>=px(100.));
+    assert!(control.right()<win.viewport_size().width && control.bottom()<=drag.bottom());
+    click("restore-layout",win,cx);
+    let ui = entity.read(cx);
+    assert!(ui.expanded_pane.is_none());
+    assert_eq!(ui.active_side(),side);
+    assert_eq!(ui.browser.leaves(),groups);
+    assert_eq!(ui.selection(),files);
+    assert_eq!(rect("title-drag"),drag);
+    assert!(!RECTS.with_borrow(|r|r.contains_key("restore-layout")));
+    entity.update(cx,|ui,_|ui.updates.phase=phase);
 }

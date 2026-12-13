@@ -1169,11 +1169,25 @@ impl Explorer {
             .when(cfg!(target_os="macos") && !self.show_sidebar, |bar|bar.pl(px(80.)))
             .when(!self.show_sidebar, |bar|bar.child(icon_button("toggle-sidebar","fm/panel-left.svg","Боковая панель (Ctrl+B)",false,true)
                 .on_click(cx.listener(|this,_,_,cx| {this.show_sidebar=true;cx.notify();}))))
-            .child(div().flex_1().min_w_0().h_full().px_3().flex().items_center()
+            .child(chrome_control("title-drag").relative().flex_1().min_w_0().h_full().px_3().flex().items_center()
                 .window_control_area(gpui::WindowControlArea::Drag)
                 .on_mouse_down(MouseButton::Left,|_,window,_| {if cfg!(any(target_os="linux",target_os="macos")) {window.start_window_move();}})
             )
             .children(self.update_badge(cx))
+            // A temporarily maximized pane otherwise looks like a
+            // one-pane workspace. Keep the regular layout menu in place.
+            .when(self.expanded_pane.is_some() && self.layout_enabled(CommandId::ExpandPane), |bar| bar.child(
+                chrome_control("restore-layout").relative().flex_none().h(px(ui::STATUS_BUTTON_SIZE))
+                    .mr_1().px_2().flex().items_center().gap_2().rounded(px(ui::CONTROL_RADIUS))
+                    .cursor_pointer().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT))
+                    .hover(|style| style.bg(rgb(HOVER))).active(|style| style.bg(rgb(PRESSED)))
+                    .child("Все панели")
+                    .child(div().px_1().border_1().border_color(rgb(BORDER_STRONG)).rounded_sm()
+                        .text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_MUTED)).child("F11"))
+                    .tooltip(|window,cx| Tooltip::new("Вернуть раскладку (F11)").build(window,cx))
+                    .on_click(cx.listener(|this,_,window,cx| {
+                        if this.expanded_pane.is_some() { this.layout_command(CommandId::ExpandPane,window,cx); }
+                    }))))
             .child(icon_button("workspace-layout", "fm/workspace.svg", "Панели и раскладка", self.expanded_pane.is_some(), true)
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| {
                     this.open_menu(event.position, MenuTarget::WorkspaceLayout, cx);
