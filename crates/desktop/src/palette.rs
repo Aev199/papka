@@ -118,9 +118,21 @@ pub fn pane_chrome(light: bool, scheme: usize, split: bool, active: bool) -> Pan
     // Start from the adjacent pane, not white: a light accent mixed
     // into white used to produce almost exactly the inactive grey.
     let accent = resolve_with(light,scheme,ACCENT);
+    let header = if light {
+        mix(resolve(true,PANEL),accent,0.09)
+    } else {
+        // A fixed percentage makes blue too dark and teal too bright.
+        // Lift the tab and address strip by the same luma step for every
+        // dark accent. Tests check the resulting contrast in linear light.
+        let luma = |rgb: u32| 0.2126 * ((rgb >> 16) & 255) as f32
+            + 0.7152 * ((rgb >> 8) & 255) as f32
+            + 0.0722 * (rgb & 255) as f32;
+        const LIFT: f32 = 18.5;
+        mix(SURFACE,accent,LIFT / (luma(accent) - luma(SURFACE)).max(LIFT))
+    };
     PaneChrome {
-        header: mix(resolve(light,PANEL),accent,if light { 0.09 } else { 0.12 }),
-        frame: mix(resolve_with(light,scheme,ACTIVE_PANE),accent,if light { 0.85 } else { 0.55 }),
+        header,
+        frame: mix(resolve_with(light,scheme,ACTIVE_PANE),accent,0.85),
     }
 }
 
@@ -227,6 +239,14 @@ mod tests {
                 // A gentle tint, not a second selection. The edge carries
                 // the stronger signal, including next to the tinted header.
                 let tint = contrast(active.header,other.header);
+                if !light {
+                    let edge = contrast(active.header,active.frame);
+                    assert!(tint >= 1.26, "{} dark header tint={tint:.3}",choice.key);
+                    assert!(edge >= 3.9, "{} dark frame={edge:.3}",choice.key);
+                    assert!(contrast(active.header,TEXT_MUTED) >= 5.2);
+                } else if scheme == 0 {
+                    assert_eq!((active.header,active.frame),(0xe1e7f5,0x3a6acb));
+                }
                 assert!((1.10..1.30).contains(&tint),"{} light={light} tint={tint:.3}",choice.key);
                 for surface in [active.header,single.header,other.header] {
                     assert!(contrast(active.frame,surface)>=3.0,"{} light={light} frame",choice.key);
