@@ -3120,29 +3120,32 @@ impl Explorer {
                 panel = panel.child(div().text_color(rgb(TEXT_DIM)).child("Записей пока нет."));
             }
             for entry in &self.operation_alerts {
-                panel = panel.child(
-                    div().p_2().rounded(px(ui::CONTROL_RADIUS)).bg(rgb(RAISED)).flex().flex_col().gap_1().text_size(px(ui::SECONDARY_TEXT))
-                        .child(format!("#{} · {} · {}", entry.id, entry.action, entry.status))
-                        .child(match entry.phase.as_deref() {
-                            Some("move_copying") => "Этап: создание копии",
-                            Some("move_verifying_copy") => "Этап: проверка копии",
-                            Some("move_recycling_source") => "Этап: перенос исходника в Корзину",
-                            Some("undo_restoring_source") => "Этап: восстановление исходника",
-                            Some("undo_recycling_copy") => "Этап: перенос копии в Корзину",
-                            Some("replace_recycling_old") => "Этап: прежний файл в Корзину",
-                            Some("replace_incoming") => "Этап: создание нового файла",
-                            Some("replace_verifying_copy") => "Этап: проверка новой копии",
-                            Some("undo_replacement_incoming") => "Этап: отмена нового действия",
-                            Some("undo_replacement_restore_old") => "Этап: восстановление прежнего файла",
-                            _ => "Этап не указан",
-                        })
-                        .child(entry.error.clone().unwrap_or_default())
-                        .child(entry.recovery.clone().unwrap_or_default())
-                        .child(div().text_color(rgb(TEXT_MUTED)).child(format!("Откуда: {}", entry.source.display())))
-                        .child(div().text_color(rgb(TEXT_MUTED)).child(format!("Куда: {}",
-                            entry.destination.as_ref().map(|p| p.display().to_string())
-                                .unwrap_or_else(|| "Корзина".into()))))
-                );
+                let (title,destination) = crate::messages::operation_labels(entry);
+                let problem = matches!(entry.status.as_str(),"failed"|"interrupted");
+                let row = div().p_2().rounded(px(ui::CONTROL_RADIUS)).bg(rgb(RAISED))
+                    .flex().flex_col().flex_none().gap_1().text_size(px(ui::SECONDARY_TEXT))
+                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(if problem { DANGER } else { TEXT })).child(title))
+                    .children(match entry.phase.as_deref() {
+                        Some("move_copying") => Some("Этап: создание копии"),
+                        Some("move_verifying_copy") => Some("Этап: проверка копии"),
+                        Some("move_recycling_source") => Some("Этап: перенос исходника в Корзину"),
+                        Some("undo_restoring_source") => Some("Этап: восстановление исходника"),
+                        Some("undo_recycling_copy") => Some("Этап: перенос копии в Корзину"),
+                        Some("replace_recycling_old") => Some("Этап: прежний файл в Корзину"),
+                        Some("replace_incoming") => Some("Этап: создание нового файла"),
+                        Some("replace_verifying_copy") => Some("Этап: проверка новой копии"),
+                        Some("undo_replacement_incoming") => Some("Этап: отмена нового действия"),
+                        Some("undo_replacement_restore_old") => Some("Этап: восстановление прежнего файла"),
+                        other => other,
+                    }.map(str::to_owned))
+                    .children(entry.error.as_ref().filter(|text|entry.recovery.as_ref()!=Some(text)).cloned())
+                    .children(entry.recovery.clone())
+                    .child(div().text_color(rgb(TEXT_MUTED)).child(format!("Откуда: {}",entry.source.display())))
+                    .children(destination.map(|text|div().text_color(rgb(TEXT_MUTED)).child(text)));
+                #[cfg(all(test, target_os = "linux"))]
+                let row = row.relative().child(crate::layout_smoke::probe("review-entry"));
+                panel = panel.child(row);
             }
             return panel.into_any_element();
         }

@@ -83,6 +83,37 @@ pub fn bulk_rename_error(message: &str) -> String {
     }.into()
 }
 
+/// A missing destination is normal for permanent deletion, recycling and
+/// several Undo actions. Never infer a Recycle Bin route from a null path.
+pub fn operation_labels(entry: &crate::InterruptedAction) -> (String,Option<String>) {
+    let action = match entry.action.as_str() {
+        "copy" => "Копирование",
+        "move" => "Перемещение",
+        "rename" => "Переименование",
+        "recycle" => "В Корзину",
+        "delete" => "Безвозвратное удаление",
+        "create_folder" => "Создание папки",
+        "create_file" => "Создание файла",
+        "undo_copy" => "Отмена копирования",
+        "undo_move" => "Отмена перемещения",
+        "undo_rename" => "Отмена переименования",
+        "undo_recycle" => "Восстановление из Корзины",
+        "undo_create_folder" => "Отмена создания папки",
+        "undo_create_file" => "Отмена создания файла",
+        other => other,
+    };
+    let state = match entry.status.as_str() {
+        "queued" => "в очереди",
+        "running" => "выполняется",
+        "done" => "завершено",
+        "failed" => "ошибка",
+        "interrupted" => "прервано",
+        other => other,
+    };
+    let target = entry.destination.as_ref().map(|path| format!("Куда: {}",readable_paths(&path.display().to_string())));
+    (format!("#{} · {action} · {state}",entry.id),target)
+}
+
 const OPENED_FOLDER: &str = "Открыта папка ";
 
 pub fn opened_folder(path: &std::path::Path) -> String {
@@ -120,6 +151,22 @@ pub fn deletion_origin(folder: &std::path::Path) -> (String,String) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_journal_never_substitutes_a_recycle_bin_for_undo_or_unknown_targets() {
+        let mut entry=crate::InterruptedAction{id:7,action:"undo_create_file".into(),source:"a.txt".into(),destination:None,
+            status:"interrupted".into(),phase:None,error:None,recovery:None};
+        assert_eq!(super::operation_labels(&entry),("#7 · Отмена создания файла · прервано".into(),None));
+        entry.action="rename".into();
+        entry.destination=Some(r"\\?\UNC\srv\share\Destination already exists.txt".into());
+        entry.status="failed".into();
+        assert_eq!(super::operation_labels(&entry),("#7 · Переименование · ошибка".into(),
+            Some(r"Куда: \\srv\share\Destination already exists.txt".into())));
+        entry.action="future_action".into();
+        entry.destination=None;
+        entry.status="done".into();
+        assert_eq!(super::operation_labels(&entry),("#7 · future_action · завершено".into(),None));
+    }
+
     #[test]
     fn deleting_matching_names_preserves_project_context_and_the_full_unc_path() {
         for project in ["Восток","Запад"] {

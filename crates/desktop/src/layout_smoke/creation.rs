@@ -92,6 +92,7 @@ fn new_items() {
             cx.update_window(handle.into(),|_,win,cx|check_bulk_approval(win,cx,&entity,&files)).unwrap();
             check_bulk_snapshot(cx,handle.into(),&entity,&files).await;
             cx.update_window(handle.into(),|_,win,cx| check_delete_keys(win,cx,&entity,&files)).unwrap();
+            cx.update_window(handle.into(),|_,win,cx|check_review(win,cx,&entity,&files)).unwrap();
             transfer_workflows::check_retry(cx,handle.into(),&entity,&root).await;
             transfer_workflows::check_missing_retry(cx,handle.into(),&entity,&root).await;
             transfer_workflows::check_replacement(cx,handle.into(),&entity,&root).await;
@@ -101,6 +102,45 @@ fn new_items() {
             cx.update(|cx|cx.quit());
         }).detach();
     });
+}
+
+fn check_review(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,files:&std::path::Path) {
+    // Only queue rows in a disposable database. Never execute their plans.
+    let journal=OperationJournal::open(files.parent().unwrap().join("review-test.sqlite")).unwrap();
+    let marker=files.join("Занято.txt");
+    let other=files.join("Пояснение.txt");
+    for (action,file) in [(Action::Delete,&marker),(Action::Recycle,&other)] {
+        journal.queue(&Plan::prepare(action,file,None).unwrap()).unwrap();
+    }
+    let entries=journal.recent(30).unwrap();
+    assert_eq!(entries.len(),2);
+    let permanent=crate::messages::operation_labels(&entries[1]);
+    let recycle=crate::messages::operation_labels(&entries[0]);
+    assert_eq!(permanent.1,None,"a permanent delete must not claim it goes to the Recycle Bin");
+    assert!(permanent.0.contains("Безвозврат") && permanent.0.contains("в очереди"),"{}",permanent.0);
+    assert!(recycle.0.contains("Корзин") && recycle.0.contains("в очереди"),"{}",recycle.0);
+    let visible=entity.update(cx,|ui,_|{
+        let old=ui.show_inspector;
+        ui.show_inspector=true;
+        ui.operation_review=true;
+        ui.operation_alerts=entries;
+        old
+    });
+    draw(win,cx);
+    let shell=rect("inspector-shell");
+    RECTS.with_borrow(|r|{
+        let rows=&r["review-entry"];
+        assert_eq!(rows.len(),2);
+        assert!(rows.iter().all(|row|row.left()>=shell.left() && row.right()<=shell.right()));
+        assert!(rows[0].bottom() < rows[1].top() && rows[1].bottom()<=shell.bottom());
+        println!("operation review {:?}: {:?} / {:?}",shell.size,rows[0].size,rows[1].size);
+    });
+    entity.update(cx,|ui,_| {
+        ui.operation_review=false; ui.operation_alerts.clear(); ui.show_inspector=visible;
+    });
+    draw(win,cx);
+    assert_eq!(std::fs::read_to_string(marker).unwrap(),"original");
+    assert_eq!(std::fs::read_to_string(other).unwrap(),"");
 }
 
 async fn wait_for_operation(cx: &gpui::AsyncApp, entity: &Entity<Explorer>) {
