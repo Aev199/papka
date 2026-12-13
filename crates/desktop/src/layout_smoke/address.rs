@@ -7,8 +7,8 @@ pub(super) fn check_address(handle: gpui::AnyWindowHandle, cx: &mut App, entity:
     let source = ui.pane_path(side);
     let before = ui.selection();
     let input = ui.address_input.clone();
-    let target = root.join("Проект с пробелом");
-    std::fs::create_dir(&target).unwrap();
+    let target = root.join("Проект с пробелом и длинным архивным путём").join("РД").join("Чертежи");
+    std::fs::create_dir_all(&target).unwrap();
     assert!(!before.is_empty());
     cx.update_window(handle, |_,win,cx| {
         send_key(win,cx,"ctrl-l");
@@ -41,6 +41,19 @@ pub(super) fn check_address(handle: gpui::AnyWindowHandle, cx: &mut App, entity:
         let ui = entity.read(cx);
         assert_eq!(ui.pane_path(side),target);
         assert!(ui.address_editing.is_none() && ui.focus_handle.is_focused(win));
+        let (caption,full) = crate::messages::status_labels(&ui.status);
+        assert_eq!(full,format!("Открыта папка {}",target.display()));
+        let measure = |text: String| {
+            let run = gpui::TextRun {len:text.len(),font:win.text_style().font(),color:gpui::black(),
+                background_color:None,underline:None,strikethrough:None,letter_spacing:None};
+            win.text_system().shape_line(text.into(),px(ui_tokens::SECONDARY_TEXT),&[run],None).width
+        };
+        let room = rect("status-message").size.width;
+        let compact = measure(caption.clone());
+        let old = measure(full);
+        println!("address: full={old:?} caption={compact:?} available={room:?}");
+        assert_eq!(caption,"Открыта: Чертежи · РД");
+        assert!(compact<=room && old>room);
         send_key(win,cx,"ctrl-l");
         input.update(cx, |edit,cx| edit.replace_all("отменить",win,cx));
         send_key(win,cx,"escape");

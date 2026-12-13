@@ -2655,7 +2655,7 @@ impl Explorer {
         self.reset_navigation_input();
         self.selected_history_event = None;
         self.confirm_recycle = None;
-        self.status = format!("Открыта папка {}", candidate.display());
+        self.status = crate::messages::opened_folder(&candidate);
         self.close_search();
         cx.notify();
         true

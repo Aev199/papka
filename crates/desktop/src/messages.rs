@@ -51,9 +51,13 @@ const PHRASES: &[(&str, &str)] = &[
     ("The system cannot find the path specified.", "Путь не найден."),
 ];
 
+fn readable_paths(text: &str) -> String {
+    text.replace(r"\\?\UNC\", r"\\").replace(r"\\?\", "")
+}
+
 pub fn localize(text: &str) -> String {
     // Verbatim Windows paths (\\?\C:\..., \\?\UNC\server\...) read as plain ones.
-    let mut out = text.replace(r"\\?\UNC\", r"\\").replace(r"\\?\", "");
+    let mut out = readable_paths(text);
     for (english, russian) in PHRASES {
         if out.contains(english) {
             out = out.replace(english, russian);
@@ -62,8 +66,52 @@ pub fn localize(text: &str) -> String {
     out
 }
 
+const OPENED_FOLDER: &str = "Открыта папка ";
+
+pub fn opened_folder(path: &std::path::Path) -> String {
+    format!("{OPENED_FOLDER}{}",path.display())
+}
+
+/// The single-line bar clips on the right. Name the destination before
+/// its parent; keep the complete address in the tooltip. Never translate
+/// an error phrase that happens to be part of a successful folder name.
+pub fn status_labels(text: &str) -> (String,String) {
+    let Some(path) = text.strip_prefix(OPENED_FOLDER) else {
+        let full = localize(text);
+        return (full.clone(),full);
+    };
+    let address = readable_paths(path);
+    let full = format!("{OPENED_FOLDER}{address}");
+    let mut parts = address.rsplit(['\\','/']).filter(|s| !s.is_empty());
+    let caption = match (parts.next(),parts.next(),parts.next()) {
+        (Some(leaf),Some(parent),Some(_)) => format!("Открыта: {leaf} · {parent}"),
+        _ => full.clone(), // drive or share root, or an already short address
+    };
+    (caption,full)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn address_feedback_leads_with_the_destination_but_keeps_the_full_path() {
+        for (raw,shown,full) in [
+            (r"\\?\D:\Проекты\Шифр-2026\РД\Чертежи\", "Открыта: Чертежи · РД", r"D:\Проекты\Шифр-2026\РД\Чертежи\"),
+            (r"\\?\UNC\srv\share\Запад\РД", "Открыта: РД · Запад", r"\\srv\share\Запад\РД"),
+            (r"\\srv\share\Восток\РД", "Открыта: РД · Восток",r"\\srv\share\Восток\РД"),
+            (r"D:\Пуск\Destination already exists", "Открыта: Destination already exists · Пуск",r"D:\Пуск\Destination already exists"),
+        ] {
+            let (caption,tip) = super::status_labels(&format!("Открыта папка {raw}"));
+            assert_eq!(caption,shown);
+            assert_eq!(tip,format!("Открыта папка {full}"));
+        }
+        for plain in [r"Открыта папка D:\",r"Открыта папка \\srv\share","В буфере: 3",
+            r"Не удалось открыть сетевую папку: \\srv\share\РД"] {
+            let (caption,tip) = super::status_labels(plain);
+            assert_eq!(caption,plain);
+            assert_eq!(tip,plain);
+        }
+    }
+
     #[test]
     fn replaces_known_phrases_only() {
         assert_eq!(

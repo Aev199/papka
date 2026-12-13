@@ -139,7 +139,7 @@ impl Explorer {
                         this.close_search();
                         let folder=this.pane_path(group);
                         this.load_directory(folder.clone(),true,cx);
-                        this.status=format!("Открыта папка {}",folder.display());
+                        this.status=crate::messages::opened_folder(&folder);
                     }
                     Err(error)=>this.status=format!("Не удалось открыть сетевую папку: {error}"),
                 }

@@ -3581,9 +3581,9 @@ impl Explorer {
                 .max_w(px(ui::status_selection_width(width))).truncate().text_color(rgb(TEXT)).child(text.clone())
                 .tooltip(move|window,cx|Tooltip::new(text.clone()).build(window,cx))))
             .child({
-                let status=crate::messages::localize(&self.status);
+                let (caption,status)=crate::messages::status_labels(&self.status);
                 chrome_control("status-message").flex_1().min_w_0().truncate().text_color(rgb(TEXT_DIM))
-                    .child(status.clone()).tooltip(move|window,cx|Tooltip::new(status.clone()).build(window,cx))
+                    .child(caption).tooltip(move|window,cx|Tooltip::new(status.clone()).build(window,cx))
             });
 
         let staged = self.zone.items().len();
