@@ -65,6 +65,7 @@ pub(super) fn check_pane_chrome(cx:&mut App) {
                         }
                     }
                     check_compact_path(win,cx,&entity);
+                    check_empty_list(win,cx,&entity);
                     let hot = entity.read(cx).pane_chrome(entity.read(cx).active_side());
                     println!("chrome width={width} light={light} panes={count} nav={shape:?} fill={:06x} frame={:06x}",hot.header,hot.frame);
                 }
@@ -251,4 +252,42 @@ fn check_navigation_buttons(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>
     assert_eq!(entity.read(cx).pane_path(side),from.parent().unwrap());
     press(0,win,cx);
     assert_eq!(entity.read(cx).pane_path(side),from);
+}
+
+/// The action must belong to the visible pane, not the full-width table.
+fn check_empty_list(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
+    let side = entity.read(cx).active_side();
+    let folder = entity.read(cx).pane_path(side);
+    let normal = entity.read(cx).list_widths_for(side);
+    entity.update(cx,|ui,cx| {
+        ui.set_view(false,false,cx);
+        ui.dirs.cache.insert(folder.clone(),Arc::new(browser::scan_directory(&folder,100).unwrap()));
+        let mut wide = normal;
+        wide[0] = 920.;
+        ui.pane_list_widths.insert(side,wide);
+        ui.filter = "заведомо-нет-совпадений".into();
+        assert!(ui.folder_view(side,&folder).unwrap().1.is_empty());
+    });
+    draw(win,cx);
+    let pane = rect("focused-nav");
+    let scroll = entity.read(cx).list_scroll_handles[&side].clone();
+    for x in [0.,-160.,-500.] {
+        scroll.set_offset(gpui::point(px(x),px(0.)));
+        draw(win,cx);
+        assert_eq!(scroll.offset().x,px(x));
+        let action = rect("empty-action");
+        println!("empty pane={:?} x={x} centre={:?} reset={:?}",pane.size.width,pane.center().x,action.center().x);
+        assert!(action.left()>=pane.left() && action.right()<=pane.right());
+        assert!(f32::from(action.center().x - pane.center().x).abs()<=1.);
+    }
+    click("empty-action",win,cx);
+    entity.update(cx,|ui,cx| {
+        assert_eq!(ui.pane_path(side),folder);
+        assert!(ui.filter.is_empty());
+        assert!(!ui.folder_view(side,&folder).unwrap().1.is_empty());
+        ui.pane_list_widths.insert(side,normal);
+        cx.notify();
+    });
+    scroll.set_offset(Default::default());
+    draw(win,cx);
 }

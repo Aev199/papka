@@ -44,6 +44,8 @@ const LIST_LEFT: f32 = 12.;
 const LIST_GAP: f32 = 8.;
 const LIST_ICON: f32 = 24.;
 const LIST_RIGHT: f32 = 20.;
+const LIST_HEADER_HEIGHT: f32 = 28.;
+type ColumnRows = (std::sync::Arc<browser::Listing>, std::sync::Arc<Vec<usize>>);
 
 /// What lies under a row or tile's content: the light of a new item and
 /// the fill of a folder about to open under dragged files.
@@ -1789,7 +1791,8 @@ impl Explorer {
                 let trail = folders.get(index + 1).cloned();
                 // Cached metadata only. Retain the visible viewport, never live controls.
                 let visible=self.motion.column_presence.get(&side).is_some_and(|presence|presence.visible(folder));
-                let snapshots=if !visible{Vec::new()}else{self.folder_view(side,folder).map_or_else(Vec::new,|(listing,order)|{
+                let rows = self.folder_view(side, folder);
+                let snapshots=if !visible{Vec::new()}else{rows.as_ref().map_or_else(Vec::new,|(listing,order)|{
                     let Some(handle)=self.scroll_handles.get(&(side,folder.clone())) else{return Vec::new();};
                     let handle=handle.0.borrow();let scroll=&handle.base_handle;
                     let height=scroll.bounds().size.height/px(1.);let offset=scroll.offset().y/px(1.);
@@ -1804,7 +1807,7 @@ impl Explorer {
                     }).collect()
                 })};
                 if let Some(presence)=self.motion.column_presence.get_mut(&side){presence.snapshot(folder,snapshots);}
-                let column = self.column(folder.clone(), side, trail, cx);
+                let column = self.column(folder.clone(), side, trail, rows, cx);
                 let weak = cx.weak_entity();
                 let reveal_scroll = scroll.clone();
                 let reveal_key = reveal_key.clone();
@@ -1908,8 +1911,9 @@ impl Explorer {
             self.motion.column_reveals.remove(&side);
             self.motion.column_presence.remove(&side);
             self.column_reveal_keys.remove(&side);
+            let rows = self.folder_view(side, &path);
             div().flex_1().min_h_0().flex().flex_col()
-                .child(self.column(path.clone(), side, None, cx))
+                .child(self.column(path.clone(), side, None, rows, cx))
                 .into_any_element()
         } else {
             self.motion.column_reveals.remove(&side);
@@ -1919,13 +1923,21 @@ impl Explorer {
             // the pane scrolls sideways, header and rows together.
             let widths = self.list_widths_for(side);
             let scroll = self.list_scroll_handles.entry(side).or_default().clone();
-            let table = px(LIST_LEFT + crate::layout::list_dividers(&widths)[3] + LIST_GAP * 4. + LIST_RIGHT);
+            let table_width = px(LIST_LEFT + crate::layout::list_dividers(&widths)[3] + LIST_GAP * 4. + LIST_RIGHT);
+            let table = div().w(table_width).min_w_full().h_full().flex().flex_col()
+                .child(self.list_header(side, cx));
+            // Scroll real rows with their headings. Empty, loading and
+            // error actions instead belong to the visible pane, even when
+            // a wide column or a saved scroll offset hides half the table.
+            let rows = self.folder_view(side, &path);
+            let populated = rows.as_ref().is_some_and(|(_,order)| !order.is_empty());
+            let body = self.column(path.clone(), side, None, rows, cx);
+            let (table, state) = if populated { (table.child(body),None) } else { (table,Some(body)) };
             div().relative().flex_1().min_w_0().min_h_0().overflow_hidden().flex()
                 .child(div().id(SharedString::from(format!("list-table-{}", side.0))).relative().track_scroll(&scroll)
-                    .flex_1().min_w_0().min_h_0().overflow_x_scroll().restrict_scroll_to_axis()
-                    .child(div().w(table).min_w_full().h_full().flex().flex_col()
-                        .child(self.list_header(side, cx))
-                        .child(self.column(path.clone(), side, None, cx))))
+                    .flex_1().min_w_0().min_h_0().overflow_x_scroll().restrict_scroll_to_axis().child(table))
+                .when_some(state, |pane, body| pane.child(div().absolute().inset_0()
+                    .top(px(LIST_HEADER_HEIGHT)).overflow_hidden().child(body)))
                 .child(div().absolute().inset_0().child(gpui_component::scroll::Scrollbar::horizontal(&scroll)))
                 .into_any_element()
         };
@@ -2048,7 +2060,7 @@ impl Explorer {
                     this.marquee = None;
                 }))
         }).collect::<Vec<_>>();
-        div().relative().h(px(28.)).flex_none().flex().items_center().gap(px(LIST_GAP)).pl(px(LIST_LEFT))
+        div().relative().h(px(LIST_HEADER_HEIGHT)).flex_none().flex().items_center().gap(px(LIST_GAP)).pl(px(LIST_LEFT))
             .border_b_1().border_color(rgb(BORDER)).text_size(px(ui::SECONDARY_TEXT)).bg(rgb(SURFACE))
             .child(cell(0, header("sort-name", "Имя", SortKey::Name, cx).pl(px(left)).pr(px(right))))
             .child(cell(1, header("sort-modified", "Изменён", SortKey::Modified, cx)))
@@ -2090,7 +2102,7 @@ impl Explorer {
         self.keep_list_widths(side);
     }
 
-    fn column(&mut self, folder: PathBuf, side: GroupId, trail: Option<PathBuf>, cx: &mut Context<Self>) -> AnyElement {
+    fn column(&mut self, folder: PathBuf, side: GroupId, trail: Option<PathBuf>, rows: Option<ColumnRows>, cx: &mut Context<Self>) -> AnyElement {
         let list_mode = !self.miller(side);
         let mode = if self.thumbs_view(side) { 't' } else if list_mode { 'l' } else { 'c' };
         self.motion.list_location(side, &self.pane_path(side), mode);
@@ -2132,7 +2144,7 @@ impl Explorer {
             }))
             .when(right_target, |column| column.bg(rgb(ACCENT_SOFT)));
 
-        if let Some((listing, indices)) = self.folder_view(side, &folder) {
+        if let Some((listing, indices)) = rows {
             let motion_key=(side,folder.clone());let now=std::time::Instant::now();
             if self.motion.rows.get(&motion_key).is_some_and(|m|!m.active(now)||!m.matches(&indices)||!std::sync::Arc::ptr_eq(&m.listing,&listing))
                 || !crate::theme::animations() || self.renaming.is_some() || self.marquee.is_some() || self.dragging_files(cx) {
