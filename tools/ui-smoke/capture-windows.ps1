@@ -75,6 +75,22 @@ function Record-CheckFailure([string]$message) {
     $checkFailures.Add($message)
     Write-Warning $message
 }
+function Find-ParentCrumbX([int[]]$columns) {
+    # From right to left the fixture ends with › Чертежи › РД. Glyphs
+    # can have short internal gaps, but the chevrons have their own buttons.
+    $runs = [Collections.Generic.List[object]]::new()
+    foreach ($x in $columns) {
+        if (!$runs.Count -or $x -gt $runs[-1][1] + 8) { $runs.Add(@($x,$x)) }
+        else { $runs[-1][1] = $x }
+    }
+    if ($runs.Count -lt 4) { throw 'Missing parent breadcrumb in the address bar' }
+    $rd, $before, $leaf, $after = $runs.GetRange($runs.Count-4, 4)
+    if ($rd[1]-$rd[0] -lt 10 -or $rd[1]-$rd[0] -gt 22 -or $leaf[1]-$leaf[0] -lt 40 -or
+        $before[1]-$before[0] -gt 7 -or $after[1]-$after[0] -gt 7) {
+        throw 'Could not identify the parent breadcrumb; refusing a blind drop'
+    }
+    return [int](($rd[0] + $rd[1])/2)
+}
 function Assert-TabCloseFrame($held, $away, [int]$closeX) {
     # The surviving RD tab may display its OWN tooltip or no tooltip at
     # all. At 96 DPI the RD path (~500 px) fits to the right of the mouse;
@@ -630,6 +646,18 @@ else:
             # Drag onto the parent segment in the hosted 1024x728 layout.
             # Confirm both virtual-menu and direct Ctrl drops on disk.
             $parent = Split-Path $folder
+            # Measure the actual folder chain in this run, not a fixed
+            # x coordinate dependent on the runner path and text metrics.
+            $strip = [Drawing.Bitmap]::new((Join-Path $out '01-single.png'))
+            try {
+                $bg = [int]$strip.GetPixel(340,85).G
+                $columns = foreach ($x in 340..966) {
+                    foreach ($y in 78..91) {
+                        if ([Math]::Abs([int]$strip.GetPixel($x,$y).G - $bg) -gt 55) { $x; break }
+                    }
+                }
+                $parentX = Find-ParentCrumbX $columns
+            } finally { $strip.Dispose() }
             function Drop-OnParent([int]$button, [int]$rowY) {
                 Point-At 310 $rowY
                 try {
@@ -637,8 +665,8 @@ else:
                     Start-Sleep -Milliseconds 100
                     Point-At 345 $rowY
                     if ($button -eq 2) { [PapkaWindow]::keybd_event(17,0,0,[UIntPtr]::Zero) }
-                    Point-At 634 85
-                    Point-At 640 85
+                    Point-At ($parentX - 4) 85
+                    Point-At ($parentX + 2) 85
                     Assert-Focus
                 } finally {
                     Mouse-Event ($button * 2)
@@ -661,7 +689,7 @@ else:
             }
             try {
                 [PapkaWindow]::keybd_event(17,0,0,[UIntPtr]::Zero)
-                Click-At 638 85
+                Click-At $parentX 85
             } finally { [PapkaWindow]::keybd_event(17,0,2,[UIntPtr]::Zero) }
             Assert-Tabs 2
             Assert-Folder $parent 1

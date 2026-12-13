@@ -1214,6 +1214,10 @@ impl Explorer {
                 this.address_editing = Some(side);
                 this.focus_address(window, cx);
             }));
+        #[cfg(all(test, target_os = "linux"))]
+        if side == self.active_side() {
+            crumbs = crumbs.relative().child(crate::layout_smoke::probe("path-strip"));
+        }
         if crate::layout::show_ancestors(available, chain.len(), start) {
             let hidden = chain[..start].to_vec();
             crumbs = crumbs.child(div().id("hidden-ancestors").flex_none().w(px(18.)).h(px(24.))
@@ -1234,13 +1238,21 @@ impl Explorer {
             }
             let last = index + 1 == chain.len();
             let target = folder.clone();
+            let crumb = div().id(("crumb", index)).relative().overflow_hidden();
+            #[cfg(all(test, target_os = "linux"))]
+            let crumb = crumb.when(side == self.active_side(), |c| c.child(
+                crate::layout_smoke::probe(if last { "path-leaf" } else { "path-ancestor" })));
             crumbs = crumbs.child(
                 // The current folder is only as wide as its name: the empty
                 // rest of the bar belongs to the bar and opens the path input.
-                div().id(("crumb", index)).relative().overflow_hidden()
-                    .children(item_overlays(None, self.spring_fill(&crate::spring::SpringTarget::Folder(side, target.clone()))))
-                    .when(last,|crumb|crumb.min_w_0().font_weight(gpui::FontWeight::SEMIBOLD))
-                    .min_w_0().max_w(px(if last { current_width } else { ancestor_width })).truncate().px_1p5().py_0p5()
+                crumb.children(item_overlays(None, self.spring_fill(&crate::spring::SpringTarget::Folder(side, target.clone()))))
+                    // The current folder gets first choice. Let ancestors
+                    // use the space left by short names instead of clipping
+                    // every one to the same slice of an otherwise empty bar.
+                    .when_else(last,
+                        |crumb| crumb.flex_none().min_w_0().max_w(px(current_width)).font_weight(gpui::FontWeight::SEMIBOLD),
+                        |crumb| crumb.min_w(px(ancestor_width.min(28.))).max_w(px(crate::layout::BREADCRUMB_MAX)))
+                    .truncate().px_1p5().py_0p5()
                     .rounded_sm().cursor_pointer()
                     .text_color(rgb(if last { TEXT } else { TEXT_MUTED }))
                     .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))

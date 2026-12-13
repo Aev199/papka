@@ -115,6 +115,7 @@ pub fn parse_list_widths(text: &str) -> Option<[f32; 4]> {
 pub fn fit_list_column(content: f32, padding: f32) -> f32 {
     if content.is_finite() { (content + padding).ceil().clamp(LIST_MIN, LIST_MAX) } else { LIST_DEFAULT[0] }
 }
+pub const BREADCRUMB_MAX: f32 = 220.;
 pub fn show_ancestors(width: f32, depth: usize, start: usize) -> bool {
     // Preserve at least 64 px for the leaf after its padding and the overflow control.
     start > 0 && (depth.saturating_sub(start) > 1 || width >= 20. + 24. + 64.)
@@ -134,8 +135,8 @@ pub fn breadcrumb_layout(width: f32, depth: usize) -> (usize, f32, f32) {
     let start = depth - count;
     let prefix = if show_ancestors(width, depth, start) { 20. } else { 0. };
     let names = (width - prefix - 24. * count as f32).max(0.);
-    let current = if count == 1 { names } else { (names * 0.45).max(64.) }.min(220.);
-    let ancestor = if count > 1 { ((names - current) / (count - 1) as f32).min(220.) } else { 0. };
+    let current = if count == 1 { names } else { (names * 0.45).max(64.) }.min(BREADCRUMB_MAX);
+    let ancestor = if count > 1 { ((names - current) / (count - 1) as f32).min(BREADCRUMB_MAX) } else { 0. };
     (start, ancestor, current)
 }
 

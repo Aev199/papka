@@ -25,6 +25,7 @@ pub(super) fn check_pane_chrome(cx:&mut App) {
             cx.update_window(handle.into(),|_,win,cx| {
                 check_disclosures(win,cx,&entity);
                 check_name_header(win,cx,&entity);
+                check_path_strip(win,cx,&entity);
                 let first = entity.read(cx).active_side();
                 let single = entity.read(cx).pane_chrome(first);
                 assert_eq!(single.header,theme::themed(theme::SURFACE));
@@ -62,6 +63,7 @@ pub(super) fn check_pane_chrome(cx:&mut App) {
                             assert_ne!(active.header,passive.header);
                         }
                     }
+                    check_compact_path(win,cx,&entity);
                     let hot = entity.read(cx).pane_chrome(entity.read(cx).active_side());
                     println!("chrome width={width} light={light} panes={count} nav={shape:?} fill={:06x} frame={:06x}",hot.header,hot.frame);
                 }
@@ -157,4 +159,64 @@ fn check_name_header(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
     assert_eq!(entity.read(cx).sort_for(side),sort);
     assert_eq!(rect("sort-name").left(), rect("list-entry-name").left());
     entity.update(cx,|ui,_| { ui.pane_list_widths.insert(side,widths); });
+}
+
+fn check_path_strip(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
+    let path = PathBuf::from(std::env::var_os("PAPKA_LAYOUT_TEST").unwrap())
+        .join("a/_temp/Papka-UI-01234567-1234-1234-1234-123456789123/Грозный/РД/Чертежи");
+    std::fs::create_dir_all(&path).unwrap();
+    draw(win,cx);
+    let pane = f32::from(rect("focused-nav").size.width);
+    let (side, initial) = entity.update(cx,|ui,cx| {
+        let side = ui.active_side();
+        let initial = ui.pane_path(side);
+        ui.pane_measured_widths.insert(side,pane);
+        ui.navigate_side(side,&path,None,cx);
+        (side,initial)
+    });
+    draw(win,cx);
+    let parents = RECTS.with_borrow(|r|r["path-ancestor"].clone());
+    let leaf = rect("path-leaf");
+    let strip = rect("path-strip");
+    println!("path pane={pane} parents={:?} leaf={:?} spare={:?}",
+        parents.iter().map(|r|r.size.width).collect::<Vec<_>>(),leaf.size.width,strip.right()-leaf.right()-px(20.));
+    assert_eq!(parents.len(),5);
+    assert!(leaf.right()+px(20.) <= strip.right());
+    assert!(parents.iter().all(|r|r.size.width>=px(19.) && r.size.width<=px(220.)));
+    if pane > 790. {
+        assert!(parents[2].size.width >= px(215.), "long project name clipped early");
+        assert!(parents[3].size.width >= px(60.), "city name clipped early");
+    }
+    click("path-ancestor",win,cx);
+    assert_eq!(entity.read(cx).pane_path(side),path.parent().unwrap());
+    click("path-leaf",win,cx);
+    assert_eq!(entity.read(cx).address_editing,Some(side));
+    send_key(win,cx,"escape");
+    assert_eq!(entity.read(cx).address_editing,None);
+    entity.update(cx,|ui,cx|ui.navigate_side(side,&initial,None,cx));
+}
+
+fn check_compact_path(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
+    let path = PathBuf::from(std::env::var_os("PAPKA_LAYOUT_TEST").unwrap())
+        .join("a/_temp/Длинное имя проекта/Грозный/РД/Очень длинное имя текущей папки с чертежами");
+    std::fs::create_dir_all(&path).unwrap();
+    let pane = rect("focused-nav");
+    let (side,initial) = entity.update(cx,|ui,cx| {
+        let side = ui.active_side();
+        let initial = ui.pane_path(side);
+        ui.pane_measured_widths.insert(side,f32::from(pane.size.width));
+        ui.navigate_side(side,&path,None,cx);
+        (side,initial)
+    });
+    draw(win,cx);
+    let strip = rect("path-strip");
+    let leaf = rect("path-leaf");
+    println!("path split={:?} leaf={:?}",pane.size.width,leaf.size.width);
+    assert!(strip.left()>=pane.left() && strip.right()<=pane.right());
+    assert!(leaf.left()>=strip.left() && leaf.right()+px(20.)<=strip.right());
+    assert!(leaf.size.width>=px(64.) && leaf.size.width<=px(220.));
+    click("path-leaf",win,cx);
+    assert_eq!(entity.read(cx).address_editing,Some(side));
+    send_key(win,cx,"escape");
+    entity.update(cx,|ui,cx|ui.navigate_side(side,&initial,None,cx));
 }
