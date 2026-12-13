@@ -5,3 +5,5 @@ Check breadcrumb drop feedback and extended panel scenarios on Windows.
 Beta 114 repeat review: repeat only GUI after isolating the focus fixture from AppData (f6df8d0).
 
 Post-117 checkpoint, steps 63-82 (f55f6c2): isolated Papka-Test.exe and Windows GUI evidence for dates, active panes, sidebar and status. No release.
+
+Post-117 checkpoint, steps 83-88 (06951ad): verify Papka-Test.exe, project card focus and inspector path legibility on Windows. No release.
