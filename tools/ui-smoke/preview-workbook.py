@@ -8,21 +8,31 @@ office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 sheet = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 mime = "application/vnd.openxmlformats-officedocument.spreadsheetml"
 
+# Keep the default Windows capture fixture unchanged. The Linux layout
+# probe also needs a real workbook whose tabs cannot fit in one row.
+layout = argv[2:] == ["--layout"]
+names = [f"Ведомость конструкций {i}" for i in range(1, 13)] if layout else ["РД"]
+ids = range(1, len(names) + 1)
+types = "\n".join(f'<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="{mime}.worksheet+xml"/>' for i in ids)
+tabs = "".join(f'<sheet name="{names[i-1]}" sheetId="{i}" r:id="rId{i}"/>' for i in ids)
+links = "\n".join(f'<Relationship Id="rId{i}" Type="{office}/worksheet" Target="worksheets/sheet{i}.xml"/>' for i in ids)
+
 with ZipFile(Path(argv[1]), "x", ZIP_DEFLATED) as archive:
     archive.writestr("[Content_Types].xml", f"""<Types xmlns="{package}/content-types">
 <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
 <Default Extension="xml" ContentType="application/xml"/>
 <Override PartName="/xl/workbook.xml" ContentType="{mime}.sheet.main+xml"/>
-<Override PartName="/xl/worksheets/sheet1.xml" ContentType="{mime}.worksheet+xml"/>
+{types}
 </Types>""")
     archive.writestr("_rels/.rels", f"""<Relationships xmlns="{package}/relationships">
 <Relationship Id="rId1" Type="{office}/officeDocument" Target="xl/workbook.xml"/>
 </Relationships>""")
     archive.writestr("xl/workbook.xml", f"""<workbook xmlns="{sheet}" xmlns:r="{office}">
-<sheets><sheet name="РД" sheetId="1" r:id="rId1"/></sheets></workbook>""")
+<sheets>{tabs}</sheets></workbook>""")
     archive.writestr("xl/_rels/workbook.xml.rels", f"""<Relationships xmlns="{package}/relationships">
-<Relationship Id="rId1" Type="{office}/worksheet" Target="worksheets/sheet1.xml"/>
+{links}
 </Relationships>""")
-    archive.writestr("xl/worksheets/sheet1.xml", f"""<worksheet xmlns="{sheet}">
+    for i in ids:
+        archive.writestr(f"xl/worksheets/sheet{i}.xml", f"""<worksheet xmlns="{sheet}">
 <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Проверка</t></is></c>
-<c r="B1"><v>114</v></c></row></sheetData></worksheet>""")
+<c r="B1"><v>{i if layout else 114}</v></c></row></sheetData></worksheet>""")

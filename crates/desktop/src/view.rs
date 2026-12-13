@@ -1114,16 +1114,45 @@ impl Explorer {
                     .child(button("quick-look-next","fm/arrow-right.svg","Следующая страница (→ или PageDown)",page+1<*pages,1))
                     .into_any_element()
             },
-            QuickContent::Table(table) if table.sheets.len() > 1 => div().flex().items_center().gap_1().min_w_0().overflow_hidden()
-                .children(table.sheets.iter().enumerate().map(|(index, name)| {
-                    let chosen = index == table.sheet;
-                    div().id(("quick-look-sheet", index)).h(px(20.)).px_2().flex().flex_none().items_center().rounded_sm().cursor_pointer()
-                        .when(chosen, |tab| tab.bg(rgb(ACCENT_SOFT)).text_color(rgb(TEXT)))
-                        .when(!chosen, |tab| tab.hover(|style| style.bg(rgb(HOVER))))
-                        .child(name.clone())
-                        .on_click(cx.listener(move |this,_,_,cx| this.quick_look_sheet(index, cx)))
-                }))
-                .into_any_element(),
+            QuickContent::Table(table) if table.sheets.len() > 1 => {
+                let step = |id: &'static str, icon: &'static str, tip: &'static str, target: Option<usize>| {
+                    let button = icon_button(id,icon,tip,false,target.is_some() && !loading);
+                    #[cfg(all(test, target_os = "linux"))]
+                    let button = button.child(crate::layout_smoke::probe(id));
+                    button.on_click(cx.listener(move |this,_,_,cx| {
+                        if let Some(index) = target { this.quick_look_sheet(index,cx); }
+                    }))
+                };
+                let wheel = look.sheet_scroll.clone();
+                let strip = div().id("quick-look-sheets").flex().size_full().items_center().gap_1().overflow_x_scroll().track_scroll(&look.sheet_scroll)
+                    .on_scroll_wheel(move |event,window,cx| {
+                        let delta = event.delta.pixel_delta(px(32.));
+                        let x = (wheel.offset().x+delta.x+delta.y).min(px(0.)).max(-wheel.max_offset().x);
+                        wheel.set_offset(gpui::point(x,px(0.)));
+                        window.refresh();
+                        cx.stop_propagation();
+                    })
+                    .children(table.sheets.iter().enumerate().map(|(index,name)| {
+                        let chosen = index == table.sheet;
+                        let item = div().id(("quick-look-sheet",index)).relative().h(px(20.)).px_2().flex()
+                            .flex_none().max_w(px(164.)).items_center().rounded_sm().cursor_pointer();
+                        #[cfg(all(test, target_os = "linux"))]
+                        let item = item.child(crate::layout_smoke::probe("quick-sheet-tab"));
+                        let tip = name.clone();
+                        item.when(chosen,|tab|tab.bg(rgb(ACCENT_SOFT)).text_color(rgb(TEXT)))
+                            .when(!chosen,|tab|tab.hover(|style|style.bg(rgb(HOVER))))
+                            .child(div().min_w_0().truncate().child(name.clone()))
+                            .tooltip(move |win,cx|Tooltip::new(tip.clone()).build(win,cx))
+                            .on_click(cx.listener(move |this,_,_,cx|this.quick_look_sheet(index,cx)))
+                    }));
+                let next = (table.sheet+1 < table.sheets.len()).then_some(table.sheet+1);
+                div().flex().items_center().gap_1().min_w_0()
+                    .child(step("quick-sheet-prev","fm/arrow-left.svg","Предыдущий лист",table.sheet.checked_sub(1)))
+                    .child(chrome_control("quick-sheet-strip").relative().flex_1().min_w_0()
+                        .h(px(ui::STATUS_BUTTON_SIZE)).child(strip))
+                    .child(step("quick-sheet-next","fm/arrow-right.svg","Следующий лист",next))
+                    .into_any_element()
+            },
             QuickContent::Table(table) if table.cut => div().child("Показано начало таблицы").into_any_element(),
             _ => div().into_any_element(),
         };

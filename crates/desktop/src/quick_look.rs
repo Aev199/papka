@@ -26,6 +26,7 @@ pub(crate) enum QuickContent {
 pub(crate) struct QuickLook {
     pub(crate) path: PathBuf,
     pub(crate) content: QuickContent,
+    pub(crate) sheet_scroll: gpui::ScrollHandle,
     /// Kept beneath the incoming body until its fade completes.
     pub(crate) previous: Option<QuickContent>,
     /// A picture or a page enlarged: 1 fits the window.
@@ -82,13 +83,16 @@ impl QuickLook {
 
     fn closing(&self) -> bool { self.closing }
 
-    fn stage(&mut self,content:QuickContent) {
+    pub(super) fn stage(&mut self,content:QuickContent) {
         if image_path(&content).is_some() {self.pending_content=Some(content);self.request_pending=true;}
         else {self.present(content,Instant::now());}
     }
     fn present(&mut self,content:QuickContent,now:Instant) {
         self.previous=if matches!(self.content,QuickContent::Loading){None}else{Some(self.content.clone())};
         self.previous_pose=(self.zoom,self.pan);
+        if let QuickContent::Table(table) = &content {
+            self.sheet_scroll.scroll_to_item(table.sheet);
+        }
         self.content=content;self.pending_content=None;self.request_pending=false;
         self.zoom=1.;self.pan=gpui::point(0.,0.);self.grab=None;
         self.transition=PreviewTransition::FadeIn(now);
@@ -104,7 +108,7 @@ impl QuickLook {
     pub(super) fn new(path: PathBuf, content: QuickContent) -> Self {
         let loading = matches!(&content, QuickContent::Loading);
         let transition = if loading { PreviewTransition::Stable } else { PreviewTransition::FadeIn(Instant::now()) };
-        Self { path, content, previous: None, zoom: 1., pan: gpui::point(0., 0.), frame: gpui::Bounds::default(), grab: None,
+        Self { path, content, sheet_scroll:Default::default(), previous: None, zoom: 1., pan: gpui::point(0., 0.), frame: gpui::Bounds::default(), grab: None,
             request_id: NEXT_PREVIEW_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed), transition,
             request_pending: loading, shell:crate::layout_motion::Tween::default(), pending_content:None, closing:false,
             previous_pose:(1.,gpui::point(0.,0.)) }
@@ -351,6 +355,8 @@ impl Explorer {
     /// A click on a sheet name under a table.
     pub(crate) fn quick_look_sheet(&mut self, sheet: usize, cx: &mut Context<Self>) {
         let Some(look) = self.quick_look.as_ref().filter(|look| !look.closing() && !look.request_pending) else { return };
+        let QuickContent::Table(book) = &look.content else { return; };
+        if sheet == book.sheet || sheet >= book.sheets.len() { return; }
         let path = look.path.clone();
         self.reload_quick_look(path, move |path| table(path, sheet), cx);
     }

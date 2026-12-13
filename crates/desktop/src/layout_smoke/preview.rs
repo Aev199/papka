@@ -53,6 +53,72 @@ pub(super) fn check_open(win: &mut Window, cx: &mut App, entity: &Entity<Explore
 
 /// Deterministic page metadata; this checks the real keyboard route, not
 /// the Windows PDF renderer. No document is sent to a desktop application.
+pub(super) fn check_sheets(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,width:usize) {
+    use crate::quick_look::{QuickContent,QuickLook};
+    let path = PathBuf::from(std::env::var_os("PAPKA_LAYOUT_TEST").unwrap()).join("Ведомость.xlsx");
+    let data = filemanager_core::table::read(&path,0,100,10).unwrap();
+    assert_eq!(data.sheets.len(),12);
+    assert_eq!(data.rows[0][1],"1");
+    let tail = filemanager_core::table::read(&path,11,100,10).unwrap();
+    assert_eq!(tail.rows[0][1],"12");
+    let previous = entity.update(cx,|ui,_| {
+        let old = ui.selected.replace(path.clone());
+        ui.quick_look = Some(QuickLook::new(path.clone(),QuickContent::Table(Arc::new(data))));
+        old
+    });
+    draw(win,cx);
+    let strip = rect("quick-sheet-strip");
+    let pending = |cx: &mut App| entity.update(cx,|ui,_|ui.quick_look.as_mut().unwrap()
+        .sample(std::time::Instant::now(),false).2);
+    click("quick-sheet-prev",win,cx);
+    assert!(!pending(cx),"previous on the first sheet should not reload");
+    let tabs = || RECTS.with_borrow(|r|r["quick-sheet-tab"].clone());
+    let original = tabs();
+    assert_eq!(original.len(),12);
+    let wheel = |x,y,win:&mut Window,cx:&mut App| {
+        win.dispatch_event(PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
+            position:strip.center(),delta:gpui::ScrollDelta::Pixels(gpui::point(px(x),px(y))),..Default::default()
+        }),cx);
+        draw(win,cx);
+        assert_eq!(rect("quick-sheet-strip"),strip);
+        assert_eq!(entity.read(cx).selected.as_ref(),Some(&path));
+    };
+    wheel(0.,-5000.,win,cx);
+    let last = tabs()[11];
+    println!("XLSX {width} strip={:?} last={:?} overflow={:?}",strip.size.width,last.size.width,last.right()-strip.right());
+    assert!(last.left()>=strip.left() && last.right()<=strip.right(),"last sheet is unreachable");
+    wheel(5000.,0.,win,cx);
+    assert_eq!(tabs(),original);
+    wheel(0.,-5000.,win,cx);
+    press_at(win,cx,MouseButton::Left,last.center());
+    entity.update(cx,|ui,_| {
+        let look = ui.quick_look.as_mut().unwrap();
+        assert_eq!(look.path,path);
+        assert!(look.sample(std::time::Instant::now(),false).2,"click did not request a sheet");
+        // Deliver independently decoded data at the real worker boundary.
+        // Switching sheets keeps this preview's existing scroll handle.
+        look.stage(QuickContent::Table(Arc::new(tail)));
+    });
+    draw(win,cx);
+    let shown = tabs()[11];
+    assert!(shown.left()>=strip.left() && shown.right()<=strip.right(),"selected last sheet hidden");
+    click("quick-sheet-next",win,cx);
+    assert!(!pending(cx),"next on the last sheet should not reload");
+    click("quick-sheet-prev",win,cx);
+    assert!(pending(cx),"previous sheet button did not request a sheet");
+    let back = filemanager_core::table::read(&path,10,100,10).unwrap();
+    assert_eq!(back.rows[0][1],"11");
+    entity.update(cx,|ui,_|ui.quick_look.as_mut().unwrap().stage(QuickContent::Table(Arc::new(back))));
+    draw(win,cx);
+    let previous_tab = tabs()[10];
+    assert!(previous_tab.left()>=strip.left() && previous_tab.right()<=strip.right(),"arrow selected an offscreen sheet");
+    entity.update(cx,|ui,_| {
+        ui.quick_look = None;
+        ui.selected = previous;
+    });
+    draw(win,cx);
+}
+
 pub(super) fn check_pager(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,width:usize) {
     use crate::quick_look::{QuickContent,QuickLook};
     let image = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/app/icon.png");
