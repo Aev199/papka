@@ -3154,6 +3154,11 @@ impl Explorer {
             let (files,folders,size) = summary.map(|(f,d,s)|(f.to_string(),d.to_string(),s))
                 .unwrap_or_else(|| ("—".into(),"—".into(),"—".into()));
             let incomplete = size == "—" || size.starts_with('≥');
+            let tab = self.browser.active_tab().id();
+            let stage = self.marked.drag_snapshot();
+            let recycle = stage.clone();
+            let rename = stage.clone();
+            let labels = stage.clone();
             return panel
                 .child(div().flex().items_center().gap_2()
                     .child(icon("fm/layers.svg", TEXT_MUTED))
@@ -3166,14 +3171,20 @@ impl Explorer {
                             Tooltip::new("Размер известен не для всех элементов. Знак ≥ означает нижнюю границу.").build(window,cx))))
                     .child(div().flex().items_center().gap_2()
                         .child(caption("Метка"))
-                        .child(self.label_picker("group-label", self.marked.to_vec(), cx))))
+                        .child(self.label_picker("group-label", labels, cx))))
                 .child(div().flex().gap_2()
                     .child(text_button("group-stage", "Отложить", ButtonKind::Ghost).flex_1()
-                        .on_click(cx.listener(|this, _, _, cx| this.stage(cx))))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.inspector_targets(tab,&stage) { this.stage(cx); }
+                        })))
                     .child(text_button("group-recycle", "В Корзину", ButtonKind::Ghost)
-                        .on_click(cx.listener(|this, _, _, cx| this.recycle(cx)))))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.inspector_targets(tab,&recycle) { this.recycle(cx); }
+                        }))))
                 .child(text_button("group-rename", "Переименовать…", ButtonKind::Ghost).w_full()
-                    .on_click(cx.listener(|this, _, window, cx| this.begin_bulk_rename(window, cx))))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.inspector_targets(tab,&rename) { this.begin_bulk_rename(window, cx); }
+                    })))
                 .into_any_element();
         }
         let selected_entry = self.selected.clone().and_then(|selected| {
@@ -3221,7 +3232,7 @@ impl Explorer {
                 }
                 props = props.child(div().flex().items_center().gap_2()
                     .child(caption("Метка"))
-                    .child(self.label_picker("inspector-label", vec![entry.path.clone()], cx)));
+                    .child(self.label_picker("inspector-label", std::sync::Arc::new(vec![entry.path.clone()]), cx)));
                 panel = panel.child(props);
                 let copy_target=entry.path.clone();let tip=entry.path.display().to_string();
                 panel=panel.child(div().flex().items_center().gap_1().min_w_0()
@@ -4096,15 +4107,32 @@ impl Explorer {
         div().my_1().h(px(1.)).bg(rgb(BORDER))
     }
 
-    /// Five coloured dots and a cross: sets or removes the label of `paths`.
-    fn label_picker(&self, id: &'static str, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> Div {
+    /// A click can arrive between a selection change and the next paint.
+    /// Never substitute a new selection for the one shown in the inspector.
+    fn inspector_targets(&self, tab: u64, paths: &[PathBuf]) -> bool {
+        if tab != self.browser.active_tab().id() || !self.show_inspector || self.operation_review
+            || self.search.active || self.card_covers_list() || self.interface_modal()
+            || self.bulk_rename.is_some() || !self.bulk_rename_errors.is_empty()
+            || self.document_preview.is_some() || self.preview_launch_busy
+        {
+            return false;
+        }
+        if self.marked.is_empty() {
+            self.selected.as_slice() == paths
+        } else {
+            &self.marked[..] == paths
+        }
+    }
+
+    /// Five coloured dots and a cross: sets or removes the label of the selection.
+    fn label_picker(&self, id: &'static str, paths: std::sync::Arc<Vec<PathBuf>>, cx: &mut Context<Self>) -> Div {
+        let tab = self.browser.active_tab().id();
         let current = match paths.as_slice() {
             [single] => self.label_of(single),
             many => many.first().and_then(|first| self.label_of(first))
                 .filter(|label| many.iter().all(|path| self.label_of(path) == Some(*label))),
         };
         let any = paths.iter().any(|path| self.label_of(path).is_some());
-        let paths = std::sync::Arc::new(paths);
         let target = |index:usize| {
             let button = div().id((id,index)).size(px(LABEL_TARGET)).flex_none().rounded_full().cursor_pointer();
             #[cfg(all(test, target_os = "linux"))]
@@ -4123,6 +4151,7 @@ impl Explorer {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
+                    if !this.inspector_targets(tab,&paths) { return; }
                     this.context_menu = None;
                     this.set_label(paths.to_vec(), Some(label), cx);
                 })));
@@ -4135,6 +4164,7 @@ impl Explorer {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
+                    if !this.inspector_targets(tab,&paths) { return; }
                     this.context_menu = None;
                     this.set_label(paths.to_vec(), None, cx);
                 })));

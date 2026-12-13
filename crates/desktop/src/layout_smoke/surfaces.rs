@@ -50,6 +50,7 @@ pub(super) fn check(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
             RECTS.with_borrow(|r|assert_eq!(r["choose-label"],dots));
         }
     }
+    check_inspector_target(win,cx,entity,&files);
     // A modal above the selected tiles owns its commands, not the inspector.
     send_key(win,cx,"ctrl-shift-n");
     let cancel = rect("dialog-cancel");
@@ -68,6 +69,34 @@ pub(super) fn check(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
     });
     draw(win,cx);
     check_menu_focus(win,cx,entity);
+}
+
+// A new selection can arrive before the inspector is painted again.
+// A late click must neither target the new pair nor relabel the old one.
+fn check_inspector_target(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,files:&[PathBuf;2]) {
+    let third=files[0].parent().unwrap().join(format!("3-{FILTER}.dwg"));
+    let other=[files[1].clone(),third];
+    let select=|cx:&mut App,paths:&[PathBuf]| entity.update(cx,|ui,_| {
+        ui.marked=paths.to_vec().into();
+        ui.selected=paths.last().cloned();
+    });
+    for action in ["group-stage","choose-label","group-recycle","group-rename"] {
+        select(cx,files);
+        draw(win,cx);
+        let hit=rect(action).center();
+        select(cx,&other);
+        press_at(win,cx,MouseButton::Left,hit);
+        let ui=entity.read(cx);
+        assert!(ui.zone.items().is_empty(),"old inspector staged the replacement group");
+        assert!(files.iter().chain(other.iter()).all(|path|ui.label_of(path).is_none()),"stale label changed a file");
+        assert!(ui.confirm_recycle.is_none() && ui.bulk_rename.is_none(),"{action} switched its target");
+        assert_eq!(ui.selection(),other);
+    }
+    click("group-stage",win,cx);
+    assert_eq!(entity.read(cx).zone.items(),other);
+    entity.update(cx,|ui,_|ui.zone=Default::default());
+    select(cx,files);
+    draw(win,cx);
 }
 
 /// Exercise the same folder menu path as native frames 25 and 26.

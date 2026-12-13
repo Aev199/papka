@@ -29,7 +29,8 @@ pub(crate) fn probe(key: &'static str) -> impl IntoElement {
 pub(crate) fn button_probe(button: gpui::Stateful<gpui::Div>, id: &gpui::ElementId) -> gpui::Stateful<gpui::Div> {
     if let gpui::ElementId::Name(name) = id {
         for key in ["empty-action","dialog-cancel","dialog-confirm","card-add","card-cancel","card-save","transfer-copy-errors","transfer-retry","conflict-keep","conflict-replace","conflict-cancel","comparison-left","comparison-right",
-                    "comparison-cancel","comparison-overwrite","comparison-close","comparison-again","bulk-apply","bulk-cancel"] {
+                    "comparison-cancel","comparison-overwrite","comparison-close","comparison-again","bulk-apply","bulk-cancel",
+                    "group-stage","group-recycle","group-rename"] {
             if name.as_ref() == key { return button.child(probe(key)); }
         }
     }
