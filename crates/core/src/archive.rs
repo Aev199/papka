@@ -238,6 +238,30 @@ fn publish(source: &Path, target: &Path) -> io::Result<()> {
     }
 }
 
+#[derive(Debug)]
+struct PublishFailure {
+    destination: PathBuf,
+    error: io::Error,
+    completed: usize,
+}
+
+impl std::fmt::Display for PublishFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "Не удалось опубликовать «{}»: {}. Уже завершённых элементов: {}",
+            self.destination.display(), self.error, self.completed)
+    }
+}
+impl std::error::Error for PublishFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.error) }
+}
+
+/// A multi-item extraction may already have published complete items.
+/// The UI must not infer this from the localized message.
+pub fn published_before_error(error: &io::Error) -> usize {
+    error.get_ref().and_then(|cause|cause.downcast_ref::<PublishFailure>())
+        .map_or(0,|failure|failure.completed)
+}
+
 /// Rename each complete staged top without replacing an existing object.
 /// In case of a publish-time failure, already published complete items
 /// remain intact and the error explicitly reports their count.
@@ -247,9 +271,9 @@ fn publish_tops(tops: &[(PathBuf, PathBuf)], target: &Path) -> io::Result<Vec<Pa
         if !source.exists() { continue; }
         let destination = crate::operations::free_destination(target, name, &created);
         if let Err(error) = publish(source, &destination) {
-            return Err(io::Error::other(format!(
-                "Не удалось опубликовать «{}»: {error}. Уже завершённых элементов: {}",
-                destination.display(), created.len())));
+            return Err(io::Error::other(PublishFailure {
+                destination, error, completed: created.len(),
+            }));
         }
         created.push(destination);
     }
@@ -411,6 +435,25 @@ fn extract_unguarded(archive: &Path, selected: &[String], target: &Path,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_files_are_reported_even_if_a_later_publication_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::write(&a,b"first").unwrap();
+        fs::write(&b,b"second").unwrap();
+        // Deliberately absent parent forces failure at publication, not decoding.
+        let error = publish_tops(&[("a".into(),a),("absent/b".into(),b.clone())],&target).unwrap_err();
+        assert_eq!(published_before_error(&error),1);
+        assert!(error.to_string().contains("завершённых элементов: 1"));
+        assert_eq!(fs::read(target.join("a")).unwrap(),b"first");
+        assert_eq!(fs::read(&b).unwrap(),b"second");
+        assert_eq!(published_before_error(&io::Error::other("неверный архив")),0);
+    }
+
     use std::io::Write;
 
     fn sample_zip(path: &Path) { sample_zip_with_invalid(path, true); }

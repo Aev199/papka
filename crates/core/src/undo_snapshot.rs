@@ -21,6 +21,12 @@ struct Item {
 pub(crate) struct Snapshot(Vec<Item>);
 
 impl Snapshot {
+    /// Compare the file details reviewed by the user with the very same
+    /// snapshot that will guard execution. No second filesystem pass.
+    pub(crate) fn matches_file(&self, size: u64, modified: Option<SystemTime>) -> bool {
+        matches!(self.0.as_slice(), [item] if !item.directory && item.size == size && item.modified == modified)
+    }
+
     pub(crate) fn capture(root: &Path) -> io::Result<Self> {
         let mut items = Vec::new();
         for next in walkdir::WalkDir::new(root).follow_links(false) {

@@ -13,6 +13,7 @@ const PHRASES: &[(&str, &str)] = &[
     ("Too many visible directories to watch (maximum 32)", "открыто больше 32 папок, автообновление — только для первых"),
     ("Filesystem watcher unavailable", "уведомления файловой системы недоступны"),
     ("Created file or folder changed since the action; undo refused", "Созданный файл или папка изменились после операции, отмена запрещена"),
+    ("File changed since replace confirmation", "Файл изменился после проверки. Сравните версии заново и повторите передачу"),
     ("Destination already exists", "Объект с таким именем уже существует, замена запрещена"),
     ("No-overwrite moves are implemented for Windows only", "Безопасный перенос без перезаписи работает только в Windows"),
     ("Cannot move or copy a folder inside itself", "Нельзя переместить или скопировать папку внутрь самой себя"),

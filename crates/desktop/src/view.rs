@@ -342,7 +342,10 @@ pub(crate) fn text_button(id: impl Into<ElementId>, label: impl Into<SharedStrin
         ButtonKind::Ghost => (RAISED, HOVER, TEXT, BORDER_STRONG),
     };
     let id=id.into();
-    div().id(id.clone()).relative().overflow_hidden().flex_none().h(px(ui::DIALOG_BUTTON_HEIGHT)).px_3().rounded(px(ui::CONTROL_RADIUS)).flex().items_center()
+    let button = div().id(id.clone());
+    #[cfg(all(test, target_os = "linux"))]
+    let button = crate::layout_smoke::button_probe(button,&id);
+    button.relative().overflow_hidden().flex_none().h(px(ui::DIALOG_BUTTON_HEIGHT)).px_3().rounded(px(ui::CONTROL_RADIUS)).flex().items_center()
         .justify_center().bg(rgb(bg)).border_1().border_color(rgb(frame)).text_color(rgb(fg)).cursor_pointer()
         .on_hover(|_,window,_|window.refresh())
         .active(|style|style.opacity(0.8))
@@ -543,14 +546,14 @@ impl Explorer {
                     .flex().items_center().justify_center().invisible().group_hover("tab",|style|style.visible())
                     .when(active,|row|row.visible()).hover(|style|style.bg(rgb(PRESSED)))
                     .child(small_icon("fm/x.svg",TEXT_MUTED))
-                    .on_click(cx.listener(move |this,_,_,cx| {cx.stop_propagation();this.focus_group(group,cx);this.close_tab_impl(index,true,cx);}))))
+                    .on_click(cx.listener(move |this,_,_,cx| {cx.stop_propagation();this.close_tab_impl(group,index,true,cx);}))))
                 .on_click(cx.listener(move |this,_,_,cx| {cx.stop_propagation();this.switch_group_tab(group,index,cx);} ))
                 .when(index!=active_index,|tab|tab.on_mouse_move(cx.listener(move |this,_,_,cx| this.spring_hover(crate::spring::SpringTarget::Tab(group,index),cx))))
                 // A tab only opens under dragged files; releasing there does nothing.
                 .on_mouse_move(cx.listener(|this,_,_,cx| this.drag_over(crate::DropAt::Nothing,cx)))
                 .on_drag(TabDrag {group,index,title:titles[index].clone()},|drag: &TabDrag,position,_,cx|
                     cx.new(|_|FileDragPreview::new(drag.title.clone(),position,None)))
-                .on_mouse_down(MouseButton::Middle,cx.listener(move |this,_,_,cx| {cx.stop_propagation();this.focus_group(group,cx);this.close_tab_impl(index,true,cx);} ))
+                .on_mouse_down(MouseButton::Middle,cx.listener(move |this,_,_,cx| {cx.stop_propagation();this.close_tab_impl(group,index,true,cx);} ))
                 .on_mouse_down(MouseButton::Left,cx.listener(|_,_,_,cx|cx.stop_propagation()))
                 .on_mouse_down(MouseButton::Right,cx.listener(move |this,event: &MouseDownEvent,_,cx| {
                     this.focus_group(group,cx);
@@ -638,7 +641,7 @@ impl Explorer {
         let reveal = self.motion.modes.remove(&group).and_then(|change| {
             let current = self.pane_path(group);
             if !change.belongs_to(tab_id, &current) { return None; }
-            let animate = change.animate && crate::theme::animations() && !self.renaming
+            let animate = change.animate && crate::theme::animations() && self.renaming.is_none()
                 && self.marquee.is_none() && !self.dragging_files(cx);
             if let Some(spatial) = self.motion.spatial.get(&group) {
                 if animate { spatial.begin(&current, now); } else { spatial.cancel(); }
@@ -864,36 +867,76 @@ impl Explorer {
     fn comparison_view(&self, comparison:&crate::compare::Comparison, phase:crate::popup_motion::Phase, cx: &mut Context<Self>) -> AnyElement {
         use filemanager_core::folder_compare::Difference::*;
         let (to_right, to_left) = (comparison.count(true), comparison.count(false));
-        let side = |side: &Option<filemanager_core::folder_compare::Side>, is_dir: bool| match side {
-            Some(s) if is_dir => "папка".to_string(),
-            Some(s) => format!("{} · {}", format_size(s.size), s.modified.map(format_time).unwrap_or_default()),
-            None => "—".into(),
-        };
         let body: AnyElement = match &comparison.rows {
             None => div().p_4().text_color(rgb(TEXT_DIM)).child("Сравниваем…").into_any_element(),
             Some(Err(error)) => div().p_4().text_color(rgb(DANGER)).child(format!("Сравнить не удалось: {error}")).into_any_element(),
             Some(Ok(rows)) if rows.is_empty() => div().p_4().text_color(rgb(SUCCESS)).child("Папки совпадают: имена, размеры и даты одинаковы.").into_any_element(),
             Some(Ok(rows)) => {
-                let shown = rows.iter().take(2000).map(|row| {
-                    let (mark, color, tip) = match row.difference {
-                        OnlyLeft => ("→", ACCENT, "Только слева"),
-                        OnlyRight => ("←", ACCENT, "Только справа"),
-                        LeftNewer => ("→", SUCCESS, "Слева новее"),
-                        RightNewer => ("←", SUCCESS, "Справа новее"),
-                        SizeDiffers => ("≠", WARNING, "Дата одинаковая, размер разный — решите сами"),
-                    };
-                    div().h(px(24.)).flex().items_center().gap_2().px_2().text_size(px(ui::SECONDARY_TEXT))
-                        .child(div().w(px(18.)).flex_none().text_color(rgb(color)).child(mark))
-                        .child(div().w(px(110.)).flex_none().text_color(rgb(TEXT_DIM)).truncate().child(tip))
-                        .child(div().flex_1().min_w_0().truncate().text_color(rgb(TEXT)).child(row.relative.display().to_string()))
-                        .child(div().w(px(170.)).flex_none().truncate().text_color(rgb(TEXT_MUTED)).child(side(&row.left, row.is_dir)))
-                        .child(div().w(px(170.)).flex_none().truncate().text_color(rgb(TEXT_MUTED)).child(side(&row.right, row.is_dir)))
-                });
-                div().id("comparison-rows").flex_1().min_h_0().overflow_y_scroll().flex().flex_col()
-                    .children(shown)
-                    .when(rows.len() > 2000, |list| list.child(div().p_2().text_color(rgb(TEXT_DIM)).child(format!("Показаны первые 2000 из {}", rows.len()))))
+                // The plan covers all rows. Keep every one inspectable without
+                // materializing thousands of GPUI children on every redraw.
+                let rows = rows.clone();
+                let list = uniform_list("comparison-rows",rows.len(),move |range,_,_| {
+                    range.map(|index| {
+                        let row = &rows[index];
+                        let (mark, color, tip) = match row.difference {
+                            OnlyLeft => ("→", ACCENT, "Только слева"),
+                            OnlyRight => ("←", ACCENT, "Только справа"),
+                            LeftNewer => ("→", SUCCESS, "Слева новее"),
+                            RightNewer => ("←", SUCCESS, "Справа новее"),
+                            SizeDiffers => ("≠", WARNING, "Разный размер"),
+                            TypeDiffers => ("≠", WARNING, "Файл и папка"),
+                        };
+                        let (left, right) = crate::compare::side_labels(row);
+                        let path = row.relative.display().to_string();
+                        let line = div().relative().h(px(24.)).flex().items_center().gap_2().px_2().text_size(px(ui::SECONDARY_TEXT));
+                        #[cfg(all(test, target_os="linux"))]
+                        let line = line.child(crate::layout_smoke::probe("comparison-row"))
+                            .when(index == 0, |row| row.child(crate::layout_smoke::probe("comparison-first")))
+                            .when(index + 1 == rows.len(), |row| row.child(crate::layout_smoke::probe("comparison-last")));
+                        line.child(div().w(px(18.)).flex_none().text_color(rgb(color)).child(mark))
+                            .child(div().w(px(110.)).flex_none().text_color(rgb(TEXT_DIM)).truncate().child(tip))
+                            .child(div().id(("comparison-path",index)).flex_1().min_w_0().truncate().text_color(rgb(TEXT))
+                                .child(path.clone()).tooltip(move |window,cx| Tooltip::new(path.clone()).build(window,cx)))
+                            .child(div().w(px(170.)).flex_none().truncate().text_color(rgb(TEXT_MUTED)).child(left))
+                            .child(div().w(px(170.)).flex_none().truncate().text_color(rgb(TEXT_MUTED)).child(right))
+                    }).collect::<Vec<_>>()
+                }).track_scroll(&comparison.scroll).flex_1().min_h_0().pr(px(12.));
+                div().relative().flex_1().min_h_0().flex().flex_col().overflow_hidden()
+                    .child(list)
+                    .child(div().absolute().inset_0().child(gpui_component::scroll::Scrollbar::vertical(&comparison.scroll)))
                     .into_any_element()
             }
+        };
+        let request = comparison.request_id;
+        let footer = div().p_3().flex_none().flex().flex_col().gap_2().border_t_1().border_color(rgb(BORDER));
+        let footer = if let Some(approval) = comparison.approval {
+            let (direction, count, target) = if approval.to_right {
+                ("вправо", to_right, &comparison.right)
+            } else { ("влево", to_left, &comparison.left) };
+            let path = target.display().to_string();
+            footer
+                .child(div().text_size(px(ui::SECONDARY_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(DANGER))
+                    .child(format!("Скопировать {direction} ({count})? Безвозвратных замен: {}. Корзины здесь нет.",approval.replacements)))
+                .child(div().id("comparison-destination").text_size(px(ui::SECONDARY_TEXT)).truncate().text_color(rgb(TEXT))
+                    .child(format!("Куда: {path}")).tooltip(move |window,cx| Tooltip::new(path.clone()).build(window,cx)))
+                .child(div().flex().items_center().justify_between().gap_2()
+                    .child(text_button("comparison-overwrite","Заменить безвозвратно",ButtonKind::Danger)
+                        .on_click(cx.listener(move |this,_,_,cx| this.answer_sync(approval.token,true,cx))))
+                    .child(text_button("comparison-cancel","Отмена",ButtonKind::Primary)
+                        .on_click(cx.listener(move |this,_,_,cx| this.answer_sync(approval.token,false,cx)))))
+        } else {
+            footer
+                .child(div().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
+                    .child("Сравнение по имени, размеру и дате. Новые версии заменят старые. Строки ≠ не копируются."))
+                .child(div().flex().flex_wrap().items_center().justify_end().gap_2()
+                    .child(text_button("comparison-again", "Сравнить снова", ButtonKind::Ghost)
+                        .on_click(cx.listener(move |this,_,_,cx| this.rerun_comparison(request, cx))))
+                    .child(text_button("comparison-left", format!("← Скопировать влево ({to_left})"), if to_left > 0 { ButtonKind::Primary } else { ButtonKind::Ghost })
+                        .when(to_left > 0, |b| b.on_click(cx.listener(move |this,_,_,cx| this.request_sync(request,false,cx)))))
+                    .child(text_button("comparison-right", format!("Скопировать вправо ({to_right}) →"), if to_right > 0 { ButtonKind::Primary } else { ButtonKind::Ghost })
+                        .when(to_right > 0, |b| b.on_click(cx.listener(move |this,_,_,cx| this.request_sync(request,true,cx)))))
+                    .child(text_button("comparison-close", "Закрыть", ButtonKind::Ghost)
+                        .on_click(cx.listener(move |this,_,_,cx| this.close_comparison(request,cx)))))
         };
         let card = div().id("comparison").w(gpui::relative(0.85)).h(gpui::relative(0.85)).flex().flex_col()
             .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG))
@@ -907,17 +950,7 @@ impl Explorer {
                 .child(div().w(px(136.)).flex_none()).child(div().flex_1().child("Путь"))
                 .child(div().w(px(170.)).flex_none().child("Слева")).child(div().w(px(170.)).flex_none().child("Справа")))
             .child(body)
-            .child(div().p_3().flex().items_center().gap_2().border_t_1().border_color(rgb(BORDER))
-                .child(div().flex_1().min_w_0().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
-                    .child("Сравниваются имена, размеры и даты. Новый файл заменяет старый, старый уходит в Корзину."))
-                .child(text_button("comparison-again", "Сравнить снова", ButtonKind::Ghost)
-                    .on_click(cx.listener(|this,_,_,cx| this.rerun_comparison(cx))))
-                .child(text_button("comparison-left", format!("← Скопировать влево ({to_left})"), if to_left > 0 { ButtonKind::Primary } else { ButtonKind::Ghost })
-                    .when(to_left > 0, |b| b.on_click(cx.listener(|this,_,_,cx| this.sync_comparison(false, cx)))))
-                .child(text_button("comparison-right", format!("Скопировать вправо ({to_right}) →"), if to_right > 0 { ButtonKind::Primary } else { ButtonKind::Ghost })
-                    .when(to_right > 0, |b| b.on_click(cx.listener(|this,_,_,cx| this.sync_comparison(true, cx)))))
-                .child(text_button("comparison-close", "Закрыть", ButtonKind::Ghost)
-                    .on_click(cx.listener(|this,_,_,cx| {this.comparison=None;cx.notify();}))));
+            .child(footer);
         div().id("comparison-backdrop").absolute().inset_0().flex().items_center().justify_center()
             .bg(rgba(0x0000008C))
             .child(card.mt(px(6.*(1.-phase.alpha))))
@@ -1020,6 +1053,9 @@ impl Explorer {
             _ => div().into_any_element(),
         };
         let (open, preview) = (path.clone(), path.clone());
+        let open_button = text_button("quick-look-open", "Открыть", ButtonKind::Ghost);
+        #[cfg(all(test, target_os = "linux"))]
+        let open_button = open_button.child(crate::layout_smoke::probe("quick-look-open"));
         let document = crate::quick_look::is_document(&path);
         let card = div().id("quick-look").w(gpui::relative(0.8)).h(gpui::relative(0.85)).flex().flex_col()
             .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG))
@@ -1027,13 +1063,10 @@ impl Explorer {
             .child(div().h(px(40.)).flex_none().px_3().flex().items_center().gap_2().border_b_1().border_color(rgb(BORDER))
                 .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(name))
                 .when(document, |bar| bar.child(text_button("quick-look-preview", "Подробный предпросмотр", ButtonKind::Ghost)
-                    .on_click(cx.listener(move |this,_,_,cx| {this.quick_look=None;this.open_document_preview(preview.clone(),cx);}))))
-                .child(text_button("quick-look-open", "Открыть", ButtonKind::Ghost)
                     .on_click(cx.listener(move |this,_,_,cx| {
-                        this.quick_look=None;
-                        let side=this.active_side();
-                        this.open_entry(open.clone(), open.is_dir(), side, cx);
-                    })))
+                        if this.take_current_preview(&preview,cx) { this.open_document_preview(preview.clone(),cx); }
+                    }))))
+                .child(open_button.on_click(cx.listener(move |this,_,_,cx| this.open_current_item(Some(&open),cx))))
                 .child(icon_button("quick-look-close","fm/x.svg","Закрыть (Пробел, Esc)",false,true)
                     .on_click(cx.listener(|this,_,_,cx| {this.close_quick_look(cx);}))))
             .child(div().flex_1().min_h_0().p_2().flex().items_center().justify_center().child(body))
@@ -1465,20 +1498,22 @@ impl Explorer {
         for (index, name) in self.workspace_names.iter().enumerate() {
             let open_name = name.clone();
             let delete_name = name.clone();
+            let row = sidebar_row_style(div().id(SharedString::from(format!("workspace-{name}")))
+                .group("workspace").mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(),
+                self.browser.project_group(name).is_some());
+            #[cfg(all(test, target_os = "linux"))]
+            let row = row.child(crate::layout_smoke::probe("workspace-row"));
             body = body.child(
-                sidebar_row_style(div().id(SharedString::from(format!("workspace-{name}")))
-                    .group("workspace").mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(),
-                    self.browser.project_group(name).is_some())
-                    .child(icon("fm/sidebar-project.svg", if self.browser.project_group(name).is_some() { ACCENT } else { TEXT_MUTED }))
+                row.child(icon("fm/sidebar-project.svg", if self.browser.project_group(name).is_some() { ACCENT } else { TEXT_MUTED }))
                     .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                     .child(div().id(("workspace-delete", index)).size(px(20.)).rounded_sm().flex()
                         .items_center().justify_center().invisible().group_hover("workspace", |style| style.visible())
                         .hover(|style| style.bg(rgb(PRESSED)))
-                        .child(small_icon("fm/x.svg", TEXT_DIM))
-                        .tooltip(|window, cx| Tooltip::new("Удалить проект").build(window, cx))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .child(small_icon("fm/trash.svg", TEXT_DIM))
+                        .tooltip(|window, cx| Tooltip::new("Удалить проект из Papka…").build(window, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.delete_workspace(&delete_name, cx);
+                            this.begin_delete_workspace(&delete_name, window, cx);
                         })))
                     .on_click(cx.listener(move |this, _, _, cx| this.restore_workspace(&open_name, cx)))
             );
@@ -1523,7 +1558,7 @@ impl Explorer {
                     .child(icon("fm/sidebar-server.svg",if active {ACCENT}else{TEXT_MUTED}))
                     .child(div().flex_1().min_w_0().truncate().child(share.label.clone()))
                     .tooltip(move |window,cx|Tooltip::new(tip.clone()).build(window,cx))
-                    .on_click(cx.listener(move |this,_,_,cx|this.open_network_location(target.clone(),cx))));
+                    .on_click(cx.listener(move |this,_,_,cx| { this.open_network_location(target.clone(),cx); })));
             }
             side=side.child(crate::disclosure_motion::reveal("sidebar-body-Сеть".into(),open("Сеть"),height,body.into_any_element()));
         }
@@ -1707,7 +1742,7 @@ impl Explorer {
             let now=std::time::Instant::now();
             let tab=self.browser.group(side).map_or(0,|g|g.tabs[g.active_tab].id() as usize);
             let animate=crate::theme::animations() && self.column_resize.is_none() && self.marquee.is_none()
-                && !self.renaming && !self.dragging_files(cx)
+                && self.renaming.is_none() && !self.dragging_files(cx)
                 && !self.motion.spatial.get(&side).is_some_and(|m|m.active());
             let presence=self.motion.column_presence.entry(side).or_default();
             presence.observe(tab,&folders,&widths,pane_width,scroll.offset().x/px(1.),now,animate);
@@ -2065,11 +2100,11 @@ impl Explorer {
         if let Some((listing, indices)) = self.folder_view(side, &folder) {
             let motion_key=(side,folder.clone());let now=std::time::Instant::now();
             if self.motion.rows.get(&motion_key).is_some_and(|m|!m.active(now)||!m.matches(&indices)||!std::sync::Arc::ptr_eq(&m.listing,&listing))
-                || !crate::theme::animations() || self.renaming || self.marquee.is_some() || self.dragging_files(cx) {
+                || !crate::theme::animations() || self.renaming.is_some() || self.marquee.is_some() || self.dragging_files(cx) {
                 self.motion.rows.remove(&motion_key);
             }
             if self.motion.lists.get(&motion_key).is_some_and(|m|!m.active(now)||!m.matches(&indices)||!std::sync::Arc::ptr_eq(&m.listing,&listing))
-                || !crate::theme::animations() || self.renaming || self.marquee.is_some() || self.dragging_files(cx) {
+                || !crate::theme::animations() || self.renaming.is_some() || self.marquee.is_some() || self.dragging_files(cx) {
                 self.motion.lists.remove(&motion_key);
             }
             if indices.is_empty() {
@@ -2133,7 +2168,7 @@ impl Explorer {
             }
             // Only the current folder is shared by all three presentation modes.
             let spatial_frame=if folder==self.pane_path(side) {
-                let animate=crate::theme::animations() && !self.renaming && self.marquee.is_none() && !self.dragging_files(cx);
+                let animate=crate::theme::animations() && self.renaming.is_none() && self.marquee.is_none() && !self.dragging_files(cx);
                 // Retain the last actually presented geometry even at rest.
                 // This does not request frames; a delayed mode command can
                 // still start from the last visible source without a warm-up.
@@ -2176,12 +2211,12 @@ impl Explorer {
                 let per_row = crate::thumbs::columns(self.pane_width_for(side));
                 self.thumb_columns.insert(side, per_row);
                 let rows = count.div_ceil(per_row);
-                let entry_clock = if !self.dragging_files(cx) && !self.renaming && self.marquee.is_none()
+                let entry_clock = if !self.dragging_files(cx) && self.renaming.is_none() && self.marquee.is_none()
                     && !self.motion.spatial.get(&side).is_some_and(|m|m.active()) {
                     self.motion.thumbnail_entrance(side)
                 } else {None};
                 let list_id = SharedString::from(format!("{list_id}-grid-{per_row}-{}",crate::thumbs::size()));
-                let instant = !crate::theme::animations() || self.renaming || self.marquee.is_some()
+                let instant = !crate::theme::animations() || self.renaming.is_some() || self.marquee.is_some()
                     || self.motion.spatial.get(&side).is_some_and(|m|m.active())
                     || (self.dragging_files(cx) && !manual_mode);
                 let moving = self.motion.grids.entry(side).or_default().prepare(&folder, &listing, indices.clone(), per_row,
@@ -2319,6 +2354,35 @@ impl Explorer {
         column.into_any_element()
     }
 
+    /// A folded drawing must have the same way back to its revisions in all views.
+    fn version_toggle(
+        &self, side: GroupId, folder: &Path, path: &Path, key: String, expanded: bool,
+        caption: impl IntoElement, cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let folder = folder.to_owned();
+        let toggle = div().id(SharedString::from(format!("stack-{}",path.display())));
+        #[cfg(all(test, target_os = "linux"))]
+        let toggle = toggle.child(crate::layout_smoke::probe("stack-toggle"));
+        let glyph = small_icon("fm/chevron-right.svg",themed(TEXT_DIM));
+        let chevron = match self.motion.rows.get(&(side,folder.clone()))
+            .and_then(|motion| motion.openness(&key,std::time::Instant::now())) {
+            Some(open) => glyph.with_transformation(gpui::Transformation::rotate(
+                gpui::radians(open * std::f32::consts::FRAC_PI_2))).into_any_element(),
+            None => crate::disclosure_motion::chevron(
+                SharedString::from(format!("stack-turn-{}",path.display())).into(),expanded,glyph).into_any_element(),
+        };
+        toggle.flex_none().flex().items_center().gap_0p5().cursor_pointer()
+            .tooltip(move |window,cx| Tooltip::new(if expanded {
+                "Скрыть прежние версии"
+            } else { "Показать прежние версии" }).build(window,cx))
+            .child(caption).child(chevron)
+            .on_mouse_down(MouseButton::Left, |_,_,cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this,_,_,cx| {
+                cx.stop_propagation();
+                this.toggle_stack(&folder,&key,cx);
+            }))
+    }
+
     /// A tile of the thumbnails view: the picture (or a large icon) and the
     /// name under it; clicks, drags and the menu work as on a list row.
     fn tile(&mut self, entry: &Entry, folder: &Path, side: GroupId, position: usize, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -2338,7 +2402,7 @@ impl Explorer {
         let picture = if is_dir || entry.size == 0 { None } else { self.thumb(&path, cx) };
         let (icon_path, tint) = entry_icon(entry);
         let right_target = is_dir && self.right_drag.as_ref().filter(|drag| drag.active).and_then(|drag| drag.target.as_ref()) == Some(&path);
-        let renaming = self.renaming && focused_pane && self.selected.as_ref() == Some(&path);
+        let renaming = self.renaming.is_some() && focused_pane && self.selected.as_ref() == Some(&path);
         let mut tile = div().id(SharedString::from(format!("tile-{}", path.display())))
             .w(px(morph.as_ref().map_or(tile_w,|m|m.size.x))).h(px(morph.as_ref().map_or(tile_h,|m|m.size.y))).flex_none().p_1().flex().flex_col().items_center().gap_1()
             .rounded(px(ui::CONTROL_RADIUS)).cursor_pointer().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(if entry.hidden { TEXT_MUTED } else { TEXT }))
@@ -2371,7 +2435,7 @@ impl Explorer {
                 }));
         tile = if renaming {
             tile.child(div().w_full().h(px(24.)).flex().items_center().text_color(rgb(TEXT))
-                .child(Input::new(&self.rename_input).xsmall().h(px(22.)).w_full().text_size(px(ui::SECONDARY_TEXT))))
+                .child(Input::new(&self.rename_input).readonly(self.rename_pending()).xsmall().h(px(22.)).w_full().text_size(px(ui::SECONDARY_TEXT))))
         } else {
             // The work label, as a dot before the name.
             let label = self.label_of(&path).map(|label| div().size(px(8.)).flex_none().rounded_full().bg(gpui::rgb(crate::labels::color(label))));
@@ -2380,6 +2444,18 @@ impl Explorer {
                 .child(div().min_w_0().text_center().line_clamp(2).line_height(px(16.))
                     .on_prepaint(track_shared_label(self.motion.spatial.get(&side).filter(|_|folder==self.pane_path(side)).cloned(),path.clone())).child(entry.name.clone())))
         };
+        if !renaming && let Some(Stacked::Head { key, others, expanded, .. }) = self.stack_role(side,folder,&path) {
+            // The count overlays only the picture. Expanding does not move the
+            // label, the work dot or the hit area of the disclosure itself.
+            let count = div().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT)).child(format!("+{others}"));
+            let toggle = self.version_toggle(side,folder,&path,key,expanded,count,cx)
+                .absolute().top(px(5.)).right(px(5.)).h(px(22.)).px_1()
+                .rounded(px(ui::CONTROL_RADIUS)).border_1().border_color(rgb(BORDER))
+                .bg(rgb(SURFACE)).hover(|style| style.bg(rgb(HOVER)));
+            tile = tile.child(toggle);
+            #[cfg(all(test, target_os = "linux"))]
+            { tile = tile.child(crate::layout_smoke::probe("stack-tile")); }
+        }
         }
         if renaming {
             return tile.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
@@ -2520,10 +2596,10 @@ impl Explorer {
             None => div().flex_1().min_w_0(),
         };
         // F2 edits the name in place; Enter applies, Esc or a click elsewhere cancels.
-        row = if self.renaming && side == self.active_side() && self.selected.as_ref() == Some(&path) {
+        row = if self.renaming.is_some() && side == self.active_side() && self.selected.as_ref() == Some(&path) {
             // A compact field that fits the 24 px row and starts where the name does.
             row.child(name_cell().h(px(row_height())).flex().items_center().ml(px(-5.)).mr(px(5.)).text_color(rgb(TEXT))
-                .child(Input::new(&self.rename_input).xsmall().h(px(20.)).w_full().text_size(px(ui::BODY_TEXT))))
+                .child(Input::new(&self.rename_input).readonly(self.rename_pending()).xsmall().h(px(20.)).w_full().text_size(px(ui::BODY_TEXT))))
         } else {
             let badge = |text: String| div().flex_none().px_1p5().rounded_sm().text_size(px(ui::CAPTION_TEXT))
                 .bg(rgb(crate::palette::mix(themed(ACCENT_SOFT), themed(BORDER), ink))).text_color(rgb(themed(TEXT_MUTED)))
@@ -2548,21 +2624,8 @@ impl Explorer {
             let name = name_cell().flex().items_center().gap_1p5().child(label);
             let name = match &stack {
                 Some(Stacked::Head { key, label, others, expanded }) => {
-                    let (folder_key, key) = (folder.to_path_buf(), key.clone());
-                    let expanded = *expanded;
-                    name.child(div().id(SharedString::from(format!("stack-{}", path.display())))
-                        .flex_none().flex().items_center().gap_0p5().cursor_pointer()
-                        .tooltip(move |window, cx| Tooltip::new(if expanded { "Скрыть прежние версии" } else { "Показать прежние версии" }).build(window, cx))
-                        .child(badge(format!("{label} +{others}")))
-                        .child(match self.motion.rows.get(&(side,folder.to_path_buf())).and_then(|m|m.openness(&key,std::time::Instant::now())) {
-                            Some(open)=>small_icon("fm/chevron-right.svg",themed(TEXT_DIM)).with_transformation(gpui::Transformation::rotate(gpui::radians(open*std::f32::consts::FRAC_PI_2))).into_any_element(),
-                            None=>crate::disclosure_motion::chevron(SharedString::from(format!("stack-turn-{}",path.display())).into(),expanded,small_icon("fm/chevron-right.svg",themed(TEXT_DIM))).into_any_element(),
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_stack(&folder_key, &key, cx);
-                        })))
+                    name.child(self.version_toggle(side,folder,&path,key.clone(),*expanded,
+                        badge(format!("{label} +{others}")),cx))
                 }
                 Some(Stacked::Member { label, .. }) => name.child(badge(label.clone())),
                 None => name,
@@ -2632,7 +2695,7 @@ impl Explorer {
         // While the name is edited the mouse belongs to the text field:
         // pressing and moving selects text, it must not drag the file or
         // start a frame selection in the column.
-        if self.renaming && side == self.active_side() && self.selected.as_ref() == Some(&path) {
+        if self.renaming.is_some() && side == self.active_side() && self.selected.as_ref() == Some(&path) {
             return row.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).into_any_element();
         }
         // Dragging a selected row carries the whole selection.
@@ -2762,8 +2825,9 @@ impl Explorer {
                             if !this.search.accepts_row(generation, index, &reveal) { return; }
                             this.reveal_search_hit(reveal.clone(), false, cx);
                         }})))
-                    .on_click(cx.listener({ let reveal = reveal.clone(); move |this, event: &ClickEvent, _, cx| {
+                    .on_click(cx.listener({ let reveal = reveal.clone(); move |this, event: &ClickEvent, window, cx| {
                         if !this.search.accepts_row(generation, index, &reveal) { return; }
+                        this.leave_filter_input(window,cx);
                         if this.is_double_click(event, &reveal) {
                             this.open_search_hit(index, cx);
                         } else {
@@ -2772,8 +2836,9 @@ impl Explorer {
                             cx.notify();
                         }
                     }}))
-                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| {
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, window, cx| {
                         if !this.search.accepts_row(generation, index, &reveal) { return; }
+                        this.leave_filter_input(window,cx);
                         this.search.select_row(index);
                         cx.notify();
                     }))
@@ -2937,8 +3002,7 @@ impl Explorer {
                         .child(tip.clone()).tooltip(move |window,cx|Tooltip::new(tip.clone()).build(window,cx)))
                     .child(icon_button("inspector-copy-path","fm/copy.svg","Копировать путь",false,true)
                         .on_click(cx.listener(move |this,_,_,cx|this.copy_path(&copy_target,cx)))));
-                if let Some(undo) = self.undo_stack.last() {
-                    let label = format!("Отменить: {}", undo.label);
+                if let Some(label) = self.undo_stack.last().and_then(crate::Undo::command_label) {
                     let tip = format!("{label} (Ctrl+Z)");
                     panel = panel.child(
                         text_button("undo-last", label, ButtonKind::Ghost).min_w_0()
@@ -3347,12 +3411,14 @@ impl Explorer {
                     .tooltip(move |window,cx| Tooltip::new(cancel).build(window,cx))
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_transfer(0,cx))));
         } else {
-            if self.transfers.retry_count() > 0 && !self.transfers.panel_visible() {
-                let retry = format!("Повторить сбойные ({})", self.transfers.retry_count());
+            if let Some(report) = &self.transfers.report && self.transfers.retry_count() > 0 && !self.transfers.panel_visible()
+                && !self.transfers.busy && self.transfers.pending.is_none() {
+                let id = report.id;
+                let retry = self.transfers.retry_hint();
                 row = row.child(chrome_control("retry-copy").flex_none().size(px(ui::STATUS_BUTTON_SIZE)).rounded_sm().flex().items_center().justify_center()
                     .cursor_pointer().hover(|style| style.bg(rgb(HOVER))).child(small_icon("fm/refresh.svg", ACCENT))
                     .tooltip(move |window,cx| Tooltip::new(retry.clone()).build(window,cx))
-                    .on_click(cx.listener(|this, _, _, cx| this.retry_failed(cx))));
+                    .on_click(cx.listener(move |this, _, _, cx| this.retry_failed(id,cx))));
             }
             if self.transfers.panel_hidden && (self.transfers.live.is_some() || self.transfers.report.is_some()) {
                 row = row.child(bar_button("transfer-unfold", "fm/copy.svg", "Окно переноса", false)
@@ -4106,9 +4172,9 @@ impl Explorer {
                 let tab_target = folder.clone();
                 let (f2, f6) = (folder.clone(), folder.clone());
                 let explorer_folder = folder.clone();
-                if let Some(undo) = self.undo_stack.last() {
+                if let Some(label) = self.undo_stack.last().and_then(crate::Undo::command_label) {
                     list = list
-                        .child(Self::menu_item("m-undo", "fm/undo.svg", format!("Отменить: {}", undo.label), "Ctrl+Z", false, true)
+                        .child(Self::menu_item("m-undo", "fm/undo.svg", label, "Ctrl+Z", false, true)
                             .menu_action(menu, "m-undo", true, None, cx, |this, _, _, cx| {
                                 this.context_menu = None;
                                 this.undo_last(cx);
@@ -4341,21 +4407,34 @@ impl Explorer {
     }
 
     fn conflict_content(&self)->Option<crate::popup_motion::Conflict> {
-        let (transfer,conflicts)=self.transfers.pending.as_ref()?;
-        Some(crate::popup_motion::Conflict{
-            target:browser::display_name(&transfer.target),recycle:filemanager_core::path_utils::has_recycle_bin(&transfer.target),total:conflicts.len(),
-            lines:conflicts.iter().take(4).map(|c|(c.source_size.is_none()&&c.existing_size.is_none(),browser::display_name(&c.source),crate::transfers::conflict_note(c))).collect(),
+        let prompt = self.transfers.pending.as_ref()?;
+        let (transfer,conflicts) = (&prompt.transfer,&prompt.conflicts);
+        let action = if transfer.copy { "Копирование" } else { "Перемещение" };
+        let display_path = filemanager_core::path_utils::normalize_extended_path;
+        Some(crate::popup_motion::Conflict {
+            id: prompt.id,
+            title: format!("{action} · совпадений: {}",conflicts.len()),
+            target: display_path(&transfer.target).display().to_string(),
+            recycle: filemanager_core::path_utils::has_recycle_bin(&transfer.target),
+            total: conflicts.len(),
+            lines: conflicts.iter().take(4).map(|c| (
+                transfer.zone.is_folder(&c.source), display_path(&c.source), crate::transfers::conflict_note(c),
+            )).collect(),
         })
     }
     fn conflict_dialog(&self,state:&crate::popup_motion::Conflict,phase:crate::popup_motion::Phase,window:&Window,cx:&mut Context<Self>)->AnyElement {
         let (card_width,card_height)=ui::dialog_geometry(window.viewport_size().width/px(1.),window.viewport_size().height/px(1.),460.,f32::MAX);
+        let id=state.id;
         let recycle=state.recycle;
         let mut list=div().id("conflict-lines").min_h_0().flex_1().overflow_y_scroll().flex().flex_col().gap_1().p_2().rounded(px(ui::CONTROL_RADIUS)).bg(rgb(SURFACE))
             .border_1().border_color(rgb(BORDER)).text_size(px(ui::SECONDARY_TEXT));
-        for (folder,name,note) in &state.lines {
-            list=list.child(div().flex().items_center().gap_2()
+        let target = state.target.clone();
+        for (index,(folder,path,note)) in state.lines.iter().enumerate() {
+            let source = path.display().to_string();
+            list=list.child(div().id(("conflict-source",index)).flex().items_center().gap_2()
+                .tooltip(move |window,cx| Tooltip::new(source.clone()).build(window,cx))
                 .child(small_icon(if *folder{"fm/folder-fill.svg"}else{"fm/file.svg"},TEXT_MUTED))
-                .child(div().flex().flex_col().min_w_0().child(div().truncate().child(name.clone()))
+                .child(div().flex().flex_col().min_w_0().child(div().truncate().child(browser::display_name(path)))
                     .when(!note.is_empty(),|d|d.child(div().truncate().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).child(note.clone())))));
         }
         let more=state.total.saturating_sub(state.lines.len());
@@ -4363,16 +4442,21 @@ impl Explorer {
         let dialog=div().id("conflict-dialog").w(px(card_width)).max_h(px(card_height)).min_h_0().p_4().flex().flex_col().gap_3()
             .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG)).mt(px(6.*(1.-phase.alpha)))
             .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
-            .child(div().text_size(px(ui::DIALOG_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).child(format!("Совпадают имена: {}",state.total)))
-            .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child(format!("В папке «{}» уже есть объекты с такими именами. {} Каталоги не заменяются.",state.target,
-                if recycle{"При замене прежние файлы отправляются в Корзину."}else{"Здесь нет Корзины (сетевая папка или съёмный диск): прежние файлы заменятся безвозвратно, как в Проводнике."})))
+            .child(div().flex().flex_col().gap_1()
+                .child(div().text_size(px(ui::DIALOG_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).child(state.title.clone()))
+                .child(div().id("conflict-destination").truncate().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT))
+                    .child(format!("Куда: {target}"))
+                    .tooltip(move |window,cx| Tooltip::new(target.clone()).build(window,cx))))
+            .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(if recycle {TEXT_MUTED} else {DANGER})).child(
+                if recycle { "Прежние файлы попадут в Корзину. Папки не заменяются." }
+                else { "Здесь нет Корзины. Прежние файлы заменятся безвозвратно. Папки не заменяются." }))
             .child(list)
             .child(text_button("conflict-replace",if recycle{"Заменить файлы — прежние в Корзину"}else{"Заменить файлы безвозвратно"},ButtonKind::Ghost)
-                .on_click(cx.listener(|this,_,_,cx|this.resolve_transfer(crate::ConflictChoice::Replace,cx))))
+                .on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::Replace,cx))))
             .child(div().flex().justify_end().gap_2()
-                .child(text_button("conflict-cancel","Отмена",ButtonKind::Ghost).on_click(cx.listener(|this,_,_,cx|this.resolve_transfer(crate::ConflictChoice::Cancel,cx))))
-                .child(text_button("conflict-skip","Пропустить",ButtonKind::Ghost).on_click(cx.listener(|this,_,_,cx|this.resolve_transfer(crate::ConflictChoice::Skip,cx))))
-                .child(text_button("conflict-keep","Сохранить оба",ButtonKind::Primary).on_click(cx.listener(|this,_,_,cx|this.resolve_transfer(crate::ConflictChoice::KeepBoth,cx)))));
+                .child(text_button("conflict-cancel","Отмена",ButtonKind::Ghost).on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::Cancel,cx))))
+                .child(text_button("conflict-skip","Пропустить",ButtonKind::Ghost).on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::Skip,cx))))
+                .child(text_button("conflict-keep","Сохранить оба",ButtonKind::Primary).on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::KeepBoth,cx)))));
         div().id("conflict-backdrop").absolute().inset_0().flex().items_center().justify_center()
             .bg(rgba(0x0000008C)).opacity(phase.alpha).child(dialog)
             .when(phase.closing,|view|view.child(crate::popup_motion::shield())).into_any_element()
@@ -4381,11 +4465,12 @@ impl Explorer {
     fn dialog_content(&self)->Option<crate::popup_motion::Prompt> {
         use crate::popup_motion::Prompt::*;
         if let Some(error)=&self.close_error {Some(CloseError(error.clone()))}
-        else if self.creating_folder {Some(NewItem{file:self.creating_file,path:self.creation_parent.clone().unwrap_or_else(||self.pane_path(self.active_side())).display().to_string()})}
+        else if self.creating_folder {Some(NewItem{file:self.creating_file,error:self.creation_error.clone(),pending:self.creation_pending,path:self.creation_parent.clone().unwrap_or_else(||self.pane_path(self.active_side())).display().to_string()})}
+        else if let Some(target)=&self.project_to_delete {Some(DeleteProject(target.clone()))}
         else if self.saving_workspace {Some(Project{count:self.browser.active_group().tabs.len(),error:self.project_error.clone()})}
-        else {self.confirm_recycle.as_ref().map(|plans|Delete{
-            what:match plans.as_slice(){[(path,_) ]=>format!("«{}»",browser::display_name(path)),many=>format!("Элементов: {} («{}» и другие)",many.len(),many.first().map(|(p,_)|browser::display_name(p)).unwrap_or_default())},
-            permanent:plans.iter().filter(|(_,plan)|plan.action==filemanager_core::operations::Action::Delete).count(),total:plans.len(),
+        else {self.confirm_recycle.as_ref().map(|pending|Delete{
+            what:match pending.plans.as_slice(){[(path,_) ]=>format!("«{}»",browser::display_name(path)),many=>format!("Элементов: {} («{}» и другие)",many.len(),many.first().map(|(p,_)|browser::display_name(p)).unwrap_or_default())},
+            permanent:pending.permanent,total:pending.plans.len(),approve:pending.approve,ticket:pending.ticket.clone(),
         })}
     }
 
@@ -4396,15 +4481,22 @@ impl Explorer {
             CloseError(error)=>("Сеанс не сохранён",div().flex().flex_col().gap_2()
                 .child("Остаться и повторить сохранение или закрыть окно без сохранения последних изменений?")
                 .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child(error.clone())).into_any_element(),"Закрыть без сохранения",ButtonKind::Danger),
-            NewItem{file,path}=>(if *file{"Новый файл"}else{"Новая папка"},div().flex().flex_col().gap_2()
+            NewItem{file,path,error,pending}=>(if *file{"Новый файл"}else{"Новая папка"},div().flex().flex_col().gap_2()
                 .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child(format!("В папке: {path}")))
-                .child(Input::new(&self.folder_input)).into_any_element(),"Создать",ButtonKind::Primary),
+                .child(Input::new(&self.folder_input).disabled(*pending))
+                .when_some(error.clone(),|body,error|body.child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER)).child(error)))
+                .into_any_element(),"Создать",ButtonKind::Primary),
             Project{count,error}=>("Создать проект",div().flex().flex_col().gap_2()
                 .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child(format!("Вкладки активной панели: {count}")))
                 .child(Input::new(&self.workspace_input))
                 .when_some(error.clone(),|body,error|body.child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER)).child(error)))
                 .into_any_element(),"Сохранить",ButtonKind::Primary),
-            Delete{what,permanent,total}=>{
+            DeleteProject(target)=>("Удалить проект из Papka?",div().flex().flex_col().gap_2()
+                .child(div().text_color(rgb(TEXT)).child(format!("«{}»",target.name)))
+                .child("Сохранённые вкладки, карточка с заметками и идентификатор проекта будут удалены безвозвратно.")
+                .child("Папка проекта и файлы на диске останутся.")
+                .into_any_element(),"Удалить проект",ButtonKind::Danger),
+            Delete{what,permanent,total,..}=>{
                 let (title,note,confirm)=if *permanent==0 {("Удалить в Корзину?","Объект можно будет восстановить из Корзины Windows.".to_owned(),"В Корзину")}
                     else if permanent==total {("Удалить безвозвратно?","Здесь нет Корзины Windows (сетевая папка или съёмный диск). Удалённое нельзя будет восстановить, Ctrl+Z не поможет.".to_owned(),"Удалить навсегда")}
                     else {("Удалить?",format!("{permanent} из {total} — в папках без Корзины Windows: они будут удалены безвозвратно. Остальные — в Корзину."),"Удалить")};
@@ -4413,6 +4505,12 @@ impl Explorer {
                     .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(if *permanent==0{TEXT_MUTED}else{DANGER})).child(note)).into_any_element(),confirm,ButtonKind::Danger)
             }
         };
+        let shown = state.clone();
+        let submitted = matches!(state,NewItem{pending:true,..});
+        let cancel_default = matches!(state,DeleteProject(_) | Delete{approve:false,..});
+        let cancel = text_button("dialog-cancel",if submitted { "Скрыть" } else { "Отмена" },if cancel_default { ButtonKind::Primary } else { ButtonKind::Ghost });
+        let accept = text_button("dialog-confirm",confirm,kind)
+            .when(matches!(state,Delete{approve:true,..}),|button|button.border_color(rgb(SELECTION_TEXT)));
         let dialog=div().id("dialog").w(px(card_width)).max_h(px(card_height)).min_h_0().p_4().flex().flex_col().gap_3()
             .rounded(px(ui::PANEL_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG))
             .mt(px(6.*(1.-phase.alpha)))
@@ -4420,16 +4518,28 @@ impl Explorer {
             .child(div().text_size(px(ui::DIALOG_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
             .child(div().id("dialog-content").min_h_0().flex_1().overflow_y_scroll().child(body))
             .child(div().flex_none().flex().flex_wrap().justify_end().gap_2()
-                .child(text_button("dialog-cancel","Отмена",ButtonKind::Ghost)
+                .child(cancel
                     .on_click(cx.listener(|this,_,window,cx|this.key_dismiss(&keys::DismissOverlay,window,cx))))
-                .child(text_button("dialog-confirm",confirm,kind)
-                    .on_click(cx.listener(|this,_,window,cx|{
-                        if this.close_error.take().is_some(){this.close_document_preview(cx);window.remove_window();return;}
-                        else if this.saving_workspace{this.save_named_workspace(cx);}
-                        else if this.creating_folder{this.create_folder(cx);}
-                        else{this.recycle(cx);}
-                        window.focus(&this.focus_handle,cx);
-                    }))));
+                .when(submitted,|row|row.child(div().text_color(rgb(TEXT_MUTED)).child("Создание…")))
+                .when(!submitted,|row|row.child(accept
+                    .on_click(cx.listener(move |this,_,window,cx|{
+                        // A retained or stale button must only approve what it displayed.
+                        match &shown {
+                            CloseError(_) if this.close_error.take().is_some() => {
+                                this.close_document_preview(cx);
+                                window.remove_window();
+                            }
+                            _ if this.close_error.is_some() => {}
+                            Delete{ticket,..} if this.confirm_recycle.as_ref().is_some_and(|p|std::sync::Arc::ptr_eq(ticket,&p.ticket)) => {
+                                this.approve_delete(cx);
+                                window.focus(&this.focus_handle,cx);
+                            }
+                            DeleteProject(target) => this.confirm_delete_workspace(target,cx),
+                            Project{..} => this.save_named_workspace(window,cx),
+                            NewItem{..} => this.create_folder(cx),
+                            _ => {}
+                        }
+                    })))));
         div().id("dialog-backdrop").absolute().inset_0().flex().items_center().justify_center()
             .bg(rgba(0x0000008C)).opacity(phase.alpha)
             .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,cx|this.key_dismiss(&keys::DismissOverlay,window,cx)))
@@ -4440,11 +4550,16 @@ impl Explorer {
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let lab_start = self.motion.lab.begin();
+        self.dismiss_stale_rename(window,cx);
         self.reconcile_file_drag(cx.has_active_drag());
         self.drag_target.borrow_mut().manual_folder = None;
         #[cfg(windows)]
         if self.hwnd.is_none() { self.hwnd = crate::window_hwnd(window); }
-        if self.interface_focus_pending {self.interface_focus_pending=false;window.focus(&self.focus_handle,cx);}
+        if self.interface_focus_pending {
+            self.interface_focus_pending=false;
+            if self.creating_folder { window.focus(&self.folder_input.focus_handle(cx),cx); }
+            else { window.focus(&self.focus_handle,cx); }
+        }
         let tab_counts=self.browser.groups.iter().map(|g|(g.id,g.tabs.len())).collect::<Vec<_>>();
         if self.motion.tab_reorder.invalidate_changed_counts(&tab_counts) {cx.stop_active_drag(window);}
         self.validate_marquee(cx);
@@ -4468,6 +4583,7 @@ impl Render for Explorer {
             self.request_icons(window.scale_factor(), cx);
         }
         self.restore_navigation_view();
+        self.finish_search_reveal(cx);
         self.load_selected_details(cx);
         self.prepare_inspector_preview(window,cx);
         self.load_feed(cx);
@@ -4490,7 +4606,7 @@ impl Render for Explorer {
         let viewport=(window_width as u32,(window.viewport_size().height/px(1.)) as u32);
         let resizing=self.motion.layout.drag.is_some();
         let window_changed=self.motion.layout.window_changed(viewport);
-        let instant=!crate::theme::animations() || window_changed || resizing || self.file_drag || self.renaming || self.marquee.is_some();
+        let instant=!crate::theme::animations() || window_changed || resizing || self.file_drag || self.renaming.is_some() || self.marquee.is_some();
         let (sidebar_width,sidebar_moving)=self.motion.layout.sidebar.bounded(if self.show_sidebar {SIDEBAR_WIDTH}else{0.},SIDEBAR_WIDTH,
             instant || !self.motion.layout.sidebar_initialized,std::time::Instant::now(),180);
         self.motion.layout.sidebar_initialized=true;
@@ -4502,7 +4618,7 @@ impl Render for Explorer {
         if panel_moving {window.request_animation_frame();}
         let pane_width=(window_width-sidebar_width-inspector_width).max(240.);
         self.pane_width=pane_width/self.browser.groups.len() as f32;
-        let tips_enabled = !self.search.active && !self.renaming && !self.file_drag && self.marquee.is_none()
+        let tips_enabled = !self.search.active && self.renaming.is_none() && !self.file_drag && self.marquee.is_none()
             && self.column_resize.is_none() && self.motion.layout.drag.is_none()
             && self.address_editing.is_none() && self.context_menu.is_none()
             && !self.motion.surfaces.menu.retained() && !self.interface_modal()
@@ -4543,21 +4659,52 @@ impl Render for Explorer {
         let late = self.motion.late_frame.clone();
         let late_frame = gpui::canvas(move |_, window, _| { if late.replace(false) { window.request_animation_frame(); } }, |_, _, _, _| {})
             .absolute().size_0();
+        // Paint and keyboard routing must switch on the exact same frame,
+        // including the first frame after Esc with motion disabled.
+        self.follow_quick_look(cx);
+        self.prepare_quick_look(window,cx);
+        let preview_frame = if let Some(look) = self.quick_look.as_mut() {
+            let (shell,content,loading,active,finished) = look.sample(std::time::Instant::now(),crate::theme::animations());
+            if active { window.request_animation_frame(); }
+            if finished { self.quick_look = None; None } else { Some((shell,content,loading)) }
+        } else { None };
+        // Escape is handled as a raw event here, not as a file-list binding.
+        // Bound actions lose the repeat flag and would cancel the next job.
+        let conflict_key = self.transfers.pending.as_ref().filter(|_|
+            self.version_editing.is_none() && self.palette.is_none() && self.settings.is_none()
+            && self.tour.is_none() && !self.updates.dialog && !self.about_open && self.comparison.is_none()
+            && preview_frame.is_none() && self.bulk_rename.is_none() && self.bulk_rename_errors.is_empty()
+        ).map(|prompt|prompt.id);
+        if conflict_key.is_some() && !self.focus_handle.is_focused(window) {
+            window.focus(&self.focus_handle,cx);
+        }
         let mut root = div().relative().size_full().flex().flex_col().bg(rgb(WINDOW))
             .child(late_frame)
             .text_color(rgb(TEXT)).text_size(px(ui::BODY_TEXT))
             // GPUI resolves bound actions before raw key listeners. While a
             // menu owns the keyboard, Home/End, arrows, Enter and Escape
             // must reach cascade_key without invoking the file-list actions.
-            .key_context(if self.context_menu.is_some() { "PapkaMenu" } else { "Filemanager" })
+            .key_context(if conflict_key.is_some() { "PapkaConflict" }
+                else if self.confirm_recycle.is_some() && self.close_error.is_none() { "PapkaDelete" }
+                else if self.project_to_delete.is_some() { "PapkaDeleteProject" }
+                else if self.saving_workspace || self.creating_folder || self.renaming.is_some() { "PapkaNameDialog" }
+                else if self.context_menu.is_some() { "PapkaMenu" }
+                else if preview_frame.is_some() { "PapkaPreview" } else { "Filemanager" })
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
                 this.smooth.clear();
                 for group in this.browser.leaves() {
                     if this.motion.interrupt_navigation(group) { cx.notify(); }
                 }
             }))
-            .capture_key_down(cx.listener(|this,event:&gpui::KeyDownEvent,window,cx|{
+            .capture_key_down(cx.listener(move |this,event:&gpui::KeyDownEvent,window,cx|{
                 this.name_tips.clear();
+                if let Some(id) = conflict_key {
+                    if !event.is_held && event.keystroke.key == "escape" {
+                        this.resolve_transfer(id,crate::ConflictChoice::Cancel,cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt
                     && this.cascade_key(event.keystroke.key.as_str(), window, cx) {
                     cx.stop_propagation();
@@ -4743,6 +4890,18 @@ impl Render for Explorer {
             .on_action(cx.listener(|this,_: &keys::Terminal,window,cx| { if this.list_focused(window) { this.open_terminal(false,cx); } }))
             .on_action(cx.listener(|this,_: &keys::TerminalAdmin,window,cx| { if this.list_focused(window) { this.open_terminal(true,cx); } }))
             .on_action(cx.listener(|this,event,window,cx| { Self::key_dismiss(this,event,window,cx); }))
+            .on_action(cx.listener(|this,_:&keys::ToggleDeleteChoice,_,cx| {
+                if let Some(pending) = this.confirm_recycle.as_mut() {
+                    pending.approve = !pending.approve;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this,_:&keys::AcceptDeleteChoice,window,cx| {
+                if let Some(pending) = &this.confirm_recycle {
+                    if pending.approve { this.approve_delete(cx); }
+                    else { this.key_dismiss(&keys::DismissOverlay,window,cx); }
+                }
+            }))
             .on_action(cx.listener(|this,event,window,cx| { if !this.card_covers_list() || this.palette.is_some() || this.settings.is_some() { Self::key_select_next(this,event,window,cx); } }))
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() && !this.card_covers_list() { Self::key_filter_enter(this,event,window,cx); } }))
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() && !this.card_covers_list() { Self::key_filter_search(this,event,window,cx); } }))
@@ -4751,7 +4910,7 @@ impl Render for Explorer {
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() && !this.card_covers_list() { Self::key_select_page_down(this,event,window,cx); } }))
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() && !this.card_covers_list() { Self::key_select_page_up(this,event,window,cx); } }))
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() && !this.card_covers_list() { Self::key_select_last(this,event,window,cx); } }))
-            .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() && !this.card_covers_list() { Self::key_open(this,event,window,cx); } }))
+            .on_action(cx.listener(|this,event,window,cx| { if !this.cancel_sync_approval(cx) && !this.interface_modal() && !this.card_covers_list() { Self::key_open(this,event,window,cx); } }))
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() && !this.card_covers_list() { Self::key_column_left(this,event,window,cx); } }))
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() && !this.card_covers_list() { Self::key_column_right(this,event,window,cx); } }))
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() && !this.card_covers_list() { Self::key_recycle(this,event,window,cx); } }))
@@ -4782,6 +4941,12 @@ impl Render for Explorer {
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() { Self::key_undo(this,event,window,cx); } }))
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() && !this.card_covers_list() { Self::key_extend_next(this,event,window,cx); } }))
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() && !this.card_covers_list() { Self::key_extend_prev(this,event,window,cx); } }))
+            .on_action(cx.listener(|this,_: &keys::ExtendLeft,window,cx| this.extend_tile(-1,window,cx)))
+            .on_action(cx.listener(|this,_: &keys::ExtendRight,window,cx| this.extend_tile(1,window,cx)))
+            .on_action(cx.listener(|this,_: &keys::ExtendFirst,window,cx| this.extend_edge(false,window,cx)))
+            .on_action(cx.listener(|this,_: &keys::ExtendLast,window,cx| this.extend_edge(true,window,cx)))
+            .on_action(cx.listener(|this,_: &keys::ExtendPageDown,window,cx| this.extend_page(1,window,cx)))
+            .on_action(cx.listener(|this,_: &keys::ExtendPageUp,window,cx| this.extend_page(-1,window,cx)))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 // Only when the file panes have focus, never inside inputs.
                 let modifiers = event.keystroke.modifiers;
@@ -4791,11 +4956,6 @@ impl Render for Explorer {
                 }
                 if event.keystroke.key == "space" && !modifiers.shift {
                     this.toggle_quick_look(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if this.quick_look.is_some() && matches!(event.keystroke.key.as_str(), "pagedown" | "pageup") {
-                    this.quick_look_page(if event.keystroke.key == "pagedown" { 1 } else { -1 }, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -4857,12 +5017,8 @@ impl Render for Explorer {
         if let Some(feedback) = self.right_drag.as_ref().and_then(|drag| drag.feedback.as_ref()) {
             root = root.child(feedback.badge(window, true, None, 1.));
         }
-        self.follow_quick_look(cx);
-        self.prepare_quick_look(window,cx);
-        if let Some(look)=self.quick_look.as_mut() {
-            let (shell,content,loading,active,finished)=look.sample(std::time::Instant::now(),crate::theme::animations());
-            if active {window.request_animation_frame();}
-            if finished {self.quick_look=None;} else {root=root.child(self.quick_look_view(shell,content,loading,cx));}
+        if let Some((shell,content,loading)) = preview_frame {
+            root = root.child(self.quick_look_view(shell,content,loading,cx));
         }
         if let Some((state,phase))=self.motion.surfaces.comparison.sample(self.comparison.clone(),now,animate) {
             if phase.active {window.request_animation_frame();}root=root.child(self.comparison_view(&state,phase,cx));
@@ -4883,7 +5039,7 @@ impl Render for Explorer {
             if phase.active {window.request_animation_frame();}root=root.child(self.tour_view(step,phase,window,cx));
         }
         let live_interface=self.palette.is_some() || self.settings.is_some();
-        let replaced=self.about_open || self.tour.is_some() || self.comparison.is_some() || self.creating_folder || self.saving_workspace || self.confirm_recycle.is_some() || self.bulk_rename.is_some() || !self.bulk_rename_errors.is_empty() || self.transfers.pending.is_some() || self.updates.dialog;
+        let replaced=self.about_open || self.tour.is_some() || self.comparison.is_some() || self.creating_folder || self.saving_workspace || self.project_to_delete.is_some() || self.confirm_recycle.is_some() || self.bulk_rename.is_some() || !self.bulk_rename_errors.is_empty() || self.transfers.pending.is_some() || self.updates.dialog;
         if live_interface || replaced {self.motion.surfaces.palette=None;self.motion.surfaces.settings=None;}
         if replaced && !live_interface {self.motion.surfaces.interface=Default::default();}
         if let Some(phase)=self.motion.surfaces.interface.sample(live_interface,now,animate) {

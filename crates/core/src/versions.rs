@@ -373,6 +373,18 @@ pub fn stack(
     name_of: &dyn Fn(usize) -> Option<String>,
     expanded: &dyn Fn(&str) -> bool,
 ) -> (Vec<usize>, std::collections::HashMap<usize, Stacked>) {
+    stack_preserving(rows, name_of, expanded, |_,_| false)
+}
+
+/// An automatic regroup (e.g. after clearing a filter) may reveal a newer
+/// revision. Ask about older rows *in the filtered set* before hiding them.
+/// The first retained row opens that family, never an unrelated one.
+pub fn stack_preserving(
+    rows: &[usize],
+    name_of: &dyn Fn(usize) -> Option<String>,
+    expanded: &dyn Fn(&str) -> bool,
+    mut retain: impl FnMut(&str, usize) -> bool,
+) -> (Vec<usize>, std::collections::HashMap<usize, Stacked>) {
     use std::collections::HashMap;
     let mut families: HashMap<String, Vec<(usize, Version)>> = HashMap::new();
     for &row in rows {
@@ -391,7 +403,7 @@ pub fn stack(
         let Some(key) = name_of(row).map(|name| family_key(&name)) else { order.push(row); continue };
         let Some(members) = families.get(&key) else { order.push(row); continue };
         if members[0].0 != row { continue; }
-        let open = expanded(&key);
+        let open = expanded(&key) || members[1..].iter().any(|(row,_)| retain(&key,*row));
         roles.insert(row, Stacked::Head { key: key.clone(), label: short_label(&members[0].1), others: members.len() - 1, expanded: open });
         order.push(row);
         if open {
@@ -422,6 +434,17 @@ mod tests {
         let shown: Vec<&str> = order.iter().map(|&row| names[row]).collect();
         assert_eq!(shown, ["Акт.pdf", "Отчёт_v_1_10.docx", "Отчёт_v_1_2.docx", "Отчёт.docx", "Папка", "Расчёт_v2.lir"]);
         assert_eq!(roles[&1], Stacked::Member { key: open.clone(), label: "исходный".into() });
+    }
+
+    #[test]
+    fn retaining_a_member_never_overrides_a_filter_or_unfolds_a_selected_head() {
+        let names = ["A_v1.dwg", "A_v2.dwg", "A_v3.dwg", "B_v1.dwg", "B_v2.dwg"];
+        let name_of = |row: usize| Some(names[row].to_owned());
+        let (order, roles) = stack_preserving(&[1,2,3,4], &name_of, &|_| false,
+            |_,row| [0,1,4].contains(&row));
+        assert_eq!(order, [2,1,4]);
+        assert!(matches!(roles[&2], Stacked::Head { expanded:true, .. }));
+        assert!(matches!(roles[&4], Stacked::Head { expanded:false, .. }));
     }
 
     #[test]

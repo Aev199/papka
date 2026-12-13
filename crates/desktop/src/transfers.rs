@@ -13,10 +13,20 @@ pub(crate) struct Transfer {
     pub(crate) copy: bool,
     /// Occupied names get "name (2).ext" instead of being refused.
     pub(crate) keep_both: bool,
-    pub(crate) replace: bool,
+    /// Only the versions the user saw in a conflict dialog or folder comparison.
+    /// Empty for ordinary transfers, including retries.
+    pub(crate) reviewed: Vec<Conflict>,
     /// Items came from the Drop Zone and go back there if not done.
     pub(crate) restore_failed: bool,
     pub(crate) import: Option<Arc<filemanager_core::virtual_clipboard::StagedFiles>>,
+}
+
+/// The dialog may be replaced by the next queued job during the same
+/// event. A click from an older frame must never decide the new job.
+pub(crate) struct ConflictPrompt {
+    pub(crate) id: u64,
+    pub(crate) transfer: Transfer,
+    pub(crate) conflicts: Vec<Conflict>,
 }
 
 /// A failed job retains its own destination and conflict policy.
@@ -50,8 +60,42 @@ pub(crate) struct Live {
 /// One item a transfer could not finish, with the whole error text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Failure {
+    /// One shared route per job, even when thousands of files failed.
+    pub(crate) route: Arc<FailureRoute>,
     pub(crate) path: PathBuf,
     pub(crate) error: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FailureRoute {
+    pub(crate) label: String,
+    // Not handled by copy/move retry. Keep this destination with its errors.
+    manual_target: Option<PathBuf>,
+}
+
+pub(crate) fn failure_route(action: &str, target: &std::path::Path) -> Arc<FailureRoute> {
+    route(action,target,None)
+}
+
+pub(crate) fn extraction_route(target: &std::path::Path) -> Arc<FailureRoute> {
+    route("Распаковка",target,Some(target.to_owned()))
+}
+
+fn route(action: &str, target: &std::path::Path, manual_target: Option<PathBuf>) -> Arc<FailureRoute> {
+    let path = filemanager_core::path_utils::normalize_extended_path(target);
+    // A top-level comparison joins an empty relative parent. Drop only
+    // that redundant separator, never a drive/share root's separator.
+    let text = path.to_string_lossy();
+    let label = if path.file_name().is_some() { text.trim_end_matches(std::path::is_separator) } else { &text };
+    Arc::new(FailureRoute { label: format!("{action} → {label}"), manual_target })
+}
+
+/// Keep the panel and the complete, copyable report in the same order.
+pub(crate) fn failure_rows(failures: &[Failure]) -> impl Iterator<Item=(Option<&str>, &Failure)> {
+    failures.iter().enumerate().map(move |(index, failure)| {
+        let heading = index == 0 || failures[index-1].route != failure.route;
+        (heading.then_some(failure.route.label.as_str()), failure)
+    })
 }
 
 /// How a copy or move ended; stays on screen while it lists errors.
@@ -78,12 +122,12 @@ pub(crate) fn is_cancellation(error: &std::io::Error) -> bool {
 }
 
 /// What the conflict dialog says under a name: which side is newer and
-/// the two sizes, «переносимый новее · 10 Б, в папке 3 Б».
+/// the two sizes, «источник новее · 10 Б, в папке 3 Б».
 pub(crate) fn conflict_note(conflict: &Conflict) -> String {
     use filemanager_core::format::format_size;
     let mut parts = Vec::new();
     match conflict.incoming_newer() {
-        Some(true) => parts.push("переносимый новее".to_string()),
+        Some(true) => parts.push("источник новее".to_string()),
         Some(false) => parts.push("в папке новее".to_string()),
         None if conflict.source_modified.is_some() && conflict.existing_modified.is_some() => parts.push("даты совпадают".to_string()),
         None => {}
@@ -107,7 +151,8 @@ pub(crate) fn pruned_note(pruned: &Pruned) -> String {
 /// The errors as plain text, to paste into a message.
 pub(crate) fn failures_text(title: &str, failures: &[Failure]) -> String {
     let mut text = String::from(title);
-    for failure in failures {
+    for (heading, failure) in failure_rows(failures) {
+        if let Some(route) = heading { text.push_str("\n\n"); text.push_str(route); }
         text.push_str(&format!("\n{}: {}", failure.path.display(), failure.error));
     }
     text
@@ -153,12 +198,17 @@ pub(crate) struct Transfers {
     /// when it ends, since its progress replaces the status meanwhile.
     pub(crate) skipped_note: Option<String>,
     /// Transfer paused on name conflicts, with the conflicting items.
-    pub(crate) pending: Option<(Transfer, Vec<Conflict>)>,
+    pub(crate) pending: Option<ConflictPrompt>,
     /// Transfers blocked on overlapping paths or an exclusive operation.
     pub(crate) queue: VecDeque<Transfer>,
 }
 
 impl Transfers {
+    pub(crate) fn ask_conflicts(&mut self, transfer: Transfer, conflicts: Vec<Conflict>) {
+        self.sequence = self.sequence.wrapping_add(1);
+        self.pending = Some(ConflictPrompt { id: self.sequence, transfer, conflicts });
+    }
+
     /// Activity that blocks commands requiring exclusive ownership (Undo, rename).
     pub(crate) fn occupied(&self) -> bool {
         self.copying || self.busy || self.pending.is_some()
@@ -172,7 +222,7 @@ impl Transfers {
         (self.copying && self.running.is_empty())
             || self.running.iter().any(|job| conflicts(&accesses, &job.accesses))
             || self.queue.iter().any(|job| conflicts(&accesses, &job.accesses()))
-            || self.pending.as_ref().is_some_and(|(job, _)| conflicts(&accesses, &job.accesses()))
+            || self.pending.as_ref().is_some_and(|prompt| conflicts(&accesses, &prompt.transfer.accesses()))
     }
 
     fn can_run(&self,transfer:&Transfer)->bool {
@@ -253,7 +303,7 @@ impl Transfers {
                 if !failures.is_empty() {
                     if !unread.targets.contains(&target) { unread.targets.push(target.clone()); }
                     unread.failures.extend(failures);
-                    unread.title = format!("Ошибок в переносах: {}", unread.failures.len());
+                    unread.title = format!("Ошибок в операциях: {}", unread.failures.len());
                 }
                 Report { id: self.reports, ..unread }
             }
@@ -266,6 +316,29 @@ impl Transfers {
         quiet.then_some(self.reports)
     }
 
+    /// A retry is not an acknowledgement of unrelated extraction errors.
+    /// Change the report id even if no job has finished yet: stale clicks and
+    /// the cached panel snapshot must not refer to the filtered report.
+    pub(crate) fn take_retries(&mut self, id: u64) -> Vec<Retry> {
+        if self.retries.is_empty() || self.report.as_ref().is_none_or(|report| report.id != id) {
+            return Vec::new();
+        }
+        let mut report = self.report.take().unwrap();
+        report.targets.clear();
+        report.failures.retain(|failure| {
+            let Some(target) = &failure.route.manual_target else { return false };
+            if !report.targets.contains(target) { report.targets.push(target.clone()); }
+            true
+        });
+        if !report.failures.is_empty() {
+            self.reports = self.reports.wrapping_add(1);
+            report.id = self.reports;
+            report.title = format!("Ошибок в операциях: {}",report.failures.len());
+            self.report = Some(report);
+        }
+        std::mem::take(&mut self.retries)
+    }
+
     /// Removes report `id` if it is still the one shown.
     pub(crate) fn dismiss(&mut self, id: u64) {
         if self.report.as_ref().is_some_and(|report| report.id == id) { self.report = None; self.retries.clear(); }
@@ -273,6 +346,14 @@ impl Transfers {
 
     pub(crate) fn retry_count(&self) -> usize {
         self.retries.iter().map(|retry| retry.items.len()).sum()
+    }
+
+    pub(crate) fn retry_hint(&self) -> String {
+        let mut text = format!("Повторить сбойные ({})",self.retry_count());
+        if self.retries.iter().any(|retry|retry.replace) {
+            text.push_str(". При совпадении имён замену нужно подтвердить заново.");
+        }
+        text
     }
 
     pub(crate) fn panel_visible(&self) -> bool {
@@ -290,13 +371,13 @@ mod tests {
     use super::*;
 
     fn transfer(target: &str) -> Transfer {
-        Transfer { zone: DropZone::default(), target: target.into(), copy: true, keep_both: false, replace: false, restore_failed: false, import:None }
+        Transfer { zone: DropZone::default(), target: target.into(), copy: true, keep_both: false, reviewed: Vec::new(), restore_failed: false, import:None }
     }
 
     #[test]
     fn failed_jobs_keep_their_targets_and_policy_across_later_results() {
         let mut state = Transfers::default();
-        let failure = Failure { path: "a/file".into(), error: "нет доступа".into() };
+        let failure = Failure { route:failure_route("Копирование",std::path::Path::new("first")), path: "a/file".into(), error: "нет доступа".into() };
         state.retries.push(Retry { items: vec!["a/file".into()], target: "first".into(), copy: true, keep_both: true, replace: false, import:None });
         state.finish("Ошибка".into(), "first".into(), vec![failure.clone()]);
         state.begin("Перемещение", "second".into());
@@ -304,9 +385,10 @@ mod tests {
         assert_eq!(state.retry_count(), 1);
         assert_eq!(state.report.as_ref().unwrap().targets, [PathBuf::from("first")]);
         state.retries.push(Retry { items: vec!["b/file".into()], target: "second".into(), copy: false, keep_both: false, replace: true, import:None });
-        state.finish("Ошибка".into(), "second".into(), vec![failure]);
+        state.finish("Ошибка".into(), "second".into(), vec![Failure { route:failure_route("Перемещение",std::path::Path::new("second")), path:"b/file".into(), ..failure }]);
         assert_eq!(state.retry_count(), 2);
         assert_eq!(state.report.as_ref().unwrap().targets.len(), 2);
+        assert!(state.retry_hint().contains("подтвердить заново"));
         let retry = std::mem::take(&mut state.retries);
         let id = state.report.as_ref().unwrap().id;
         state.dismiss(id);
@@ -348,7 +430,7 @@ mod tests {
         let mut c = conflict(Some(10), Some(3));
         c.source_modified = Some(now);
         c.existing_modified = Some(now - std::time::Duration::from_secs(60));
-        assert_eq!(conflict_note(&c), "переносимый новее · 10 Б, в папке 3 Б");
+        assert_eq!(conflict_note(&c), "источник новее · 10 Б, в папке 3 Б");
         c.existing_modified = Some(now + std::time::Duration::from_secs(60));
         c.existing_size = Some(10);
         assert_eq!(conflict_note(&c), "в папке новее · оба 10 Б");
@@ -369,7 +451,7 @@ mod tests {
     fn an_open_conflict_dialog_holds_the_queue() {
         let mut transfers = Transfers::default();
         transfers.queue.push_back(transfer("b"));
-        transfers.pending = Some((transfer("a"), vec![conflict(None, None)]));
+        transfers.ask_conflicts(transfer("a"), vec![conflict(None, None)]);
         assert!(transfers.occupied());
         assert!(transfers.next().is_none());
         transfers.pending = None;
@@ -391,7 +473,7 @@ mod tests {
         transfers.dismiss(id);
         assert!(transfers.report.is_none());
 
-        let failure = Failure { path: "a/x.dwg".into(), error: "Отказано в доступе".into() };
+        let failure = Failure { route:failure_route("Копирование",std::path::Path::new("t")), path: "a/x.dwg".into(), error: "Отказано в доступе".into() };
         assert_eq!(transfers.finish(report_title("Скопировано", 3, 1, 0), "t".into(), vec![failure.clone()]), None);
         assert!(transfers.panel_visible(), "errors unfold a hidden panel");
         // The next transfer starts: the unread errors stay beside it.
@@ -400,10 +482,10 @@ mod tests {
         // Its clean result does not wipe them, and more errors join them.
         assert_eq!(transfers.finish(report_title("Перемещено", 1, 0, 0), "u".into(), Vec::new()), None);
         assert_eq!(transfers.report.as_ref().unwrap().title, "Скопировано: 3, ошибок: 1");
-        let second = Failure { path: "b/y.dwg".into(), error: "Диск переполнен".into() };
+        let second = Failure { route:failure_route("Перемещение",std::path::Path::new("u")), path: "b/y.dwg".into(), error: "Диск переполнен".into() };
         transfers.finish(report_title("Перемещено", 0, 1, 0), "u".into(), vec![second]);
         let report = transfers.report.as_ref().unwrap();
-        assert_eq!((report.title.as_str(), report.failures.len()), ("Ошибок в переносах: 2", 2));
+        assert_eq!((report.title.as_str(), report.failures.len()), ("Ошибок в операциях: 2", 2));
         let id = report.id;
         transfers.dismiss(id);
         // A clean result is replaced by the next start.
@@ -422,11 +504,76 @@ mod tests {
     }
 
     #[test]
+    fn merged_errors_keep_each_operation_with_its_own_destination() {
+        let mut state = Transfers::default();
+        let first = PathBuf::from("project-a/Документы");
+        let second = PathBuf::from("project-b/Документы");
+        let results = |message:&str| vec![
+            (PathBuf::from("work/план.dwg"), Err(std::io::Error::other(message.to_string()))),
+            (PathBuf::from("work/схема.pdf"), Err(std::io::Error::other(message.to_string()))),
+        ];
+        let (copy,_) = crate::transfer_failures(&results("диск заполнен"),false,"Копирование",&first);
+        assert!(Arc::ptr_eq(&copy[0].route,&copy[1].route));
+        state.finish("Скопировано: 0".into(),first,copy);
+        state.finish("Скопировано: 1".into(),"other".into(),Vec::new());
+        let (moved,_) = crate::transfer_failures(&results("нет доступа"),false,"Перемещение",&second);
+        state.finish("Перемещено: 0".into(),second,moved);
+        let report = state.report.as_ref().unwrap();
+        let text = failures_text(&report.title,&report.failures);
+        assert_eq!(text,concat!(
+            "Ошибок в операциях: 4",
+            "\n\nКопирование → project-a/Документы",
+            "\nwork/план.dwg: диск заполнен\nwork/схема.pdf: диск заполнен",
+            "\n\nПеремещение → project-b/Документы",
+            "\nwork/план.dwg: нет доступа\nwork/схема.pdf: нет доступа",
+        ));
+    }
+
+    #[test]
+    fn retry_keeps_manual_failures_and_only_their_distinct_targets() {
+        let mut state = Transfers::default();
+        let target = PathBuf::from("dest");
+        for name in ["A","B","A"] {
+            let folder = PathBuf::from(name);
+            let failure = Failure { route:extraction_route(&folder), path:"plan.zip".into(), error:"invalid".into() };
+            state.finish("Ошибка распаковки".into(),folder,vec![failure]);
+        }
+        let stale = state.report.as_ref().unwrap().id;
+        state.retries.push(Retry { items: vec!["plan.zip".into()], target: target.clone(), copy:true, keep_both:false, replace:false, import:None });
+        let copy = Failure { route:failure_route("Копирование",&target), path:"plan.zip".into(), error:"offline".into() };
+        state.finish("Ошибка копирования".into(),target,vec![copy]);
+        assert!(state.take_retries(stale).is_empty());
+        let mixed = state.report.as_ref().unwrap().id;
+        assert_eq!(state.take_retries(mixed).len(),1);
+        state.dismiss(mixed);
+        let remaining = state.report.as_ref().unwrap();
+        assert_eq!(remaining.targets,[PathBuf::from("A"),PathBuf::from("B")]);
+        assert_eq!(remaining.failures.len(),3);
+        let text = failures_text(&remaining.title,&remaining.failures);
+        assert!(text.starts_with("Ошибок в операциях: 3"));
+        assert_eq!(text.matches("plan.zip: invalid").count(),3);
+        assert!(!text.contains("offline"));
+    }
+
+    #[test]
+    fn copied_errors_include_rows_beyond_the_panel_limit_and_preserve_roots() {
+        let root = PathBuf::from(std::path::MAIN_SEPARATOR_STR);
+        let route = extraction_route(&root);
+        assert_eq!(route.label,format!("Распаковка → {}",root.display()));
+        let issues: Vec<_> = (0..201).map(|i| Failure {
+            path: format!("{i}.zip").into(), error:"сбой".into(), route:route.clone(),
+        }).collect();
+        let text = failures_text("Ошибок: 201",&issues);
+        assert_eq!(text.matches("Распаковка →").count(),1);
+        assert!(text.ends_with("200.zip: сбой"));
+    }
+
+    #[test]
     fn titles_and_error_text_name_only_what_happened() {
         assert_eq!(report_title("Скопировано", 5, 0, 0), "Скопировано: 5");
         assert_eq!(report_title("Перемещено", 5, 2, 3), "Перемещено: 5, ошибок: 2, отменено: 3");
-        let failures = [Failure { path: "a/x.dwg".into(), error: "Отказано в доступе".into() }];
-        assert_eq!(failures_text("Скопировано: 0, ошибок: 1", &failures), "Скопировано: 0, ошибок: 1\na/x.dwg: Отказано в доступе");
+        let failures = [Failure { route:failure_route("Копирование",std::path::Path::new("t")), path: "a/x.dwg".into(), error: "Отказано в доступе".into() }];
+        assert_eq!(failures_text("Скопировано: 0, ошибок: 1", &failures), "Скопировано: 0, ошибок: 1\n\nКопирование → t\na/x.dwg: Отказано в доступе");
     }
 
     #[test]
@@ -453,7 +600,7 @@ mod parallel_tests {
         fn transfer(&self,name:&str,target:&str,copy:bool)->Transfer {
             let source=self.0.join(name);std::fs::write(&source,b"data").unwrap();
             let mut zone=DropZone::default();zone.add(&source).unwrap();
-            Transfer{zone,target:self.0.join(target),copy,keep_both:false,replace:false,restore_failed:false,import:None}
+            Transfer{zone,target:self.0.join(target),copy,keep_both:false,reviewed:Vec::new(),restore_failed:false,import:None}
         }
     }
     impl Drop for Temp {fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
@@ -491,7 +638,7 @@ mod parallel_tests {
         assert!(state.deletion_conflicts(&[temp.0.join("queued")]));
         assert!(state.deletion_conflicts(&[temp.0.join("two")]));
         let pending=temp.transfer("pending","three",true);
-        state.pending=Some((pending,Vec::new()));
+        state.ask_conflicts(pending,Vec::new());
         assert!(state.deletion_conflicts(&[temp.0.join("pending")]));
         assert!(state.deletion_conflicts(&[temp.0.join("three/pending")]));
         assert!(!state.deletion_conflicts(&[temp.0.join("unrelated")]));

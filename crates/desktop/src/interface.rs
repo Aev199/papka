@@ -115,12 +115,13 @@ mod palette_cursor_tests {
 
 impl Explorer {
     pub(crate) fn interface_modal(&self) -> bool {
-        self.palette.is_some() || self.settings.is_some() || self.close_error.is_some() || self.tour.is_some() || self.comparison.is_some()
+        self.palette.is_some() || self.settings.is_some() || self.close_error.is_some() || self.confirm_recycle.is_some() || self.transfers.pending.is_some() || self.creating_folder || self.saving_workspace || self.project_to_delete.is_some() || self.tour.is_some() || self.comparison.is_some()
     }
     fn can_open_interface(&self) -> bool {
-        !self.renaming
+        self.renaming.is_none()
             && !self.creating_folder
             && !self.saving_workspace
+            && self.project_to_delete.is_none()
             && self.confirm_recycle.is_none()
             && self.transfers.pending.is_none()
             && self.bulk_rename.is_none()
@@ -456,7 +457,10 @@ impl Explorer {
                     this.history_paused = !history_recording;
                     this.watched_root = history_recording.then(|| this.browser.active().active().path.clone());
                     this.configure_live_watch();
-                    this.show_hidden = prefs.show_hidden;
+                    if this.show_hidden != prefs.show_hidden {
+                        this.show_hidden = prefs.show_hidden;
+                        if !this.show_hidden { this.reconcile_filter_selection(); }
+                    }
                     this.show_sidebar = prefs.show_sidebar;
                     this.show_inspector = prefs.show_inspector;
                     theme::set_accents(accent_dark, accent_light);
@@ -762,7 +766,7 @@ impl Explorer {
         if self.interface_modal()
             || !self.can_open_interface()
             || self.search.active
-            || self.renaming
+            || self.renaming.is_some()
             || self.pane_path(side) != folder
         {
             return;

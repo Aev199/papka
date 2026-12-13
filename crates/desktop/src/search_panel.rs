@@ -50,6 +50,8 @@ pub(crate) struct SearchState {
     /// batch. They are dimmed and strictly non-interactive.
     pub(crate) displayed_generation: u64,
     pub(crate) selection_to_restore: Option<PathBuf>,
+    /// One «Показать в папке» request for a tab, never a file-operation target.
+    pub(crate) reveal_on_load: Option<(u64, PathBuf)>,
     pub(crate) workers: Arc<AtomicUsize>,
     pub(crate) waiting: bool,
     pub(crate) stopped: bool,
@@ -86,6 +88,13 @@ impl SearchState {
         self.active && self.displayed_generation == self.generation
     }
 
+    /// Read-only commands share the current result; never fall through to
+    /// a folder selection while a previous result stream is fading away.
+    pub(crate) fn current_hit(&self) -> Option<&Hit> {
+        if !self.current_rows() { return None; }
+        self.hits.get(self.selected?)
+    }
+
     pub(crate) fn accepts_row(&self, generation: u64, index: usize, path: &std::path::Path) -> bool {
         self.current_rows() && self.generation == generation
             && self.hits.get(index).is_some_and(|hit| hit.path == path)
@@ -101,6 +110,7 @@ impl SearchState {
         self.hits.clear();
         self.selected = None;
         self.selection_to_restore = None;
+        self.reveal_on_load = None;
         self.displayed_generation = self.generation;
         self.waiting = false;
         self.stopped = false;
@@ -342,11 +352,60 @@ impl Explorer {
         if enter {
             self.navigate_side(side, &path, None, cx);
         } else if let Some(parent) = path.parent() {
-            // The hit lights up in its folder, so the eye finds it.
-            self.motion.flash_as(crate::motion::Flash::Found, [path.clone()]);
-            self.navigate_side(side, parent, Some(path.clone()), cx);
+            self.navigate_side(side, parent, None, cx);
+            if self.pane_path(side) != parent { return; }
+            self.select_first_when_loaded = false;
+            if !self.dirs.is_loading(parent) && !self.network.deferred_refresh.contains(parent) {
+                self.load_directory(parent.to_owned(), true, cx);
+            }
+            self.search.reveal_on_load = Some((self.browser.active_tab().id(), path));
         }
         cx.notify();
+    }
+
+    /// A stale search hit or an old folder snapshot must never become a
+    /// hidden selection. Wait for a fresh listing and yield to newer input.
+    pub(crate) fn finish_search_reveal(&mut self, cx: &mut Context<Self>) {
+        let Some((tab,path)) = self.search.reveal_on_load.take() else { return };
+        let side = self.active_side();
+        let folder = self.pane_path(side);
+        if tab != self.browser.active_tab().id() || path.parent() != Some(folder.as_path())
+            || self.search.active || self.selected.is_some() || !self.marked.is_empty()
+            || self.filter_open || !self.filter.is_empty() || self.address_editing.is_some() { return; }
+        if self.dirs.is_loading(&folder) || self.network.deferred_refresh.contains(&folder) {
+            self.search.reveal_on_load = Some((tab,path));
+            return;
+        }
+        let Some(listing) = self.dirs.cache.get(&folder).cloned() else { return };
+        let Some(row) = listing.entries.iter().position(|e| e.path == path) else {
+            self.status = "Результата поиска нет в текущем списке папки".into();
+            return;
+        };
+        let entry = &listing.entries[row];
+        if entry.hidden && !self.show_hidden {
+            self.status = "Объект скрыт. Ctrl+H — показать скрытые файлы".into();
+            return;
+        }
+        // Keep matching filters and never change the global hidden-files preference.
+        let kind = !entry.is_directory && self.kinds.get(side)
+            .is_some_and(|k| filemanager_core::kinds::Kind::of(&path) != Some(k));
+        let label = !entry.is_directory && self.label_filter(side).is_some_and(|l| self.label_of(&path) != Some(l));
+        if kind { self.set_kind_filter(None,cx); }
+        if label { self.set_label_filter(None,cx); }
+        let visible = |ui: &mut Self| ui.folder_view(side,&folder)
+            .is_some_and(|(_,order)| order.contains(&row));
+        if !visible(self) {
+            if self.stack_versions && !entry.is_directory && !self.manual_orders.enabled(&folder) {
+                let key = filemanager_core::versions::family_key(&entry.name);
+                if self.open_stacks.insert((folder.clone(),key)) { self.stacks_rev += 1; }
+            }
+            if !visible(self) { return; }
+        }
+        if kind && label { self.status = "Сняты фильтры по типу и метке".into(); }
+        self.motion.flash_as(crate::motion::Flash::Found, [path.clone()]);
+        self.anchor = Some(path.clone());
+        self.selected = Some(path);
+        self.reveal_selected();
     }
 
     pub(crate) fn search_summary(&self) -> String {

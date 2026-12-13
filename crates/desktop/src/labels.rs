@@ -61,6 +61,7 @@ impl Explorer {
             }
         }
         self.labels.revision += 1;
+        if self.label_filter(self.active_side()).is_some() { self.reconcile_filter_selection(); }
         let count = paths.len();
         self.status = match (label, count) {
             (Some(label), 1) => format!("Метка «{}»", label.name()),
@@ -86,7 +87,7 @@ impl Explorer {
 
     /// Alt+1…5, Alt+0.
     pub(crate) fn key_label(&mut self, label: Option<Label>, cx: &mut Context<Self>) {
-        if self.interface_modal() || self.renaming { return; }
+        if self.interface_modal() || self.renaming.is_some() { return; }
         let paths = self.selection();
         if paths.is_empty() {
             self.status = "Выберите файлы или папки для метки".into();
@@ -99,6 +100,7 @@ impl Explorer {
     /// Shows only items with `label` in the active pane (None: all again).
     pub(crate) fn set_label_filter(&mut self, label: Option<Label>, cx: &mut Context<Self>) {
         let group = self.browser.active;
+        self.search.reveal_on_load = None;
         match label {
             Some(label) => {
                 self.labels.filters.insert(group, label);
@@ -110,6 +112,7 @@ impl Explorer {
             }
         }
         self.labels.revision += 1;
+        if label.is_some() { self.reconcile_filter_selection(); }
         cx.notify();
     }
 

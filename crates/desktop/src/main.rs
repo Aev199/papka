@@ -208,6 +208,14 @@ struct Undo {
     unavailable: bool,
 }
 
+impl Undo {
+    fn command_label(&self) -> Option<String> {
+        if self.receipts.is_empty() { return None; }
+        let action = if self.unavailable { "Отменить частично" } else { "Отменить" };
+        Some(format!("{action}: {}",self.label))
+    }
+}
+
 const UNDO_LIMIT: usize = 50;
 
 /// Files whose preview comes from the Windows Shell thumbnail: documents,
@@ -330,6 +338,26 @@ struct FolderView {
     indices: Arc<Vec<usize>>,
     /// Rows that head or belong to a stack of versions.
     stacks: Arc<HashMap<PathBuf, filemanager_core::versions::Stacked>>,
+}
+
+struct PendingDelete {
+    plans: Vec<(PathBuf, Plan)>,
+    tab: u64,
+    permanent: usize,
+    approve: bool,
+    ticket: Arc<()>,
+}
+impl PendingDelete {
+    fn new(tab: u64, plans: Vec<(PathBuf, Plan)>) -> Self {
+        let permanent = plans.iter().filter(|(_,plan)| plan.action == Action::Delete).count();
+        Self { plans, tab, permanent, approve: permanent == 0, ticket: Arc::new(()) }
+    }
+}
+
+struct InlineRename {
+    tab: u64,
+    source: PathBuf,
+    submitted: bool,
 }
 
 struct Explorer {
@@ -458,6 +486,8 @@ struct Explorer {
     bulk_rename_generation: u64,
     folder_input: Entity<InputState>,
     creating_folder: bool,
+    creation_pending: bool,
+    creation_error: Option<String>,
     /// The new-item dialog makes a file rather than a folder.
     creating_file: bool,
     creation_parent: Option<PathBuf>,
@@ -476,7 +506,7 @@ struct Explorer {
     light_preference: bool,
     /// Tiles per row of each pane in the thumbnails view, as last drawn.
     thumb_columns: HashMap<GroupId, usize>,
-    renaming: bool,
+    renaming: Option<InlineRename>,
     undo_stack: Vec<Undo>,
     dirs: directories::DirectoryCache<browser::Listing>,
     workspaces: Option<WorkspaceStore>,
@@ -484,6 +514,7 @@ struct Explorer {
     saved_layout: String,
     versions_expanded: bool,
     project_error: Option<String>,
+    project_to_delete: Option<projects::ProjectRemoval>,
     close_error: Option<String>,
     session_restore_error: Option<String>,
     journal: Option<Arc<Journal>>,
@@ -502,7 +533,7 @@ struct Explorer {
     unwatched_folders: std::collections::HashSet<PathBuf>,
     /// Validated Recycle plans awaiting confirmation. Confirming submits
     /// exactly these plans, never re-prepared ones.
-    confirm_recycle: Option<Vec<(PathBuf, Plan)>>,
+    confirm_recycle: Option<PendingDelete>,
     /// Extra selected items (Ctrl/Shift); empty means only `selected`.
     marked: marked::Marked,
     /// Fixed end of a Shift range.
@@ -567,16 +598,17 @@ impl Explorer {
         });
         let workspace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Например: Проект «Мост»"));
         let workspace_subscription = cx.subscribe_in(&workspace_input, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.save_named_workspace(cx);
-                let handle = this.focus_handle.clone();
-                window.focus(&handle, cx);
+            if !this.saving_workspace { return; }
+            match event {
+                InputEvent::PressEnter { .. } => this.save_named_workspace(window,cx),
+                InputEvent::Change => { if this.project_error.take().is_some() { cx.notify(); } }
+                _ => {}
             }
         });
         let address_subscription = cx.subscribe_in(&address_input, window, |this, _, event: &InputEvent, window, cx| {
             match event {
                 InputEvent::PressEnter { .. } => {
-                    this.open_address(cx);
+                    if !this.open_address(cx) { return; }
                     this.address_editing = None;
                     let handle = this.focus_handle.clone();
                     window.focus(&handle, cx);
@@ -590,24 +622,21 @@ impl Explorer {
         });
         let rename_subscription = cx.subscribe_in(&rename_input, window, |this, _, event: &InputEvent, window, cx| {
             match event {
-                InputEvent::PressEnter { .. } => {
-                    this.commit_rename(cx);
-                    let handle = this.focus_handle.clone();
-                    window.focus(&handle, cx);
-                }
+                InputEvent::PressEnter { .. } if this.renaming.is_some() => this.commit_rename(window,cx),
                 // Clicking elsewhere ends in-place renaming without changes.
-                InputEvent::Blur if window.is_window_active() && this.renaming && !this.transfers.busy => {
-                    this.renaming = false;
+                InputEvent::Blur if window.is_window_active() && this.renaming.is_some() => {
+                    this.renaming = None;
                     cx.notify();
                 }
                 _ => {}
             }
         });
-        let folder_subscription = cx.subscribe_in(&folder_input, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.create_folder(cx);
-                let handle = this.focus_handle.clone();
-                    window.focus(&handle, cx);
+        let folder_subscription = cx.subscribe_in(&folder_input, window, |this, _, event: &InputEvent, _, cx| {
+            if !this.creating_folder || this.creation_pending { return; }
+            match event {
+                InputEvent::PressEnter { .. } => this.create_folder(cx),
+                InputEvent::Change => { if this.creation_error.take().is_some() { cx.notify(); } }
+                _ => {}
             }
         });
         // Typing filters the current folder instantly; Enter searches the
@@ -619,7 +648,7 @@ impl Explorer {
                     // Ctrl+F's search leaves the folder behind unfiltered.
                     this.filter = if this.search_mode { String::new() } else { this.search.query.trim().to_lowercase() };
                     if this.search.query.trim().is_empty() && this.search.active {
-                        this.close_search();
+                        this.dismiss_search(cx);
                     } else if this.search.active {
                         this.schedule_search(cx);
                     } else if !this.search_mode {
@@ -745,8 +774,10 @@ impl Explorer {
             select_first_when_loaded: false,
             rename_input, folder_input,
             bulk_template_input, bulk_rename: None, bulk_rename_errors: Arc::default(), bulk_rename_generation: 0,
-            renaming: false,
+            renaming: None,
             creating_folder: false,
+            creation_pending: false,
+            creation_error: None,
             creating_file: false,
             creation_parent: None,
             creation_template: None,
@@ -764,7 +795,7 @@ impl Explorer {
             undo_stack: Vec::new(),
             dirs: Default::default(),
             tour: workspaces.as_ref().and_then(|store| store.flag(TOUR_SEEN).ok()).is_some_and(|seen| !seen).then_some(0),
-            workspaces, favorites, saved_layout: String::new(), versions_expanded: false, project_error: None, close_error: None, session_restore_error,
+            workspaces, favorites, saved_layout: String::new(), versions_expanded: false, project_error: None, project_to_delete: None, close_error: None, session_restore_error,
             journal: None,
             operation_journal,
             operation_review: false,
@@ -806,7 +837,7 @@ impl Explorer {
                             this.motion.tab_reorder.clear();
                             cx.notify();
                         }
-                    } else if this.renaming && !this.rename_input.focus_handle(cx).is_focused(window) {
+                    } else if this.renaming.is_some() && !this.rename_input.focus_handle(cx).is_focused(window) {
                         let handle = this.rename_input.focus_handle(cx);
                         window.focus(&handle, cx);
                     }
@@ -881,6 +912,15 @@ impl Explorer {
                 cx.notify();
             });
         }).detach();
+    }
+
+    /// Esc, the close button, or an empty query return to the original view.
+    /// Folder watches were suspended during search, so recheck saved paths.
+    /// Following a hit or changing tabs uses its own navigation instead.
+    fn dismiss_search(&mut self, cx: &mut Context<Self>) {
+        let restore = self.search.active && self.browser.active_pane().pending_view().is_some();
+        self.close_search();
+        if restore { self.refresh_activated_tab(cx); }
     }
 
     fn close_search(&mut self) {
@@ -997,18 +1037,28 @@ impl Explorer {
     }
 
     fn close_other_tabs(&mut self, keep: usize, cx: &mut Context<Self>) {
-        let previous = self.browser.active_tab().id();
-        self.remember_navigation_view();
+        let group = self.browser.active_group();
+        if keep >= group.tabs.len() { return; }
+        let switching = group.active_tab != keep;
+        if switching { self.remember_navigation_view(); }
         self.browser.close_other_tabs(self.browser.active, keep);
-        self.request_navigation_restore();
-        if self.browser.active_tab().id() != previous { self.refresh_activated_tab(cx); }
+        if switching {
+            self.request_navigation_restore();
+            self.refresh_activated_tab(cx);
+        }
+        self.context_menu = None;
         cx.notify();
     }
 
     /// Ctrl+C / Ctrl+X: the selection goes to the Windows clipboard, so it
     /// can be pasted here or in Explorer. Nothing on disk changes yet.
     fn clipboard_put(&mut self, cut: bool, cx: &mut Context<Self>) {
-        let paths = self.selection();
+        if self.search.active && cut {
+            self.status = "Для вырезания выберите «Показать в папке»".into();
+            cx.notify();
+            return;
+        }
+        let paths = self.copy_targets(cx);
         if paths.is_empty() {
             return;
         }
@@ -1044,6 +1094,11 @@ impl Explorer {
     /// Ctrl+V: files from the clipboard (ours or Explorer's) are copied, or
     /// moved after a cut, into the focused pane via the audited queue.
     fn clipboard_paste(&mut self, cx: &mut Context<Self>) {
+        if self.search.active {
+            self.status = "Для вставки откройте папку назначения".into();
+            cx.notify();
+            return;
+        }
         let target=self.pane_path(self.active_side());
         if self.refuse_in_archive(&target,cx){return;}
         match filemanager_core::virtual_clipboard::capture() {
@@ -1079,7 +1134,7 @@ impl Explorer {
             // A cut is consumed once, as in Explorer.
             let _ = clipboard::write_files(&[], false);
         }
-        self.request_transfer(Transfer { zone, target, copy: !files.cut, keep_both: false, replace: false, restore_failed: false, import:None }, cx);
+        self.request_transfer(Transfer { zone, target, copy: !files.cut, keep_both: false, reviewed: Vec::new(), restore_failed: false, import:None }, cx);
     }
 
     fn paste_virtual_files(&mut self,ticket:filemanager_core::virtual_clipboard::Ticket,target:PathBuf,cx:&mut Context<Self>) {
@@ -1093,7 +1148,7 @@ impl Explorer {
                     Ok(staged)=>{
                         let staged=Arc::new(staged);
                         if let Some(zone)=this.zone_of(staged.paths(),cx) {
-                            this.request_transfer(Transfer{zone,target,copy:true,keep_both:false,replace:false,
+                            this.request_transfer(Transfer{zone,target,copy:true,keep_both:false,reviewed:Vec::new(),
                                 restore_failed:false,import:Some(staged)},cx);
                         }
                     }
@@ -1254,7 +1309,7 @@ impl Explorer {
         // if the transfer does not finish.
         let staged = paths.iter().all(|path| self.zone.items().contains(path));
         if staged { self.zone.remove(paths); }
-        self.request_transfer(Transfer { zone, target: folder, copy, keep_both: false, replace: false, restore_failed: staged, import:None }, cx);
+        self.request_transfer(Transfer { zone, target: folder, copy, keep_both: false, reviewed: Vec::new(), restore_failed: staged, import:None }, cx);
     }
 
     #[cfg(windows)]
@@ -1312,7 +1367,7 @@ impl Explorer {
         }
         let zone = std::mem::take(&mut self.zone);
         let target = self.browser.active().active().path.clone();
-        self.request_transfer(Transfer { zone, target, copy, keep_both: false, replace: false, restore_failed: true, import:None }, cx);
+        self.request_transfer(Transfer { zone, target, copy, keep_both: false, reviewed: Vec::new(), restore_failed: true, import:None }, cx);
     }
 
     /// Checks a transfer before running it: copying into the items' own
@@ -1366,19 +1421,20 @@ impl Explorer {
         }
         self.transfers.skipped_note=(!skipped.is_empty()).then(||skipped.clone());
         if !skipped.is_empty(){self.status=skipped;}
-        // A replacing transfer was already decided on (conflict dialog, sync).
-        let conflicts = if transfer.keep_both || transfer.replace { Vec::new() } else { transfer.zone.conflict_details(&transfer.target, 4) };
+        // An explicit sync has already been confirmed in the comparison view.
+        let conflicts = if transfer.keep_both || !transfer.reviewed.is_empty() { Vec::new() } else { transfer.zone.conflict_details(&transfer.target, 4) };
         if conflicts.is_empty() {
-            self.execute_transfer(transfer, cx);
+            self.execute_transfer(transfer,cx);
         } else {
-            self.transfers.pending = Some((transfer, conflicts));
+            self.transfers.ask_conflicts(transfer, conflicts);
             cx.notify();
         }
     }
 
     /// Answer from the name-conflict dialog.
-    fn resolve_transfer(&mut self, choice: ConflictChoice, cx: &mut Context<Self>) {
-        let Some((mut transfer, conflicts)) = self.transfers.pending.take() else { return };
+    fn resolve_transfer(&mut self, id: u64, choice: ConflictChoice, cx: &mut Context<Self>) {
+        if !self.transfers.pending.as_ref().is_some_and(|prompt| prompt.id == id) { return; }
+        let Some(transfers::ConflictPrompt { mut transfer, conflicts, .. }) = self.transfers.pending.take() else { return };
         match choice {
             ConflictChoice::Cancel => {
                 self.transfers.skipped_note = None;
@@ -1397,16 +1453,16 @@ impl Explorer {
                     self.transfers.skipped_note = None;
                     self.status = "Все объекты пропущены".into();
                 } else {
-                    self.execute_transfer(transfer, cx);
+                    self.execute_transfer(transfer,cx);
                 }
             }
             ConflictChoice::KeepBoth => {
                 transfer.keep_both = true;
-                self.execute_transfer(transfer, cx);
+                self.execute_transfer(transfer,cx);
             }
             ConflictChoice::Replace => {
-                transfer.replace = true;
-                self.execute_transfer(transfer, cx);
+                transfer.reviewed = conflicts;
+                self.execute_transfer(transfer,cx);
             }
         }
         // Nothing started (cancelled, all skipped): the queue moves on.
@@ -1435,12 +1491,8 @@ impl Explorer {
     }
 
     fn execute_transfer(&mut self, transfer: Transfer, cx: &mut Context<Self>) {
-        let Transfer { zone, target, copy, keep_both, replace, restore_failed, import } = transfer;
-        if copy {
-            self.run_copy(zone, target, keep_both, replace, restore_failed, import, cx);
-        } else {
-            self.run_move(zone, target, keep_both, replace, restore_failed, import, cx);
-        }
+        if transfer.copy { self.run_copy(transfer,cx); }
+        else { self.run_move(transfer,cx); }
     }
 
     fn parallel_transfer_audit(&mut self)->std::io::Result<Arc<filemanager_core::operation_journal::OperationJournal>> {
@@ -1554,7 +1606,9 @@ impl Explorer {
         }
     }
 
-    fn run_copy(&mut self, mut zone: DropZone, target: PathBuf, keep_both: bool, replace: bool, restore_failed: bool, import:Option<Arc<filemanager_core::virtual_clipboard::StagedFiles>>, cx: &mut Context<Self>) {
+    fn run_copy(&mut self, transfer: Transfer, cx: &mut Context<Self>) {
+        let Transfer { mut zone,target,keep_both,reviewed,restore_failed,import,.. } = transfer;
+        let replace = !reviewed.is_empty();
         let audit=match self.parallel_transfer_audit() {
             Ok(audit)=>audit,Err(error)=>{
                 if restore_failed {for path in zone.items(){let _=self.zone.add(path);}}
@@ -1569,7 +1623,7 @@ impl Explorer {
         self.start_job_progress(id,cx);
         let task = cx.background_spawn(async move {
             let results = if replace {
-                zone.transfer_to_audited_replace(Action::Copy, &target, &control, &audit)
+                zone.transfer_with_replacements(Action::Copy, &target, &control, &audit,Some(&reviewed))
             } else if keep_both {
                 zone.copy_to_audited_keep_both(&target, &control, &audit)
             } else {
@@ -1577,7 +1631,7 @@ impl Explorer {
             };
             let ok = results.iter().filter(|(_, r)| r.is_ok()).count();
             let errors = results.len() - ok;
-            let (failures, cancelled) = transfer_failures(&results, control.is_cancelled());
+            let (failures, cancelled) = transfer_failures(&results, control.is_cancelled(), "Копирование", &target);
             let created: Vec<Receipt> = results.iter()
                 .filter_map(|(_, result)| result.as_ref().ok().cloned())
                 .collect();
@@ -1612,7 +1666,9 @@ impl Explorer {
 
     /// Same-volume rename or verified cross-volume transfer. Each item is prepared again and
     /// journaled before any disk change.
-    fn run_move(&mut self, mut zone: DropZone, target: PathBuf, keep_both: bool, replace: bool, restore_failed: bool, import:Option<Arc<filemanager_core::virtual_clipboard::StagedFiles>>, cx: &mut Context<Self>) {
+    fn run_move(&mut self, transfer: Transfer, cx: &mut Context<Self>) {
+        let Transfer { mut zone,target,keep_both,reviewed,restore_failed,import,.. } = transfer;
+        let replace = !reviewed.is_empty();
         let audit=match self.parallel_transfer_audit() {
             Ok(audit)=>audit,Err(error)=>{
                 if restore_failed {for path in zone.items(){let _=self.zone.add(path);}}
@@ -1627,7 +1683,7 @@ impl Explorer {
         self.status="Перемещение…".into();
         let task = cx.background_spawn(async move {
             let results = if replace {
-                zone.transfer_to_audited_replace(Action::Move, &target, &control, &audit)
+                zone.transfer_with_replacements(Action::Move, &target, &control, &audit,Some(&reviewed))
             } else if keep_both {
                 zone.move_to_audited_keep_both(&target, &control, &audit)
             } else {
@@ -1635,7 +1691,7 @@ impl Explorer {
             };
             let moved = results.iter().filter(|(_, result)| result.is_ok()).count();
             let failed = results.len() - moved;
-            let (failures, cancelled) = transfer_failures(&results, control.is_cancelled());
+            let (failures, cancelled) = transfer_failures(&results, control.is_cancelled(), "Перемещение", &target);
             let sources = results.iter()
                 .filter(|(_, result)| result.is_ok())
                 .map(|(path, _)| path.clone())
@@ -1681,18 +1737,28 @@ impl Explorer {
         }).detach();
     }
 
+    fn report_creation_problem(&mut self, message: String, cx: &mut Context<Self>) {
+        if self.creating_folder {
+            self.creation_error = Some(messages::localize(&message));
+            self.interface_focus_pending = true;
+        } else {
+            // A submitted request can be hidden while the filesystem responds.
+            self.status = messages::localize(&message);
+        }
+        cx.notify();
+    }
+
     fn create_folder(&mut self, cx: &mut Context<Self>) {
+        if !self.creating_folder || self.creation_pending { return; }
         if self.transfers.copying || self.transfers.busy {
-            self.status = "Дождитесь завершения текущей операции".into();
-            cx.notify();
+            self.report_creation_problem("Дождитесь завершения текущей операции".into(),cx);
             return;
         }
         let file = self.creating_file;
         let what = if file { "файл" } else { "папку" };
         let name = self.folder_input.read(cx).value().to_string();
         if let Err(error) = filemanager_core::operations::validate_leaf_name(name.trim()) {
-            self.status = format!("Недопустимое имя: {error}");
-            cx.notify();
+            self.report_creation_problem(if name.trim().is_empty() { "Введите имя".into() } else { error.to_string() },cx);
             return;
         }
         let parent = self.creation_parent.clone().unwrap_or_else(|| self.pane_path(self.active_side()));
@@ -1704,10 +1770,12 @@ impl Explorer {
         let Some(audit) = self.operation_journal.as_ref().cloned() else {
             self.transfers.busy = false;
             self.start_queued(cx);
-            self.status = "Операция отклонена: журнал SQLite недоступен".into();
-            cx.notify();
+            self.report_creation_problem("Операция отклонена: журнал SQLite недоступен".into(),cx);
             return;
         };
+        self.creation_error = None;
+        self.creation_pending = true;
+        cx.notify();
         let task = cx.background_spawn(async move {
             let plan = if let Some(template) = template {
                 Plan::prepare_new_document(&parent, &destination, template.bytes()?)?
@@ -1720,9 +1788,11 @@ impl Explorer {
             let result = task.await;
             let _ = weak.update(cx, |this, cx| {
                 this.transfers.busy = false;
+                this.creation_pending = false;
                 this.start_queued(cx);
                 match result {
                     Ok(receipt) => {
+                        if this.creating_folder { this.interface_focus_pending = true; }
                         this.creating_folder = false;
                         this.creation_parent = None;
                         this.creation_template = None;
@@ -1744,14 +1814,38 @@ impl Explorer {
                             this.anchor = this.selected.clone();
                         }
                     }
-                    Err(error) => this.status = format!("Не удалось создать {what}: {error}"),
+                    Err(error) => this.report_creation_problem(if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        "Файл или папка с таким именем уже существует. Выберите другое имя.".into()
+                    } else { format!("Не удалось создать {what}: {error}") },cx),
                 }
                 cx.notify();
             });
         }).detach();
     }
 
+    fn rename_pending(&self) -> bool {
+        self.renaming.as_ref().is_some_and(|edit| edit.submitted)
+    }
+
+    // PressEnter is delivered after the current UI update. A different
+    // selection must never inherit an editor or its queued confirmation.
+    fn dismiss_stale_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = &self.renaming else { return };
+        if self.browser.active_tab().id() == edit.tab && !self.search.active
+            && self.selected.as_ref() == Some(&edit.source)
+            && (self.marked.is_empty() || (self.marked.len() == 1 && self.marked.contains(&edit.source))) { return; }
+        self.renaming = None;
+        if self.rename_input.focus_handle(cx).is_focused(window) {
+            window.focus(&self.focus_handle,cx);
+        }
+    }
+
     fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.transfers.busy || self.transfers.copying {
+            self.status = "Дождитесь завершения текущей операции".into();
+            cx.notify();
+            return;
+        }
         if Self::any_in_archive(&self.selection()) {
             self.status = archives::READ_ONLY.into();
             cx.notify();
@@ -1777,48 +1871,53 @@ impl Explorer {
                 None => input.select_all(window, cx),
             }
         });
-        self.renaming = true;
+        self.renaming = Some(InlineRename { tab:self.browser.active_tab().id(), source:path.clone(), submitted:false });
         let focus = self.rename_input.focus_handle(cx);
         window.focus(&focus, cx);
         cx.notify();
     }
 
-    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+    fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_stale_rename(window,cx);
+        let Some(edit) = &self.renaming else { cx.notify(); return };
+        if edit.submitted { return; }
         if self.transfers.copying || self.transfers.busy {
             self.status = "Дождитесь завершения текущей операции".into();
             cx.notify();
             return;
         }
-        let Some(source) = self.selected.clone() else { return; };
+        let source = edit.source.clone();
+        let origin = edit.tab;
         let name = self.rename_input.read(cx).value().to_string();
+        // Accept the original spelling without creating a job or consuming
+        // an undo slot. Case-only renames must still reach Windows.
+        if source.file_name().and_then(|part| part.to_str()) == Some(name.as_str()) {
+            self.renaming = None;
+            self.status.clear();
+            window.focus(&self.focus_handle,cx);
+            cx.notify();
+            return;
+        }
         let name = name.trim();
-        if name.is_empty() || name == "." || name == ".." ||
-            name.contains('/') || name.contains('\\') {
-            self.status = "Недопустимое имя (без разделителей пути)".into();
+        if let Err(error) = filemanager_core::operations::validate_leaf_name(name) {
+            self.status = messages::localize(&error.to_string());
             cx.notify();
             return;
         }
         let dest = source.with_file_name(name);
-        let origin = self.browser.active_tab().id();
-        let plan = match Plan::prepare(Action::Rename, &source, Some(&dest)) {
-            Ok(plan) => plan,
-            Err(error) => {
-                self.status = format!("Переименование невозможно: {error}");
-                self.motion.flash_as(motion::Flash::Failed, [source.clone()]);
-                cx.notify();
-                return;
-            }
-        };
-        self.transfers.busy = true;
-        self.status = "Переименование…".into();
         let Some(audit) = self.operation_journal.as_ref().cloned() else {
-            self.transfers.busy = false;
-            self.start_queued(cx);
             self.status = "Операция отклонена: журнал SQLite недоступен".into();
             cx.notify();
             return;
         };
+        self.transfers.busy = true;
+        self.status = "Переименование…".into();
+        if let Some(edit) = &mut self.renaming { edit.submitted = true; }
+        cx.notify();
+        let original = source.clone();
         let task = cx.background_spawn(async move {
+            // Includes metadata and canonicalization; the source may be on SMB.
+            let plan = Plan::prepare(Action::Rename, &original, Some(&dest))?;
             let mut queue = OperationQueue::default();
             queue.submit(plan);
             queue.run_all_audited(&CopyControl::default(), &audit).remove(0).1
@@ -1828,6 +1927,14 @@ impl Explorer {
             let _ = weak.update(cx, |this, cx| {
                 this.transfers.busy = false;
                 this.start_queued(cx);
+                if this.rename_pending() {
+                    if result.is_ok() {
+                        this.renaming = None;
+                        this.interface_focus_pending = true;
+                    } else if let Some(edit) = &mut this.renaming {
+                        edit.submitted = false;
+                    }
+                }
                 match result {
                     Ok(receipt) => {
                         // A rename has one parent, hence a single refresh. A
@@ -1847,11 +1954,10 @@ impl Explorer {
                         let label = format!("переименование «{}»", browser::display_name(&receipt.source));
                         this.status = "Переименовано. Ctrl+Z — отменить.".into();
                         this.push_undo(vec![receipt], label);
-                        this.renaming = false;
                     }
                     Err(error) => {
-                        this.status = format!("Переименование отклонено: {error}");
-                        this.motion.flash_as(motion::Flash::Failed, this.selected.clone());
+                        this.status = messages::localize(&format!("Переименование «{}» отклонено: {error}",browser::display_name(&source)));
+                        this.motion.flash_as(motion::Flash::Failed, [source]);
                     }
                 }
                 cx.notify();
@@ -1861,14 +1967,25 @@ impl Explorer {
 
     fn push_undo(&mut self, receipts: Vec<Receipt>, label: String) {
         self.follow_labels(&receipts, false);
-        let all_reversible = receipts.iter().all(Receipt::can_undo);
+        let total = receipts.len();
+        let manual_recycle = receipts.iter().any(|r| r.action == Action::Recycle && !r.can_undo());
         let receipts: Vec<_> = receipts.into_iter().filter(Receipt::can_undo).collect();
-        if !all_reversible {
+        let unavailable = receipts.len() < total;
+        if unavailable {
             self.status = self.status.replace(". Ctrl+Z — отменить.", ".").replace(". Ctrl+Z — восстановить.", ".");
-            self.status.push_str(" Безопасная отмена доступна не для всех файлов. Проверьте их вручную; удалённые — в Корзине Windows.");
+            if receipts.is_empty() {
+                self.status.push_str(" Безопасная отмена недоступна.");
+            } else {
+                self.status.push_str(&format!(" Ctrl+Z: можно отменить {} из {total}.",receipts.len()));
+            }
+            if manual_recycle { self.status.push_str(" Проверьте Корзину Windows вручную."); }
         }
         // Do not silently skip an operation without a safe Undo receipt.
-        self.undo_stack.push(Undo { receipts, label, unavailable: !all_reversible });
+        self.record_undo(Undo { receipts, label, unavailable });
+    }
+
+    fn record_undo(&mut self, undo: Undo) {
+        self.undo_stack.push(undo);
         if self.undo_stack.len() > UNDO_LIMIT {
             self.undo_stack.remove(0);
         }
@@ -1957,6 +2074,7 @@ impl Explorer {
                     this.undo_stack.push(Undo { receipts: remaining, label: label.clone(), unavailable });
                 }
                 this.status = match errors.first() {
+                    None if unavailable => format!("Отменено частично: {label}"),
                     None => format!("Отменено: {label}"),
                     Some(error) => format!("Отмена выполнена не полностью ({label}): {error}"),
                 };
@@ -2011,18 +2129,41 @@ impl Explorer {
 
     /// Runs the items that failed last time again, through the same safe
     /// copy or move; items that already arrived are not touched.
-    pub(crate) fn retry_failed(&mut self, cx: &mut Context<Self>) {
-        let retries = std::mem::take(&mut self.transfers.retries);
-        if let Some(id) = self.transfers.report.as_ref().map(|report| report.id) { self.transfers.dismiss(id); }
+    pub(crate) fn retry_failed(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.transfers.busy || self.transfers.pending.is_some() { return; }
+        let retries = self.transfers.take_retries(id);
+        if retries.is_empty() { return; }
         let mut missing = 0;
-        for retry in retries {
+        for mut retry in retries {
             let mut zone = DropZone::default();
-            missing += retry.items.iter().filter(|path| zone.add(path).is_err()).count();
-            if zone.items().is_empty() { continue; }
-            self.request_transfer(Transfer { zone, target: retry.target, copy: retry.copy,
-                keep_both: retry.keep_both, replace: retry.replace, restore_failed: false, import:retry.import }, cx);
+            let mut failures = Vec::new();
+            let action = if retry.copy { "Копирование" } else { "Перемещение" };
+            let route = transfers::failure_route(action,&retry.target);
+            // A share can still be offline on the first retry. Keep the
+            // source, destination and any staged clipboard data until it
+            // actually rejoins a job or the user dismisses the report.
+            retry.items.retain(|path| {
+                let Err(error) = zone.add(path) else { return false };
+                failures.push(transfers::Failure {
+                    route: route.clone(),
+                    path: filemanager_core::path_utils::normalize_extended_path(path),
+                    error: format!("Источник недоступен: {}",messages::localize(&error.to_string())),
+                });
+                true
+            });
+            if !failures.is_empty() {
+                missing += failures.len();
+                self.transfers.finish(format!("Недоступно источников: {}",failures.len()),retry.target.clone(),failures);
+            }
+            // Keep Both remains safe. Permission to replace belonged to the
+            // previous attempt and a different file may now occupy that name.
+            if !zone.items().is_empty() {
+                self.request_transfer(Transfer { zone, target: retry.target.clone(), copy: retry.copy,
+                    keep_both: retry.keep_both, reviewed: Vec::new(), restore_failed: false, import:retry.import.clone() }, cx);
+            }
+            if !retry.items.is_empty() { self.transfers.retries.push(retry); }
         }
-        if missing > 0 { self.status = format!("Недоступно и пропущено: {missing}"); }
+        if missing > 0 { self.status = format!("Недоступно источников: {missing}. Повторите после подключения."); }
         cx.notify();
     }
 
@@ -2045,6 +2186,9 @@ impl Explorer {
     }
 
     fn recycle(&mut self, cx: &mut Context<Self>) {
+        // Request and approval are separate commands. Repeated Delete,
+        // including keyboard auto-repeat, must never approve its own prompt.
+        if self.confirm_recycle.is_some() { return; }
         if Self::any_in_archive(&self.selection()) {
             self.status = archives::READ_ONLY.into();
             cx.notify();
@@ -2069,36 +2213,35 @@ impl Explorer {
             return;
         }
 
-        // The first call validates and freezes the intended sources. The
-        // confirmation submits those SAME plans, not newly-prepared commands
-        // which might point to different files.
-        let plans = match self.confirm_recycle.take() {
-            Some(pending) if pending.iter().map(|(path, _)| path).eq(paths.iter()) => pending,
-            _ => {
-                let mut prepared = Vec::new();
-                for path in &paths {
-                    // Like Explorer: where there is no Recycle Bin (network
-                    // shares) the confirmed deletion is permanent.
-                    let action = if filemanager_core::path_utils::has_recycle_bin(path) { Action::Recycle } else { Action::Delete };
-                    match Plan::prepare(action, path, None) {
-                        Ok(plan) => prepared.push((path.clone(), plan)),
-                        Err(error) => {
-                            self.status = format!("Удаление невозможно ({}): {error}", browser::display_name(path));
-                            cx.notify();
-                            return;
-                        }
-                    }
+        let mut prepared = Vec::with_capacity(paths.len());
+        for path in paths {
+            let action = if filemanager_core::path_utils::has_recycle_bin(&path) { Action::Recycle } else { Action::Delete };
+            match Plan::prepare(action, &path, None) {
+                Ok(plan) => prepared.push((path,plan)),
+                Err(error) => {
+                    self.status = format!("Удаление невозможно ({}): {error}", browser::display_name(&path));
+                    cx.notify();
+                    return;
                 }
-                let permanent = prepared.iter().any(|(_, plan)| plan.action == Action::Delete);
-                self.confirm_recycle = Some(prepared);
-                self.status = if permanent { "Подтвердите безвозвратное удаление" } else { "Подтвердите удаление в Корзину" }.into();
-                cx.notify();
-                return;
             }
-        };
-        // Retain the cursor until the successful listing replaces the old
-        // snapshot. A failed delete leaves the user's selection intact.
-        self.run_recycle(plans, cx);
+        }
+        let pending = PendingDelete::new(self.browser.active_tab().id(),prepared);
+        self.status = if pending.permanent != 0 { "Подтвердите безвозвратное удаление" } else { "Подтвердите удаление в Корзину" }.into();
+        self.confirm_recycle = Some(pending);
+        cx.notify();
+    }
+
+    fn approve_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.confirm_recycle.take() else { return };
+        if self.search.active || pending.tab != self.browser.active_tab().id()
+            || !pending.plans.iter().map(|(path,_)|path).eq(self.selection().iter()) {
+            self.status = "Выделение изменилось. Удаление отменено.".into();
+            cx.notify();
+            return;
+        }
+        // Keep the original preflight and file stamps, never build a new
+        // plan for whatever happens to be under the cursor now.
+        self.run_recycle(pending.plans,cx);
     }
 
     /// Deletes what `plans` name, already confirmed: to the Recycle Bin
@@ -2140,47 +2283,49 @@ impl Explorer {
                 if this.transfers.running.is_empty() { this.transfers.parallel = None; }
                 this.transfers.busy = false;
                 this.start_queued(cx);
-                let mut done = 0;
-                let mut deleted = 0;
-                let mut first_error = None;
-                let mut recycled = Vec::new();
-                for (plan, result) in &results {
-                    match result {
-                        Ok(receipt) if receipt.action == Action::Delete => {
-                            deleted += 1;
-                            this.refresh_parent_of(&receipt.source, cx);
-                        }
-                        Ok(receipt) => {
-                            done += 1;
-                            recycled.push(receipt.clone());
-                            this.refresh_parent_of(&receipt.source, cx);
-                        }
-                        Err(error) => {
-                            first_error.get_or_insert(format!("{}: {error}", plan.source.display()));
-                        }
-                    }
-                }
-                this.status = match (first_error, deleted) {
-                    (None, 0) if done == 1 => "Перемещено в Корзину. Ctrl+Z — восстановить.".into(),
-                    (None, 0) => format!("Перемещено в Корзину: {done}"),
-                    (None, _) if done == 0 => format!("Удалено безвозвратно: {deleted}"),
-                    (None, _) => format!("В Корзину: {done}, удалено безвозвратно: {deleted}"),
-                    (Some(error), 0) => format!("В Корзину: {done}, ошибка: {error}"),
-                    (Some(error), _) => format!("В Корзину: {done}, удалено безвозвратно: {deleted}, ошибка: {error}"),
-                };
-                if !recycled.is_empty() {
-                    let label = if recycled.len() == 1 {
-                        format!("удаление «{}»", browser::display_name(&recycled[0].source))
-                    } else {
-                        format!("удаление ({})", recycled.len())
-                    };
-                    this.push_undo(recycled, label);
-                }
+                this.report_deletion(&results,cx);
                 // A deleted inbox entry leaves the card at once.
                 this.project_card_registry_changed(cx);
                 cx.notify();
             });
         }).detach();
+    }
+
+    fn report_deletion(&mut self, results: &[(Plan, std::io::Result<Receipt>)], cx: &mut Context<Self>) {
+        let mut done = 0;
+        let mut deleted = 0;
+        let mut first_error = None;
+        let mut completed = Vec::new();
+        for (plan, result) in results {
+            match result {
+                Ok(receipt) => {
+                    if receipt.action == Action::Delete { deleted += 1; } else { done += 1; }
+                    // Even permanent deletion is a completed operation. It
+                    // must block Ctrl+Z from crossing into an earlier job.
+                    completed.push(receipt.clone());
+                    self.refresh_parent_of(&receipt.source, cx);
+                }
+                Err(error) => {
+                    first_error.get_or_insert(format!("{}: {error}", plan.source.display()));
+                }
+            }
+        }
+        self.status = match (first_error, deleted) {
+            (None, 0) if done == 1 => "Перемещено в Корзину. Ctrl+Z — восстановить.".into(),
+            (None, 0) => format!("Перемещено в Корзину: {done}"),
+            (None, _) if done == 0 => format!("Удалено безвозвратно: {deleted}"),
+            (None, _) => format!("В Корзину: {done}, удалено безвозвратно: {deleted}"),
+            (Some(error), 0) => format!("В Корзину: {done}, ошибка: {error}"),
+            (Some(error), _) => format!("В Корзину: {done}, удалено безвозвратно: {deleted}, ошибка: {error}"),
+        };
+        if !completed.is_empty() {
+            let label = if completed.len() == 1 {
+                format!("удаление «{}»", browser::display_name(&completed[0].source))
+            } else {
+                format!("удаление ({})", completed.len())
+            };
+            self.push_undo(completed, label);
+        }
     }
 
     fn configure_live_watch(&self) {
@@ -2459,51 +2604,56 @@ impl Explorer {
         let path = self.browser.active().active().path.display().to_string();
         self.address_input.update(cx, |input, cx| {
             input.set_value(path, window, cx);
+            input.select_all(window, cx);
         });
         let focus = self.address_input.focus_handle(cx);
         window.focus(&focus, cx);
         cx.notify();
     }
 
-    fn open_address(&mut self, cx: &mut Context<Self>) {
+    /// Keep the editor and its text on a rejected address. Only leave it
+    /// on successful navigation or when a network request actually starts.
+    fn open_address(&mut self, cx: &mut Context<Self>) -> bool {
         let path = self.address_input.read(cx).value().to_string();
         let entered = path.trim().trim_matches('"');
         if entered.is_empty() {
             self.status = "Введите путь к существующей папке".into();
             cx.notify();
-            return;
+            return false;
         }
         let candidate = PathBuf::from(entered);
         if !candidate.is_absolute() {
             self.status = "Нужен полный путь, например C:\\Work".into();
             cx.notify();
-            return;
+            return false;
         }
         if let Some(group)=self.address_editing {self.focus_group(group, cx);}
         if filemanager_core::path_utils::is_network_path(&candidate) {
-            self.open_network_location(candidate, cx);
-            return;
+            return self.open_network_location(candidate, cx);
         }
         self.network.invalidate_open();
+        let target = match browser::DirectoryTarget::resolve(&candidate) {
+            Ok(target) => target,
+            Err(err) => {
+                self.status = format!("Не удалось открыть папку: {err}");
+                cx.notify();
+                return false;
+            }
+        };
         self.remember_navigation_view();
         let active = self.active_side();
         self.history_column_offset.remove(&active);
-        let tab = self.browser.active_mut();
-        // Navigating in the currently focused pane retains the other pane
-        // and its independent history, as in a conventional file manager.
-        self.status = match tab.navigate(&candidate) {
-            Ok(()) => {
-                self.selected = None; self.marked.clear(); self.anchor = None;
-                self.select_first_when_loaded = false;
-                self.reset_navigation_input();
-                self.selected_history_event = None;
-                self.confirm_recycle = None;
-                format!("Открыта папка {}", candidate.display())
-            }
-            Err(err) => format!("Не удалось открыть папку: {err}"),
-        };
+        self.browser.active_mut().navigate_resolved(target);
+        self.browser.active_pane_mut().discard_pending_view();
+        self.selected = None; self.marked.clear(); self.anchor = None;
+        self.select_first_when_loaded = false;
+        self.reset_navigation_input();
+        self.selected_history_event = None;
+        self.confirm_recycle = None;
+        self.status = format!("Открыта папка {}", candidate.display());
         self.close_search();
         cx.notify();
+        true
     }
 
 }
@@ -2596,13 +2746,17 @@ fn main() {
 /// how many were cancelled. Every planned item has a result (the queue
 /// answers the rest with `Interrupted` once cancelled), so the counts add
 /// up; cancelled items are counted, not listed as errors.
-fn transfer_failures(results: &[(PathBuf, std::io::Result<Receipt>)], cancelled: bool) -> (Vec<transfers::Failure>, usize) {
+fn transfer_failures(results: &[(PathBuf, std::io::Result<Receipt>)], cancelled: bool,
+    action: &str, target: &std::path::Path,
+) -> (Vec<transfers::Failure>, usize) {
+    let route = transfers::failure_route(action,target);
     let mut failures = Vec::new();
     let mut stopped = 0;
     for (path, result) in results {
         let Err(error) = result else { continue };
         if cancelled && transfers::is_cancellation(error) { stopped += 1; continue; }
         failures.push(transfers::Failure {
+            route: route.clone(),
             path: filemanager_core::path_utils::normalize_extended_path(path),
             error: messages::localize(&error.to_string()),
         });

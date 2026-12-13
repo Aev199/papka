@@ -100,10 +100,14 @@ pub(crate) struct OpenCard {
     inbox: Option<Result<Vec<Entry>, String>>,
     /// The inbox entry whose bin was clicked once: the second click deletes.
     doomed_entry: Option<PathBuf>,
-    /// The field for a folder's path is open under the folder list.
-    adding_folder: bool,
+    /// The open folder field and its latest explicit submission. Cancelling
+    /// and reopening the same path must not accept the previous lookup.
+    folder_request: Option<u64>,
     request: u64,
     inbox_request: u64,
+    // Separate from periodic passport and inbox reads. Only the last
+    // explicit link visit on this open card can change the pane.
+    visit: Option<u64>,
 }
 
 pub(crate) struct ProjectCards {
@@ -187,6 +191,30 @@ impl ProjectCards {
         }
     }
 
+    // Closing an editor can also write to a passport on disk. Removing a
+    // project must neither submit that edit nor silently throw it away.
+    pub(crate) fn editing_project(&self, name: &str) -> bool {
+        self.open.as_ref().is_some_and(|open| open.name == name && (open.editing.is_some() || open.folder_request.is_some()))
+    }
+
+    /// Window close persists the workspace, not the live editor fields. A
+    /// draft can refer to an external passport: do not auto-submit it here.
+    pub(crate) fn close_blocker(&self, cx: &gpui::App) -> Option<String> {
+        let open = self.open.as_ref()?;
+        let choice = if open.folder_request.is_some() && !self.folder_input.read(cx).value().trim().is_empty() {
+            "«Добавить» или «Отмена»"
+        } else if open.editing.as_ref().is_some_and(|edit|
+            self.title_input.read(cx).value().to_string() != edit.original_title
+                || self.text_input.read(cx).value().to_string() != edit.original_text) {
+            "«Готово» или «Отмена»"
+        } else { return None };
+        Some(format!("Проект «{}»: перед выходом выберите {choice} в карточке", open.name))
+    }
+
+    pub(crate) fn invalidate_visit(&mut self) {
+        if let Some(open) = self.open.as_mut() { open.visit = None; }
+    }
+
     /// The card shown in pane `group`, if any.
     pub(crate) fn shown_in(&self, group: GroupId) -> bool {
         self.open.as_ref().is_some_and(|open| open.group == group)
@@ -200,18 +228,33 @@ impl Explorer {
         if self.cards.shown_in(group) { self.close_project_card(cx); } else { self.open_project_card(group, cx); }
     }
 
+    fn stored_card_for_edit(&mut self, name: &str, cx: &mut Context<Self>)
+        -> Option<(filemanager_core::workspace::WorkspaceStore, Card)> {
+        let result = self.writable_store().and_then(|store| {
+            let saved = store.value(&model::storage_key(name))?;
+            Ok((store.clone(), Card::load_for_edit(saved.as_deref())?))
+        });
+        match result {
+            Ok(pair) => Some(pair),
+            Err(error) => {
+                self.status = format!("Не удалось прочитать карточку проекта «{name}»: {error}. Данные не изменены");
+                cx.notify();
+                None
+            }
+        }
+    }
+
     fn open_project_card(&mut self, group: GroupId, cx: &mut Context<Self>) {
         self.close_project_card(cx);
         let Some(name) = self.browser.group(group).and_then(|pane| pane.project.as_ref()).map(|project| project.name.clone()) else { return };
-        let saved = self.workspaces.as_ref().and_then(|store| store.value(&model::storage_key(&name)).ok().flatten());
+        let Some((_,mut card)) = self.stored_card_for_edit(&name,cx) else { return };
         self.cards.requests = self.cards.requests.wrapping_add(1);
-        let mut card = Card::load(saved.as_deref());
         // The first opening keeps the project's tabs as its folders.
         let tabs: Vec<PathBuf> = self.project_tabs(group).into_iter().map(|(_, path)| path).collect();
         let started = card.start_folders(tabs.iter().map(PathBuf::as_path));
         self.cards.open = Some(OpenCard { group, name, card, editing: None, doomed: None,
             doomed_block: None, passport: PassportState::Loading, changes: None, kinds: HashMap::new(), inbox: None, doomed_entry: None,
-            adding_folder: false, request: self.cards.requests, inbox_request: 0 });
+            folder_request: None, request: self.cards.requests, inbox_request: 0, visit: None });
         self.cards.inbox_reading = None;
         if started { self.store_card(); }
         self.context_menu = None;
@@ -384,8 +427,7 @@ impl Explorer {
             self.look_at_card_links(cx);
             added
         } else {
-            let Some(store) = &self.workspaces else { return };
-            let mut card = Card::load(store.value(&model::storage_key(name)).ok().flatten().as_deref());
+            let Some((store,mut card)) = self.stored_card_for_edit(name,cx) else { return };
             let added = card.add_folder(&path);
             if let Err(error) = store.set_value(&model::storage_key(name), &card.to_json()) {
                 self.status = format!("Папка не добавлена: {error}");
@@ -403,29 +445,42 @@ impl Explorer {
     /// The path typed under the folder list: checked off the window's
     /// thread (a share may be slow), then added.
     fn add_typed_folder(&mut self, cx: &mut Context<Self>) {
+        if let Some(task) = self.folder_submission(cx) { task.detach(); }
+    }
+
+    pub(crate) fn folder_submission(&mut self, cx: &mut Context<Self>) -> Option<gpui::Task<()>> {
         let typed = self.cards.folder_input.read(cx).value().trim().trim_matches('"').to_string();
-        let Some(name) = self.cards.open.as_ref().map(|open| open.name.clone()) else { return };
-        if typed.is_empty() { return; }
+        let open = self.cards.open.as_mut().filter(|open|open.folder_request.is_some())?;
+        if typed.is_empty() { return None; }
+        self.cards.requests = self.cards.requests.wrapping_add(1);
+        let request = self.cards.requests;
+        open.folder_request = Some(request);
         let path = PathBuf::from(&typed);
         let probe = path.clone();
         let task = cx.background_spawn(async move { probe.is_dir() });
-        cx.spawn(async move |this, cx| {
+        Some(cx.spawn(async move |this, cx| {
             let is_dir = task.await;
             let _ = this.update(cx, |this, cx| {
+                let Some(open) = this.cards.open.as_mut().filter(|open|open.folder_request == Some(request)) else { return };
+                if this.cards.folder_input.read(cx).value().trim().trim_matches('"') != typed { return; }
                 if !is_dir {
                     this.status = format!("Папки «{typed}» нет или она недоступна");
                     cx.notify();
                     return;
                 }
-                if let Some(open) = this.cards.open.as_mut() { open.adding_folder = false; this.interface_focus_pending = true; }
+                let name = open.name.clone();
+                open.folder_request = None;
+                if this.browser.active == open.group { this.interface_focus_pending = true; }
                 this.add_folder_to_project(&name, path, cx);
             });
-        }).detach();
+        }))
     }
 
-    fn open_folder_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_folder_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.cards.open.as_mut() else { return };
-        open.adding_folder = true;
+        open.visit = None;
+        self.cards.requests = self.cards.requests.wrapping_add(1);
+        open.folder_request = Some(self.cards.requests);
         self.cards.folder_input.update(cx, |input, cx| input.set_value("", window, cx));
         let focus = self.cards.folder_input.focus_handle(cx);
         window.focus(&focus, cx);
@@ -551,7 +606,7 @@ impl Explorer {
     pub(crate) fn dismiss_project_card(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(open) = self.cards.open.as_mut() else { return false };
         if open.doomed.take().is_some() || open.doomed_entry.take().is_some() || open.doomed_block.take().is_some() { cx.notify(); return true; }
-        if std::mem::take(&mut open.adding_folder) { self.interface_focus_pending = true; cx.notify(); return true; }
+        if open.folder_request.take().is_some() { self.interface_focus_pending = true; cx.notify(); return true; }
         if open.editing.is_some() { self.save_card_section(cx); } else { self.close_project_card(cx); }
         true
     }
@@ -588,6 +643,7 @@ impl Explorer {
         let Some(open) = self.cards.open.as_mut() else { return };
         self.interface_focus_pending = false;
         let title_first = fresh || target.title_only();
+        open.visit = None;
         open.editing = Some(Editing { target, fresh, original_title: title.clone(), original_text: text.clone() });
         open.doomed = None;
         open.doomed_block = None;
@@ -773,12 +829,33 @@ impl Explorer {
     /// file — its folder in a new tab, with the file selected. The disk is
     /// asked off the window's thread: a link may point to a slow share.
     fn open_card_link(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let Some(group) = self.cards.open.as_ref().map(|open| open.group) else { return };
+        if let Some(task) = self.card_visit(path,cx) { task.detach(); }
+    }
+
+    pub(crate) fn card_visit(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Option<gpui::Task<()>> {
+        let open = self.cards.open.as_ref()?;
+        let group = open.group;
+        if open.editing.is_some() || open.folder_request.is_some() {
+            self.status = "Сначала завершите правку карточки".into();
+            cx.notify();
+            return None;
+        }
+        self.focus_group(group, cx);
+        let tab = self.browser.active_tab().id();
+        self.cards.requests = self.cards.requests.wrapping_add(1);
+        let visit = self.cards.requests;
+        self.cards.open.as_mut()?.visit = Some(visit);
         let probe = path.clone();
         let task = cx.background_spawn(async move { std::fs::metadata(&probe).map(|metadata| metadata.is_dir()) });
-        cx.spawn(async move |this, cx| {
+        Some(cx.spawn(async move |this, cx| {
             let kind = task.await;
             let _ = this.update(cx, |this, cx| {
+                let Some(open) = this.cards.open.as_mut().filter(|open|
+                    open.group == group && open.visit == Some(visit)) else { return };
+                open.visit = None;
+                if this.active_side() != group || this.browser.active_tab().id() != tab
+                    || this.interface_modal() || this.address_editing.is_some() || this.renaming.is_some()
+                    || this.context_menu.is_some() || this.quick_look.is_some() { return; }
                 let (folder, select) = match kind {
                     Ok(true) => (path.clone(), None),
                     Ok(false) => (path.parent().map(Path::to_path_buf).unwrap_or_else(|| path.clone()), Some(path.clone())),
@@ -790,14 +867,14 @@ impl Explorer {
                     }
                 };
                 this.close_project_card(cx);
-                this.focus_group(group, cx);
                 this.open_in_new_tab(&folder, cx);
+                if this.browser.active_tab().id() == tab { return; }
                 if let Some(file) = select {
                     this.motion.flash_as(crate::motion::Flash::Found, [file.clone()]);
                     this.navigate_side(group, &folder, Some(file), cx);
                 }
             });
-        }).detach();
+        }))
     }
 
     fn open_outside(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -1047,7 +1124,7 @@ impl Explorer {
                         .hover(|style| style.bg(rgb(HOVER))).child("определять самой")
                         .on_click(cx.listener({ let name = name.clone(); move |this, _, _, cx| this.set_project_root(&name, None, cx) })))));
             }
-            if open.card.folders.is_empty() && !open.adding_folder {
+            if open.card.folders.is_empty() && open.folder_request.is_none() {
                 body = body.child(dim("Здесь хранятся папки проекта для быстрого перехода. Добавьте их кнопками справа от заголовка или командой «В папки проекта» в меню папки.".into()));
             }
             for (index, folder) in open.card.folders.iter().enumerate() {
@@ -1069,11 +1146,11 @@ impl Explorer {
                                 this.registry.due = true;
                             }))))));
             }
-            if open.adding_folder {
+            if open.folder_request.is_some() {
                 body = body.child(div().flex().items_center().gap_2()
                     .child(div().flex_1().min_w_0().child(Input::new(&self.cards.folder_input)))
                     .child(text_button("card-folder-cancel", "Отмена", ButtonKind::Ghost)
-                        .on_click(cx.listener(|this, _, _, cx| { if let Some(open) = this.cards.open.as_mut() { open.adding_folder = false; this.interface_focus_pending = true; } cx.notify(); })))
+                        .on_click(cx.listener(|this, _, _, cx| { if let Some(open) = this.cards.open.as_mut() { open.folder_request = None; this.interface_focus_pending = true; } cx.notify(); })))
                     .child(text_button("card-folder-save", "Добавить", ButtonKind::Primary)
                         .on_click(cx.listener(|this, _, _, cx| this.add_typed_folder(cx)))));
             }

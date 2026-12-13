@@ -137,6 +137,8 @@ impl Pane {
         })
     }
 
+    pub(crate) fn saved_view(&self) -> Option<&NavigationView> { self.view.as_ref() }
+
     pub(crate) fn saved_marks(&self) -> Option<&Marked> {
         self.view.as_ref().map(|view| &view.marked)
     }

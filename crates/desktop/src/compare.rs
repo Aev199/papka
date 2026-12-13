@@ -1,21 +1,33 @@
 //! «Сравнить с соседней панелью»: the folders of two panes side by side,
 //! and copying what is missing or newer in one direction. Copies run one
-//! folder at a time through the usual safe, journalled transfer; a newer
-//! file replaces the older one, which goes to the Recycle Bin.
+//! folder at a time through the usual journalled transfer. Without a
+//! Recycle Bin, replacements need explicit approval before any job starts.
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 static REQUEST:AtomicU64=AtomicU64::new(1);
 
 use filemanager_core::folder_compare::{compare, Difference, Row};
-use filemanager_core::operations::DropZone;
+use filemanager_core::operations::{Conflict, DropZone};
 use gpui::{AppContext, Context};
 
 use crate::{Explorer, Transfer};
 
+#[derive(Clone, Copy)]
+pub(crate) struct PermanentSync {
+    pub(crate) token: u64,
+    pub(crate) to_right: bool,
+    pub(crate) replacements: usize,
+}
+
 #[derive(Clone)]
 pub(crate) struct Comparison {
-    request_id:u64,
+    pub(crate) request_id: u64,
+    pub(crate) scroll: gpui::UniformListScrollHandle,
+    pub(crate) cancelled: std::sync::Arc<AtomicBool>,
+    pub(crate) recycle_left: bool,
+    pub(crate) recycle_right: bool,
+    pub(crate) approval: Option<PermanentSync>,
     pub(crate) left: PathBuf,
     pub(crate) right: PathBuf,
     /// `None` while comparing.
@@ -23,11 +35,40 @@ pub(crate) struct Comparison {
 }
 
 impl Comparison {
-    fn new(left:PathBuf,right:PathBuf)->Self{Self{request_id:REQUEST.fetch_add(1,Ordering::Relaxed),left,right,rows:None}}
-    fn accepts(&self,request:u64)->bool{self.request_id==request && self.rows.is_none()}
+    fn new(left: PathBuf, right: PathBuf) -> Self {
+        Self {
+            request_id: REQUEST.fetch_add(1, Ordering::Relaxed),
+            scroll: Default::default(),
+            cancelled: std::sync::Arc::new(AtomicBool::new(false)),
+            left, right, rows: None, approval: None,
+            recycle_left: false, recycle_right: false,
+        }
+    }
+    fn permanent_replacements(&self, to_right: bool) -> usize {
+        let recycle = if to_right { self.recycle_right } else { self.recycle_left };
+        if recycle { return 0; }
+        let newer = if to_right { Difference::LeftNewer } else { Difference::RightNewer };
+        self.rows.as_ref().and_then(|r| r.as_ref().ok())
+            .map_or(0, |rows| rows.iter().filter(|row| row.difference == newer).count())
+    }
+    fn accepts(&self,request:u64)->bool {
+        self.request_id==request && self.rows.is_none() && !self.cancelled.load(Ordering::Relaxed)
+    }
     pub(crate) fn count(&self, to_right: bool) -> usize {
         self.rows.as_ref().and_then(|r| r.as_ref().ok()).map_or(0, |rows| rows.iter().filter(|row| moves(row, to_right)).count())
     }
+}
+
+pub(crate) fn side_labels(row: &Row) -> (String,String) {
+    use filemanager_core::format::{format_size,format_time};
+    let (left, right) = row.directory_sides();
+    let label = |side:&Option<filemanager_core::folder_compare::Side>, directory:bool| match side {
+        Some(_) if directory => "папка".to_string(),
+        Some(s) if row.difference == Difference::TypeDiffers => format!("файл · {}",format_size(s.size)),
+        Some(s) => format!("{} · {}",format_size(s.size),s.modified.map(format_time).unwrap_or_default()),
+        None => "—".into(),
+    };
+    (label(&row.left,left),label(&row.right,right))
 }
 
 /// Rows copied when syncing in this direction: missing on the other side
@@ -56,17 +97,43 @@ impl Explorer {
             cx.notify();
             return;
         }
-        self.comparison = Some(Comparison::new(left.clone(),right.clone()));
-        let pair = (left.clone(), right.clone());
-        let request_id=self.comparison.as_ref().unwrap().request_id;
-        let task = cx.background_spawn(async move { compare(&left, &right, &AtomicBool::new(false)).map_err(|e| e.to_string()) });
+        self.compare_folders(left, right, cx);
+    }
+
+    pub(crate) fn rerun_comparison(&mut self, request: u64, cx: &mut Context<Self>) {
+        let Some(view) = self.comparison.as_ref().filter(|c| c.request_id == request && c.approval.is_none()) else { return };
+        self.compare_folders(view.left.clone(), view.right.clone(), cx);
+    }
+
+    pub(crate) fn close_comparison(&mut self, request: u64, cx: &mut Context<Self>) {
+        let Some(view) = self.comparison.as_ref().filter(|v| v.request_id==request && v.approval.is_none()) else { return };
+        view.cancelled.store(true,Ordering::Relaxed);
+        self.comparison = None;
+        cx.notify();
+    }
+
+    fn compare_folders(&mut self, left: PathBuf, right: PathBuf, cx: &mut Context<Self>) {
+        let view = Comparison::new(left.clone(), right.clone());
+        let request_id = view.request_id;
+        let cancelled = view.cancelled.clone();
+        if let Some(previous) = self.comparison.replace(view) {
+            previous.cancelled.store(true,Ordering::Relaxed);
+        }
+        let task = cx.background_spawn(async move {
+            let rows = compare(&left, &right, &cancelled).map_err(|e| e.to_string());
+            if cancelled.load(Ordering::Relaxed) { return None; }
+            // Ask the same drive classifier as the replacement worker. Never
+            // query network/mapped drives on every frame of the comparison.
+            let recycle = filemanager_core::path_utils::has_recycle_bin;
+            Some((rows, recycle(&left), recycle(&right)))
+        });
         cx.spawn(async move |this, cx| {
-            let rows = task.await;
+            let Some((rows, recycle_left, recycle_right)) = task.await else { return };
             let _ = this.update(cx, |this, cx| {
-                // An older, abandoned comparison must not fill in a newer one.
-                if let Some(comparison) = this.comparison.as_mut()
-                    .filter(|c| c.accepts(request_id) && c.left == pair.0 && c.right == pair.1) {
-                    comparison.rows = Some(rows.map(std::sync::Arc::new));
+                if let Some(view) = this.comparison.as_mut().filter(|c| c.accepts(request_id)) {
+                    view.recycle_left = recycle_left;
+                    view.recycle_right = recycle_right;
+                    view.rows = Some(rows.map(std::sync::Arc::new));
                     cx.notify();
                 }
             });
@@ -74,41 +141,63 @@ impl Explorer {
         cx.notify();
     }
 
-    pub(crate) fn rerun_comparison(&mut self, cx: &mut Context<Self>) {
-        let Some(comparison) = self.comparison.take() else { return };
-        self.comparison = Some(Comparison::new(comparison.left,comparison.right));
-        let (left, right) = { let c = self.comparison.as_ref().unwrap(); (c.left.clone(), c.right.clone()) };
-        let pair = (left.clone(), right.clone());
-        let request_id=self.comparison.as_ref().unwrap().request_id;
-        let task = cx.background_spawn(async move { compare(&left, &right, &AtomicBool::new(false)).map_err(|e| e.to_string()) });
-        cx.spawn(async move |this, cx| {
-            let rows = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some(comparison) = this.comparison.as_mut()
-                    .filter(|c| c.accepts(request_id) && c.left == pair.0 && c.right == pair.1) {
-                    comparison.rows = Some(rows.map(std::sync::Arc::new));
-                    cx.notify();
-                }
-            });
-        }).detach();
+    pub(crate) fn request_sync(&mut self, request: u64, to_right: bool, cx: &mut Context<Self>) {
+        let Some(view) = self.comparison.as_mut().filter(|c| c.request_id == request && c.approval.is_none()) else { return };
+        if view.count(to_right) == 0 { return; }
+        let replacements = view.permanent_replacements(to_right);
+        if replacements == 0 { return self.sync_comparison(to_right, cx); }
+        // Confirm the entire direction before even queuing the new files.
+        view.approval = Some(PermanentSync {
+            token: REQUEST.fetch_add(1, Ordering::Relaxed), to_right, replacements,
+        });
         cx.notify();
+    }
+
+    pub(crate) fn answer_sync(&mut self, token: u64, approve: bool, cx: &mut Context<Self>) {
+        let Some(view) = self.comparison.as_mut() else { return };
+        let Some(decision) = view.approval.filter(|a| a.token == token) else { return };
+        view.approval = None;
+        if approve { self.sync_comparison(decision.to_right, cx); }
+        cx.notify();
+    }
+
+    /// Escape and the default Enter action return to the comparison.
+    pub(crate) fn cancel_sync_approval(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.comparison.as_mut().and_then(|view| view.approval.take()).is_none() { return false; }
+        cx.notify();
+        true
     }
 
     /// Copies the differences one way: one transfer per target folder, new
     /// items and replacements separately, run one after another.
-    pub(crate) fn sync_comparison(&mut self, to_right: bool, cx: &mut Context<Self>) {
+    fn sync_comparison(&mut self, to_right: bool, cx: &mut Context<Self>) {
         let Some(comparison) = self.comparison.take() else { return };
         let Some(Ok(rows)) = &comparison.rows else { return };
         let (from, to) = if to_right { (&comparison.left, &comparison.right) } else { (&comparison.right, &comparison.left) };
-        let mut groups: BTreeMap<(PathBuf, bool), DropZone> = BTreeMap::new();
+        let mut groups: BTreeMap<(PathBuf, bool), (DropZone, Vec<Conflict>)> = BTreeMap::new();
         let mut skipped = 0;
         for row in rows.iter().filter(|row| moves(row, to_right)) {
             let replace = matches!(row.difference, Difference::LeftNewer | Difference::RightNewer);
             let target = to.join(row.relative.parent().unwrap_or(std::path::Path::new("")));
-            if groups.entry((target, replace)).or_default().add(&from.join(&row.relative)).is_err() { skipped += 1; }
+            let (zone, reviewed) = groups.entry((target, replace)).or_default();
+            let sides = if replace {
+                let (Some(left), Some(right)) = (&row.left, &row.right) else { skipped += 1; continue };
+                Some(if to_right { (left, right) } else { (right, left) })
+            } else { None };
+            let index = zone.items().len();
+            if zone.add(&from.join(&row.relative)).is_err() { skipped += 1; continue; }
+            // Use the original comparison, not freshly read metadata. The job
+            // can wait in the queue while either version changes on a share.
+            if let (Some((incoming, existing)), Some(source)) = (sides, zone.items().get(index)) {
+                reviewed.push(Conflict {
+                    source: source.clone(),
+                    source_size: Some(incoming.size), source_modified: incoming.modified,
+                    existing_size: Some(existing.size), existing_modified: existing.modified,
+                });
+            }
         }
-        self.transfers.queue.extend(groups.into_iter().filter(|(_, zone)| !zone.items().is_empty())
-            .map(|((target, replace), zone)| Transfer { zone, target, copy: true, keep_both: false, replace, restore_failed: false, import:None }));
+        self.transfers.queue.extend(groups.into_iter().filter(|(_, (zone, _))| !zone.items().is_empty())
+            .map(|((target, _), (zone, reviewed))| Transfer { zone, target, copy: true, keep_both: false, reviewed, restore_failed: false, import:None }));
         if skipped > 0 { self.status = format!("Пропущено недоступных: {skipped}"); }
         self.start_queued(cx);
     }
@@ -120,5 +209,28 @@ impl Explorer {
         let old=Comparison::new("a".into(),"b".into());let mut current=Comparison::new("a".into(),"b".into());
         assert!(!current.accepts(old.request_id));assert!(current.accepts(current.request_id));
         current.rows=Some(Ok(std::sync::Arc::new(Vec::new())));assert!(!current.accepts(current.request_id));
+    }
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    #[test]
+    fn approval_counts_replacements_on_the_destination_only() {
+        use Difference::*;
+        let mut view = Comparison::new("left".into(),"right".into());
+        assert_eq!(view.permanent_replacements(true),0);
+        let rows = [OnlyLeft,OnlyRight,RightNewer,RightNewer,LeftNewer,SizeDiffers,TypeDiffers]
+            .into_iter().map(|difference| Row {
+                difference, relative: "file".into(), is_dir:false, left:None, right:None,
+            }).collect();
+        view.rows = Some(Ok(std::sync::Arc::new(rows)));
+        assert_eq!((view.count(true),view.count(false)),(2,3));
+        assert_eq!((view.permanent_replacements(true),view.permanent_replacements(false)),(1,2));
+        view.recycle_right = true;
+        assert_eq!((view.permanent_replacements(true),view.permanent_replacements(false)),(0,2));
+        view.recycle_left = true;
+        assert_eq!(view.permanent_replacements(false),0);
     }
 }

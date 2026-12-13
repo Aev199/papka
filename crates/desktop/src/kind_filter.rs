@@ -23,9 +23,11 @@ impl Explorer {
     /// Shows only files of `kind` in the active pane (None: all again).
     pub(crate) fn set_kind_filter(&mut self, kind: Option<Kind>, cx: &mut Context<Self>) {
         let group = self.browser.active;
+        self.search.reveal_on_load = None;
         match kind {
             Some(kind) => {
                 self.kinds.by_pane.insert(group, kind);
+                self.reconcile_filter_selection();
                 // The chip in the status bar says it; the message would repeat it.
                 self.status.clear();
             }

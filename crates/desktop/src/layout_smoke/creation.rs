@@ -1,0 +1,383 @@
+//! Dispatch real new-item commands and let the audited worker finish.
+use super::*;
+use std::time::Duration;
+
+#[test]
+#[ignore = "tools/ui-smoke/layout-linux.sh supplies an isolated second profile"]
+fn new_items() {
+    assert!(filemanager_core::path_utils::TEST_PROFILE);
+    let root = PathBuf::from(std::env::var_os("PAPKA_LAYOUT_TEST").unwrap());
+    assert_eq!(filemanager_core::path_utils::app_data_dir(), root.join("profile/Papka-Test"));
+    let files = root.join("files");
+    assert_eq!(std::env::var_os("USERPROFILE").unwrap(), files.as_os_str());
+    assert_eq!(std::fs::read_dir(&files).unwrap().count(),0);
+    let existing = files.join("Занято.txt");
+    std::fs::write(&existing,"original").unwrap();
+    gpui_platform::headless().with_assets(assets::Assets).run(move |cx| {
+        gpui_component::init(cx);
+        Theme::change(ThemeMode::Dark,None,cx);
+        view::apply_component_theme(cx);
+        keys::bind(cx);
+        let bounds = Bounds {origin:Default::default(),size:size(px(1060.),px(720.))};
+        let mut explorer = None;
+        let options = WindowOptions {window_bounds:Some(WindowBounds::Windowed(bounds)),..Default::default()};
+        let handle = cx.open_window(options,|win,cx| {
+            let entity = cx.new(|cx| Explorer::new(win,cx));
+            entity.update(cx,|ui,cx| {
+                ui.tour = None;
+                theme::set_animations(false);
+                assert_eq!(ui.pane_path(ui.active_side()),files);
+                assert!(ui.operation_journal.is_some());
+                win.focus(&ui.focus_handle,cx);
+            });
+            explorer = Some(entity.clone());
+            cx.new(|cx|Root::new(entity,win,cx))
+        }).unwrap();
+        let entity = explorer.unwrap();
+        let input = entity.read(cx).folder_input.clone();
+        cx.spawn(async move |cx| {
+            for (key,name) in [("ctrl-shift-n","Этап"),("ctrl-n","Пояснение.txt")] {
+                cx.update_window(handle.into(),|_,win,cx| {
+                    draw(win,cx);
+                    send_key(win,cx,key);
+                    assert!(input.focus_handle(cx).is_focused(win));
+                    send_key(win,cx,"escape");
+                    assert!(!entity.read(cx).creating_folder && !entity.read(cx).creation_pending);
+                    assert_eq!(entity.read(cx).operation_journal.as_ref().unwrap().recent(5).unwrap().len(),if key=="ctrl-n" {1} else {0});
+                    send_key(win,cx,key);
+                }).unwrap();
+                for (text,click_ok) in [("bad/name",false),("Занято.txt",true),(name,false)] {
+                    cx.update_window(handle.into(),|_,win,cx| {
+                        input.update(cx,|edit,cx| edit.replace_all(text.to_owned(),win,cx));
+                    }).unwrap();
+                    cx.update_window(handle.into(),|_,win,cx| {
+                        draw(win,cx);
+                        assert!(entity.read(cx).creation_error.is_none());
+                        if click_ok || (key=="ctrl-n" && text==name) {
+                            click("dialog-confirm",win,cx);
+                            assert!(entity.read(cx).creation_pending);
+                            if text==name {
+                                // The audit worker has been submitted. Hiding its progress is not cancellation.
+                                send_key(win,cx,"escape");
+                                let ui = entity.read(cx);
+                                assert!(!ui.creating_folder && ui.status.contains("продолжается"));
+                            }
+                        } else { send_key(win,cx,"enter"); }
+                    }).unwrap();
+                    wait_for_operation(cx,&entity).await;
+                    cx.update_window(handle.into(),|_,win,cx| {
+                        draw(win,cx);
+                        let ui = entity.read(cx);
+                        assert!(!ui.transfers.busy);
+                        assert_eq!(std::fs::read_to_string(&existing).unwrap(),"original");
+                        if text == name {
+                            assert!(!ui.creating_folder && ui.focus_handle.is_focused(win),"{}",ui.status);
+                            let path = files.join(name);
+                            assert!(if key=="ctrl-n" {path.is_file()} else {path.is_dir()});
+                            let recent = ui.operation_journal.as_ref().unwrap().recent(5).unwrap();
+                            assert_eq!(recent.len(),if key=="ctrl-n" {2} else {1});
+                            assert!(recent.iter().any(|job|job.destination.as_ref()==Some(&path) && job.status=="done"));
+                        } else {
+                            assert!(ui.creating_folder && input.focus_handle(cx).is_focused(win),"{text}: lost input after {}",ui.status);
+                            assert_eq!(input.read(cx).value().as_ref(),text);
+                            let reason = if click_ok { "уже существует" } else { "Недопустимое имя" };
+                            assert!(ui.creation_error.as_deref().is_some_and(|error|error.contains(reason)),"{:?}",ui.creation_error);
+                            send_key(win,cx,"ctrl-t");
+                            assert_eq!(entity.read(cx).browser.tab_count(),1);
+                        }
+                    }).unwrap();
+                }
+            }
+            check_rename(cx,handle.into(),&entity,&files).await;
+            cx.update_window(handle.into(),|_,win,cx| check_delete_keys(win,cx,&entity,&files)).unwrap();
+            transfer_workflows::check_retry(cx,handle.into(),&entity,&root).await;
+            transfer_workflows::check_missing_retry(cx,handle.into(),&entity,&root).await;
+            transfer_workflows::check_replacement(cx,handle.into(),&entity,&root).await;
+            transfer_workflows::check_sync(cx,handle.into(),&entity,&root).await;
+            check_archive_undo(cx,handle.into(),&entity,&root).await;
+            workspaces::check_card_visits(cx,handle.into(),&entity,&root).await;
+            cx.update(|cx|cx.quit());
+        }).detach();
+    });
+}
+
+async fn wait_for_operation(cx: &gpui::AsyncApp, entity: &Entity<Explorer>) {
+    for _ in 0..400 {
+        if !cx.update(|cx|entity.read(cx).transfers.busy) { return; }
+        cx.background_executor().timer(Duration::from_millis(20)).await;
+    }
+    panic!("file operation timed out");
+}
+
+async fn check_rename(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindowHandle, entity: &Entity<Explorer>, files: &std::path::Path) {
+    let input = cx.update(|cx|entity.read(cx).rename_input.clone());
+    let path = files.join("Пояснение.txt");
+    for view in ["ctrl-1","ctrl-2","ctrl-3"] {
+        cx.update_window(handle,|_,win,cx| {
+            entity.update(cx,|ui,_| {
+                ui.dirs.cache.insert(files.to_owned(),Arc::new(browser::scan_directory(files,100).unwrap()));
+            });
+            draw(win,cx);
+            send_key(win,cx,view);
+            send_key(win,cx,"end");
+            assert_eq!(entity.read(cx).selected.as_ref(),Some(&path));
+            send_key(win,cx,"f2");
+            assert_eq!(input.read(cx).selected_value().as_ref(),"Пояснение");
+        }).unwrap();
+        for text in ["bad/name","CON.txt","Занято.txt","Пояснение.txt"] {
+            cx.update_window(handle,|_,win,cx| {
+                input.update(cx,|edit,cx| edit.replace_all(text.to_owned(),win,cx));
+                send_key(win,cx,"enter");
+            }).unwrap();
+            // Before yielding to the worker, the disk check must be pending,
+            // not already run on the event thread.
+            assert_eq!(cx.update(|cx|entity.read(cx).transfers.busy),text=="Занято.txt");
+            wait_for_operation(cx,entity).await;
+            cx.update_window(handle,|_,win,cx| {
+                draw(win,cx);
+                let ui = entity.read(cx);
+                assert_eq!(ui.selected.as_ref(),Some(&path));
+                assert!(!ui.transfers.busy,"unchanged name must not queue a rename");
+                if text == "Пояснение.txt" {
+                    assert!(ui.renaming.is_none() && ui.focus_handle.is_focused(win));
+                    assert_eq!(ui.operation_journal.as_ref().unwrap().recent(5).unwrap().len(),2);
+                } else {
+                    assert!(ui.renaming.is_some() && input.focus_handle(cx).is_focused(win),"{view} {text}: editor lost");
+                    assert_eq!(input.read(cx).value().as_ref(),text);
+                    let expected = match text { "bad/name"=>"Недопустимое", "CON.txt"=>"Зарезервированное", _=>"уже существует" };
+                    assert!(ui.status.contains(expected),"{}",ui.status);
+                    send_key(win,cx,"ctrl-t");
+                    assert_eq!(entity.read(cx).browser.tab_count(),1);
+                }
+            }).unwrap();
+        }
+    }
+    // A list refresh or a click can move the cursor while PressEnter is
+    // queued. The new file must never inherit the old edit.
+    cx.update_window(handle,|_,win,cx| {
+        send_key(win,cx,"f2");
+        input.update(cx,|edit,cx|edit.replace_all("Цель.txt",win,cx));
+        send_key(win,cx,"enter");
+        entity.update(cx,|ui,_|ui.selected=Some(files.join("Занято.txt")));
+    }).unwrap();
+    cx.update_window(handle,|_,win,cx| {
+        draw(win,cx);
+        let ui = entity.read(cx);
+        assert!(!ui.transfers.busy, "submitted the edit for a different file");
+        assert!(ui.renaming.is_none());
+        assert_eq!(ui.selected.as_ref(),Some(&files.join("Занято.txt")));
+        assert_eq!(ui.operation_journal.as_ref().unwrap().recent(5).unwrap().len(),2);
+        assert!(!files.join("Цель.txt").exists());
+    }).unwrap();
+    // A submitted collision is different from a local cancellation. A late
+    // rejection must not reopen the editor over the address field.
+    cx.update_window(handle,|_,win,cx| {
+        send_key(win,cx,"f2");
+        input.update(cx,|edit,cx|edit.replace_all("Пояснение.txt",win,cx));
+        send_key(win,cx,"enter");
+    }).unwrap();
+    cx.update_window(handle,|_,win,cx| {
+        draw(win,cx);
+        assert!(entity.read(cx).rename_pending());
+        send_key(win,cx,"escape");
+        assert!(entity.read(cx).status.contains("продолжается"));
+        send_key(win,cx,"ctrl-l");
+    }).unwrap();
+    wait_for_operation(cx,entity).await;
+    cx.update_window(handle,|_,win,cx| {
+        draw(win,cx);
+        let ui = entity.read(cx);
+        assert!(ui.renaming.is_none() && ui.address_input.focus_handle(cx).is_focused(win));
+        assert!(ui.status.contains("Занято.txt") && ui.status.contains("уже существует"));
+        assert_eq!(ui.operation_journal.as_ref().unwrap().recent(5).unwrap().len(),2);
+        send_key(win,cx,"escape");
+    }).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(),"");
+    assert_eq!(std::fs::read_to_string(files.join("Занято.txt")).unwrap(),"original");
+}
+
+fn check_delete_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, files: &std::path::Path) {
+    // Disable both journal routes before probing approval. Even a regression
+    // cannot move or delete the marker: run_recycle requires an audit.
+    let journal = entity.update(cx,|ui,_| {
+        ui.transfers.parallel = None;
+        ui.operation_journal.take().unwrap()
+    });
+    let marker = files.join("Занято.txt");
+    draw(win,cx);
+    assert_eq!(entity.read(cx).selection(),[marker.clone()]);
+    send_key(win,cx,"delete");
+    assert!(entity.read(cx).confirm_recycle.is_some());
+    win.dispatch_event(PlatformInput::KeyDown(gpui::KeyDownEvent {
+        keystroke:gpui::Keystroke::parse("delete").unwrap(), is_held:true, prefer_character_input:false,
+    }),cx);
+    draw(win,cx);
+    assert!(entity.read(cx).confirm_recycle.is_some(),"held Delete approved its own prompt");
+    for key in ["delete","ctrl-t","ctrl-a","home"] { send_key(win,cx,key); }
+    assert_eq!(entity.read(cx).browser.tab_count(),1);
+    assert_eq!(entity.read(cx).selection(),[marker.clone()]);
+    assert!(entity.read(cx).confirm_recycle.is_some());
+    send_key(win,cx,"escape");
+    assert!(entity.read(cx).confirm_recycle.is_none());
+    // Plain Recycle keeps its established Enter action.
+    send_key(win,cx,"delete");
+    send_key(win,cx,"enter");
+    assert!(entity.read(cx).status.contains("Журнал операций недоступен"));
+    // A simulated non-recyclable destination uses the safe default. Only a
+    // deliberate Tab+Enter or matching click can reach the absent journal.
+    for action in ["enter","tab","click","retarget"] {
+        entity.update(cx,|ui,_| {
+            let plan = Plan::prepare(Action::Delete,&marker,None).unwrap();
+            ui.confirm_recycle = Some(PendingDelete::new(ui.browser.active_tab().id(),vec![(marker.clone(),plan)]));
+        });
+        draw(win,cx);
+        assert!(!entity.read(cx).confirm_recycle.as_ref().unwrap().approve);
+        send_key(win,cx,"delete");
+        match action {
+            "click" => click("dialog-confirm",win,cx),
+            "retarget" => {
+                entity.update(cx,|ui,_|ui.selected=Some(files.join("Пояснение.txt")));
+                click("dialog-confirm",win,cx);
+            }
+            _ => {
+                if action == "tab" { send_key(win,cx,"tab"); }
+                send_key(win,cx,"enter");
+            }
+        }
+        let ui = entity.read(cx);
+        let reason = match action { "enter"=>"Удаление отменено", "retarget"=>"Выделение изменилось", _=>"Журнал операций недоступен" };
+        assert!(ui.confirm_recycle.is_none() && ui.status.contains(reason),"{action}: {}",ui.status);
+        assert!(!ui.transfers.busy);
+    }
+    // A successful permanent deletion must not let Ctrl+Z undo an unrelated
+    // file creation. Model only its returned receipt, with both journal
+    // routes still disabled. The plan is never submitted or executed.
+    let depth = entity.update(cx,|ui,cx| {
+        let depth = ui.undo_stack.len();
+        let mut receipt = ui.undo_stack.last().unwrap().receipts[0].clone();
+        assert!(receipt.can_undo());
+        receipt.action = Action::Delete;
+        receipt.source = marker.clone();
+        receipt.destination = None;
+        assert!(!receipt.can_undo());
+        let plan = Plan::prepare(Action::Delete,&marker,None).unwrap();
+        ui.report_deletion(&[(plan,Ok(receipt))],cx);
+        assert!(ui.status.contains("Удалено безвозвратно: 1"));
+        assert!(!ui.status.contains("Корзин") && !ui.status.contains("Ctrl+Z"));
+        assert_eq!(ui.undo_stack.last().unwrap().command_label(),None);
+        depth
+    });
+    send_key(win,cx,"ctrl-z");
+    let ui = entity.read(cx);
+    assert!(ui.status.contains("Безопасная отмена недоступна"),"Ctrl+Z reached an earlier action: {}",ui.status);
+    assert_eq!(ui.undo_stack.len(),depth+1);
+    assert!(ui.undo_stack.last().unwrap().receipts.is_empty());
+    assert!(!ui.transfers.busy);
+    entity.update(cx,|ui,cx| {
+        ui.undo_stack.truncate(depth);
+        let previous = ui.undo_stack.last().unwrap().receipts[0].clone();
+        let label = ui.undo_stack.last().unwrap().command_label().unwrap();
+        // No successful deletion: there should be no new barrier.
+        let plan = Plan::prepare(Action::Delete,&marker,None).unwrap();
+        ui.report_deletion(&[(plan,Err(std::io::Error::other("отказ")))],cx);
+        assert_eq!(ui.undo_stack.len(),depth);
+        assert_eq!(ui.undo_stack.last().unwrap().command_label(),Some(label));
+        // Exercise presentation of a mixed batch with one reversible receipt.
+        let mut permanent = previous.clone();
+        permanent.action = Action::Delete;
+        ui.status = "Готово. Ctrl+Z — отменить.".into();
+        ui.push_undo(vec![previous,permanent],"группа".into());
+        assert!(ui.status.contains("1 из 2") && !ui.status.contains("Корзин"));
+        assert_eq!(ui.undo_stack.last().unwrap().command_label().as_deref(),Some("Отменить частично: группа"));
+        ui.undo_stack.truncate(depth);
+    });
+    assert_eq!(journal.recent(10).unwrap().len(),2);
+    assert_eq!(std::fs::read_to_string(marker).unwrap(),"original");
+    entity.update(cx,|ui,_|ui.operation_journal=Some(journal));
+}
+
+async fn check_archive_undo(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindowHandle, entity: &Entity<Explorer>, root:&std::path::Path) {
+    let marker = root.join("zip-check/plan.txt");
+    let invalid = root.join("invalid.zip");
+    std::fs::write(&invalid,"invalid").unwrap();
+    let before = cx.update(|cx| {
+        let ui = entity.read(cx);
+        assert!(ui.undo_stack.last().unwrap().command_label().is_some());
+        ui.undo_stack.len()
+    });
+    entity.update(cx,|ui,cx|ui.extract_archive_here(invalid,cx));
+    wait_for_operation(cx,entity).await;
+    entity.update(cx,|ui,cx| {
+        assert_eq!(ui.undo_stack.len(),before);
+        assert!(!ui.transfers.report.as_ref().unwrap().failures.is_empty());
+        ui.extract_archive_here(root.join("zip-check.zip"),cx);
+    });
+    wait_for_operation(cx,entity).await;
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(),"isolated");
+    cx.update_window(handle,|_,win,cx| {
+        // Shield the older file operation in case a regression lets Undo through.
+        let journal = entity.update(cx,|ui,_| {
+            assert!(ui.status.contains("Отмена недоступна"),"{}",ui.status);
+            assert!(ui.transfers.report.as_ref().unwrap().failures[0].route.label.starts_with("Распаковка →"));
+            ui.operation_journal.take().unwrap()
+        });
+        draw(win,cx);
+        send_key(win,cx,"ctrl-z");
+        let ui = entity.read(cx);
+        assert!(ui.status.contains("распаковк") && ui.status.contains("недоступна"),
+            "Ctrl+Z skipped the extracted archive: {}",ui.status);
+        assert_eq!(ui.undo_stack.len(),before+1);
+        assert!(ui.undo_stack.last().unwrap().command_label().is_none());
+        entity.update(cx,|ui,_|ui.operation_journal=Some(journal));
+    }).unwrap();
+    assert_eq!(std::fs::read_to_string(marker).unwrap(),"isolated");
+
+    // A separate transfer fails while the extraction error is still unread.
+    // Retry only that transfer, not the ZIP. The unread error must survive.
+    let source = root.join("retry-after-zip.txt");
+    let target = root.join("retry-after-zip");
+    let parked = root.join("retry-after-zip.offline");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(&source,"recovered").unwrap();
+    let mut zone = DropZone::default();
+    zone.add(&source).unwrap();
+    std::fs::rename(&source,&parked).unwrap();
+    let original = entity.update(cx,|ui,cx|{
+        let original = ui.transfers.report.as_ref().unwrap().failures[0].clone();
+        ui.request_transfer(Transfer {
+            zone,target:target.clone(),copy:true,keep_both:false,reviewed:Vec::new(),restore_failed:false,import:None,
+        },cx);
+        original
+    });
+    for _ in 0..400 {
+        if !cx.update(|cx|entity.read(cx).transfers.occupied()) { break; }
+        cx.background_executor().timer(Duration::from_millis(20)).await;
+    }
+    std::fs::rename(&parked,&source).unwrap();
+    let mixed = cx.update_window(handle,|_,win,cx|{
+        draw(win,cx);
+        let ui = entity.read(cx);
+        let report = ui.transfers.report.as_ref().unwrap();
+        assert_eq!(report.failures.len(),2);
+        assert_eq!(ui.transfers.retry_count(),1);
+        let id = report.id;
+        click("transfer-retry",win,cx);
+        id
+    }).unwrap();
+    for _ in 0..400 {
+        if !cx.update(|cx|entity.read(cx).transfers.occupied()) { break; }
+        cx.background_executor().timer(Duration::from_millis(20)).await;
+    }
+    assert_eq!(std::fs::read_to_string(target.join("retry-after-zip.txt")).unwrap(),"recovered");
+    entity.update(cx,|ui,_| {
+        assert!(!ui.transfers.occupied());
+        assert_eq!(ui.transfers.retry_count(),0);
+        ui.transfers.dismiss(mixed);
+        let remaining = ui.transfers.report.as_ref().expect("unrelated error lost");
+        assert_eq!(remaining.failures,[original]);
+        assert_eq!(remaining.targets,[root.to_owned()]);
+        let id=remaining.id;
+        ui.transfers.dismiss(id);
+        assert!(ui.transfers.report.is_none());
+    });
+}

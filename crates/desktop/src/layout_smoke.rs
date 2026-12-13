@@ -4,6 +4,15 @@ use super::*;
 use filemanager_core::{kinds::Kind, labels::Label, places::PlaceKind};
 use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
 
+mod visits;
+mod workspaces;
+mod creation;
+mod transfer_workflows;
+mod address;
+mod preview;
+mod versions;
+use visits::{check_reopen_visit, check_search_return};
+
 type Rect = Bounds<Pixels>;
 thread_local! {
     static RECTS: std::cell::RefCell<HashMap<&'static str, Vec<Rect>>> = Default::default();
@@ -13,6 +22,16 @@ pub(crate) fn probe(key: &'static str) -> impl IntoElement {
     gpui::canvas(move |bounds, _, _| {
         RECTS.with_borrow_mut(|r| r.entry(key).or_default().push(bounds));
     }, |_,_,_,_| {}).absolute().inset_0()
+}
+
+pub(crate) fn button_probe(button: gpui::Stateful<gpui::Div>, id: &gpui::ElementId) -> gpui::Stateful<gpui::Div> {
+    if let gpui::ElementId::Name(name) = id {
+        for key in ["dialog-cancel","dialog-confirm","card-add","card-cancel","card-save","transfer-copy-errors","transfer-retry","conflict-keep","conflict-replace","conflict-cancel","comparison-left","comparison-right",
+                    "comparison-cancel","comparison-overwrite","comparison-close","comparison-again"] {
+            if name.as_ref() == key { return button.child(probe(key)); }
+        }
+    }
+    button
 }
 
 fn rect(key: &str) -> Rect {
@@ -25,20 +44,24 @@ fn draw(window: &mut Window, cx: &mut App) {
     window.draw(cx).clear(cx);
 }
 
-fn click(key: &str, window: &mut Window, cx: &mut App) {
-    let position = rect(key).center();
+fn press_at(window: &mut Window, cx: &mut App, button: MouseButton, position: gpui::Point<Pixels>) {
     window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
-        button:MouseButton::Left, position, click_count:1, ..Default::default()
+        button, position, click_count:1, ..Default::default()
     }), cx);
     window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
-        button:MouseButton::Left, position, click_count:1, ..Default::default()
+        button, position, click_count:1, ..Default::default()
     }), cx);
     draw(window, cx);
+}
+
+fn click(key: &str, window: &mut Window, cx: &mut App) {
+    press_at(window,cx,MouseButton::Left,rect(key).center());
 }
 
 const FILTER: &str = "Пример-длинного-имени-для-проверки";
 
 fn configure(ui: &mut Explorer, win: &mut Window, cx: &mut Context<Explorer>, light: bool) {
+    ui.tour = None; // The disposable profile would otherwise intercept list shortcuts.
     theme::set_animations(false);
     theme::set_light(light);
     Theme::change(if light { ThemeMode::Light } else { ThemeMode::Dark }, Some(win), cx);
@@ -137,6 +160,447 @@ fn check_status(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, width
     assert!((menu_x - 264.).abs() <= 2., "Тип: {menu_x}");
 }
 
+/// A filter changes the scope of a batch, not just its displayed counter.
+fn check_filter_targets(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, target: &std::path::Path) {
+    let files = entity.read(cx).pane_path(entity.read(cx).active_side());
+    let plans = ["1","2","3"].map(|n| files.join(format!("{n}-{FILTER}.dwg")));
+    win.focus(&entity.read(cx).focus_handle.clone(), cx);
+    draw(win,cx);
+    for (key, text) in [("ctrl-a", None), ("п", Some("п"))] {
+        let mut keystroke = gpui::Keystroke::parse(key).unwrap();
+        keystroke.key_char = text.map(String::from);
+        win.dispatch_event(PlatformInput::KeyDown(gpui::KeyDownEvent {
+            keystroke, is_held:false, prefer_character_input:false,
+        }),cx);
+        draw(win,cx);
+        let ui = entity.read(cx);
+        assert_eq!(ui.selected.as_ref(), Some(&plans[0]));
+        assert_eq!(ui.filter, text.unwrap_or_default());
+        let visible = entity.update(cx, |ui,_| ui.folder_view(ui.active_side(), &files).unwrap().1.len());
+        assert_eq!(visible, if text.is_some() { 5 } else { 6 });
+        assert_eq!(entity.read(cx).selection().len(), visible);
+    }
+    entity.update(cx, |ui,cx| {
+        ui.set_kind_filter(Some(Kind::Drawings),cx);
+        assert_eq!(ui.selection().len(), 4);
+        ui.set_label_filter(Some(Label::Obsolete),cx);
+        assert_eq!(ui.selection(), plans);
+
+        ui.begin_right_press(ui.active_side(), &files, &plans[0], Default::default());
+        assert_eq!(ui.right_drag.take().unwrap().paths.as_slice(), plans);
+        let mut zone = ui.zone_of(&ui.selection(),cx).unwrap();
+        let copied = zone.copy_to(target);
+        assert_eq!(copied.len(), 3);
+        assert!(copied.iter().all(|(_,result)| result.is_ok()));
+        assert_eq!(std::fs::read_dir(target).unwrap().count(), 3);
+        for path in &plans {
+            assert_eq!(std::fs::read(target.join(path.file_name().unwrap())).unwrap(), b"fixture");
+        }
+
+        // Clearing a filter must not silently put hidden files back into the batch.
+        ui.key_dismiss(&keys::DismissOverlay,win,cx);
+        assert!(ui.filter.is_empty());
+        ui.set_kind_filter(None,cx);
+        assert_eq!(ui.selection(), plans);
+        ui.set_label(vec![plans[0].clone()], Some(Label::Work),cx);
+        assert_eq!(ui.selection(), &plans[1..]);
+        assert_eq!(ui.selected.as_ref(), Some(&plans[2]));
+        assert_eq!(ui.anchor, ui.selected);
+        ui.set_kind_filter(Some(Kind::Sheets),cx);
+        assert!(ui.selection().is_empty());
+        assert!(ui.anchor.is_none());
+        ui.set_label_filter(None,cx);
+        ui.set_kind_filter(None,cx);
+        assert!(ui.selection().is_empty());
+
+        // Filtering is not viewport clipping: offscreen rows are legitimate targets.
+        let many = target.with_file_name("offscreen");
+        std::fs::create_dir(&many).unwrap();
+        for n in 0..80 { std::fs::write(many.join(format!("{n:02}.dwg")), "plan").unwrap(); }
+        std::fs::write(many.join(".hidden.dwg"), "private").unwrap();
+        std::fs::write(many.join("sheet.xlsx"), "sheet").unwrap();
+        ui.dirs.cache.insert(many.clone(), Arc::new(browser::scan_directory(&many, 100).unwrap()));
+        ui.navigate_side(ui.active_side(), &many, None, cx);
+        if !ui.show_hidden { ui.toggle_hidden_files(cx); }
+        ui.key_select_all(&keys::SelectAll,win,cx);
+        assert_eq!(ui.selection().len(), 82);
+        ui.set_kind_filter(Some(Kind::Drawings),cx);
+        assert_eq!(ui.selection().len(), 81);
+        ui.toggle_hidden_files(cx);
+        assert_eq!(ui.selection(), (0..80).map(|n| many.join(format!("{n:02}.dwg"))).collect::<Vec<_>>());
+        assert!(ui.marked.contains(ui.selected.as_ref().unwrap()));
+        assert!(ui.marked.contains(ui.anchor.as_ref().unwrap()));
+    });
+}
+
+/// Same grid geometry for moving a cursor and extending a Shift range.
+fn check_tile_ranges(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>) -> (usize,Vec<PathBuf>) {
+    // Reuse the 80 drawings in the filtered folder, not its hidden drawing or sheet.
+    let paths = entity.update(cx, |ui,_| {
+        let side = ui.active_side();
+        let (listing,order) = ui.folder_view(side,&ui.pane_path(side)).unwrap();
+        order.iter().map(|&i| listing.entries[i].path.clone()).collect::<Vec<_>>()
+    });
+    assert_eq!(paths.len(), 80);
+    win.focus(&entity.read(cx).focus_handle.clone(),cx);
+    draw(win,cx);
+    send_key(win,cx,"ctrl-3");
+    send_key(win,cx,"home");
+    let ui = entity.read(cx);
+    let columns = ui.thumb_columns[&ui.active_side()];
+    assert!(columns > 1 && columns < paths.len());
+    send_key(win,cx,"down");
+    assert_eq!(entity.read(cx).selected.as_ref(), Some(&paths[columns]));
+    send_key(win,cx,"home");
+    for (key,endpoint) in [("shift-down",columns), ("shift-right",columns+1), ("shift-up",1), ("shift-left",0)] {
+        send_key(win,cx,key);
+        let ui = entity.read(cx);
+        assert_eq!(ui.selected.as_ref(), Some(&paths[endpoint]), "{key}, columns={columns}");
+        assert_eq!(ui.anchor.as_ref(), Some(&paths[0]));
+        assert_eq!(ui.selection(), paths[..=endpoint]);
+    }
+    send_key(win,cx,"end");
+    send_key(win,cx,"shift-up");
+    assert_eq!(entity.read(cx).selection(), paths[paths.len()-1-columns..]);
+    send_key(win,cx,"ctrl-f");
+    for key in ["shift-left", "shift-home", "shift-end", "shift-pageup", "shift-pagedown"] { send_key(win,cx,key); }
+    assert!(entity.read(cx).search_input.focus_handle(cx).is_focused(win));
+    assert_eq!(entity.read(cx).selection(), paths[paths.len()-1-columns..]);
+    send_key(win,cx,"escape");
+    send_key(win,cx,"ctrl-i");
+    assert!(!entity.read(cx).show_inspector);
+    (columns,paths)
+}
+
+// GPUI commits measured pane bounds after the previous window update returns.
+fn check_tile_reflow(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, columns: usize, paths: &[PathBuf]) {
+    draw(win,cx);
+    send_key(win,cx,"home");
+    let ui = entity.read(cx);
+    let wider = ui.thumb_columns[&ui.active_side()];
+    println!("tile range columns: {columns} -> {wider}");
+    assert!(wider > columns, "closing the inspector must reflow the fixture");
+    send_key(win,cx,"shift-down");
+    assert_eq!(entity.read(cx).selection(), paths[..=wider]);
+    for mode in ["ctrl-1","ctrl-2"] {
+        send_key(win,cx,mode);
+        send_key(win,cx,"home");
+        send_key(win,cx,"shift-down");
+        assert_eq!(entity.read(cx).selection(), paths[..2]);
+    }
+    check_page_ranges(win,cx,entity,paths);
+}
+
+/// Closing tabs around a quick filter must leave the command source alone.
+fn check_page_ranges(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, paths: &[PathBuf]) {
+    for mode in ["ctrl-1", "ctrl-2", "ctrl-3"] {
+        for key in [mode,"home","pagedown"] { send_key(win,cx,key); }
+        let target = entity.read(cx).selected.as_ref().unwrap();
+        let page = paths.iter().position(|p| p == target).unwrap();
+        assert!((1..paths.len()-1).contains(&page), "{mode}: page {page}");
+        for key in ["home","shift-pagedown"] { send_key(win,cx,key); }
+        assert_eq!(entity.read(cx).selection(), paths[..=page], "{mode}: Shift+PgDn");
+        send_key(win,cx,"shift-pageup");
+        assert_eq!(entity.read(cx).selection(), paths[..1], "{mode}: Shift+PgUp");
+        let ui = entity.read(cx);
+        let anchor = if mode == "ctrl-3" { ui.thumb_columns[&ui.active_side()] } else { 1 };
+        for key in ["down","shift-end"] { send_key(win,cx,key); }
+        assert_eq!(entity.read(cx).selection(), paths[anchor..], "{mode}: Shift+End");
+        send_key(win,cx,"shift-home");
+        let ui = entity.read(cx);
+        assert_eq!(ui.selection(), paths[..=anchor], "{mode}: Shift+Home across anchor");
+        assert_eq!(ui.selected.as_ref(), paths.first());
+        assert_eq!(ui.anchor.as_ref(), Some(&paths[anchor]));
+
+        // No starting row: land on the requested edge without marking the folder.
+        entity.update(cx, |ui,_| { ui.marked.clear(); ui.selected = None; ui.anchor = None; });
+        send_key(win,cx,"shift-end");
+        assert_eq!(entity.read(cx).selection(), paths[paths.len()-1..]);
+        send_key(win,cx,"shift-home");
+        assert_eq!(entity.read(cx).selection(), paths);
+    }
+}
+
+fn check_background_close(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, other: &std::path::Path) {
+    let (source, peer, tab, paths, anchor) = entity.update(cx, |ui,cx| {
+        ui.show_inspector = false;
+        ui.dirs.cache.insert(other.into(), Arc::new(browser::scan_directory(other, 100).unwrap()));
+        let source = ui.active_side();
+        let folder = ui.pane_path(source);
+        let peer = ui.browser.split(source, Edge::Right, None).unwrap();
+        ui.browser.new_tab(peer, other).unwrap();
+        ui.browser.new_tab(peer, other).unwrap(); // Same folder, distinct visits.
+        ui.browser.new_tab(source, other).unwrap();
+        ui.browser.new_tab(source, &folder).unwrap();
+        ui.key_select_all(&keys::SelectAll,win,cx);
+        ui.type_to_filter("п",win,cx);
+        (source, peer, ui.browser.active_tab().id(), ui.selection(), ui.anchor.clone())
+    });
+    assert_eq!(paths.len(), 5);
+    let check = |win: &Window, cx: &App| {
+        let ui = entity.read(cx);
+        assert_eq!(ui.active_side(), source);
+        assert_eq!(ui.browser.active_tab().id(), tab);
+        assert_eq!(ui.filter, "п");
+        assert!(ui.filter_open && ui.search_input.focus_handle(cx).is_focused(win));
+        assert_eq!(ui.selection(), paths);
+        assert_eq!(ui.anchor, anchor);
+        assert!(!ui.dirs.is_loading(&ui.pane_path(source)));
+    };
+    draw(win,cx);
+    check(win,cx);
+    for (group,index,button) in [
+        (source,0,MouseButton::Middle), (peer,0,MouseButton::Middle),
+        (peer,1,MouseButton::Left), (peer,0,MouseButton::Left),
+    ] {
+        let ui = entity.read(cx);
+        let count = ui.browser.tab_count();
+        let bounds = ui.tab_scroll[&group].bounds_for_item(index).unwrap();
+        let mut position = bounds.center();
+        if button == MouseButton::Left { position.x = bounds.right() - px(14.); }
+        press_at(win,cx,button,position);
+        assert_eq!(entity.read(cx).browser.tab_count(), count-1);
+        check(win,cx);
+    }
+    entity.update(cx, |ui,cx| ui.close_other_tabs(ui.browser.active_group().active_tab,cx));
+    draw(win,cx);
+    assert_eq!(entity.read(cx).browser.tab_count(), 1);
+    check(win,cx);
+
+    // Closing the source itself still leaves a clean replacement tab.
+    entity.update(cx, |ui,cx| {
+        ui.browser.new_tab(source,other).unwrap();
+        ui.browser.active_group_mut().active_tab = 0;
+        ui.key_close_tab(&keys::CloseTab,win,cx);
+    });
+    draw(win,cx);
+    let ui = entity.read(cx);
+    assert_eq!(ui.pane_path(source), other);
+    assert!(ui.filter.is_empty() && !ui.filter_open && ui.selection().is_empty());
+}
+
+fn send_key(win: &mut Window, cx: &mut App, key: &str) {
+    win.dispatch_event(PlatformInput::KeyDown(gpui::KeyDownEvent {
+        keystroke:gpui::Keystroke::parse(key).unwrap(), is_held:false, prefer_character_input:false,
+    }),cx);
+    draw(win,cx);
+}
+
+fn check_search_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>) {
+    // Fixed stream snapshot, real window and dispatch. The folder underneath
+    // has six entries and uses a tile grid, not the search results' row size.
+    let folder = entity.update(cx, |ui,cx| {
+        ui.transfers = Default::default();
+        let folder = ui.pane_path(ui.active_side()).with_file_name("search");
+        std::fs::create_dir_all(folder.join("rd")).unwrap();
+        for n in 0..5 { std::fs::write(folder.join(format!("sheet-{n}.xlsx")), "sheet").unwrap(); }
+        for n in 0..80 {
+            std::fs::write(folder.join(format!("rd/plan-{n:02}.dwg")), format!("plan{n}")).unwrap();
+        }
+        ui.dirs.cache.insert(folder.clone(), Arc::new(browser::scan_directory(&folder, 100).unwrap()));
+        ui.navigate_side(ui.active_side(),&folder,None,cx);
+        ui.set_view(false,true,cx);
+        ui.search.query = "plan".into();
+        ui.start_full_search(cx);
+        ui.stop_search();
+        ui.search.clear_results();
+        ui.search.hits = (0..80).map(|n| filemanager_core::find::Hit {
+            path:folder.join(format!("rd/plan-{n:02}.dwg")), is_dir:false,
+            size:5, modified:None, by_content:false,
+        }).collect();
+        ui.search.select_row(1);
+        win.focus(&ui.focus_handle,cx);
+        folder
+    });
+    draw(win,cx);
+    let check = |cx: &App, key: &str, index: usize| {
+        let ui = entity.read(cx);
+        assert!(ui.search.active);
+        assert_eq!(ui.pane_path(ui.active_side()), folder);
+        assert!(ui.marked.is_empty() && ui.selected.is_none() && ui.anchor.is_none(),
+            "{key}: hidden folder acquired {} paths", ui.selection().len());
+        assert_eq!(ui.search.selected, Some(index), "{key}");
+    };
+    check(cx, "entry", 1);
+    // The preview follows the cursor, never a hidden folder selection.
+    for (key,index) in [("space",1), ("down",2), ("up",1)] {
+        send_key(win,cx,key);
+        check(cx,key,index);
+        let ui = entity.read(cx);
+        assert_eq!(ui.quick_look.as_ref().map(|look| &look.path), Some(&ui.search.hits[index].path));
+    }
+    send_key(win,cx,"escape");
+    check(cx,"close only the preview",1);
+    assert!(entity.read(cx).quick_look.is_none());
+    send_key(win,cx,"space");
+    assert!(entity.read(cx).quick_look.is_some());
+    send_key(win,cx,"space");
+    assert!(entity.read(cx).quick_look.is_none());
+    check(cx,"space toggle",1);
+    for key in ["shift-home","shift-end","shift-pagedown","shift-pageup"] {
+        send_key(win,cx,key);
+        check(cx,key,1);
+    }
+    for key in ["ctrl-a","shift-down","shift-up","right","left"] {
+        send_key(win,cx,key);
+        check(cx,key,1);
+    }
+    let height = f32::from(entity.read(cx).search.scroll.0.borrow().base_handle.bounds().size.height);
+    let page = (height / layout::row_height()).floor() as usize - 1;
+    assert!((2..78).contains(&page));
+    for (key,index) in [("end",79), ("home",0), ("pagedown",page), ("pageup",0), ("down",1)] {
+        send_key(win,cx,key);
+        check(cx,key,index);
+    }
+    // Mouse and keyboard must identify the same hit even when the query
+    // editor had the keyboard. File clipboard uses the process-local Linux backend.
+    let first = folder.join("rd/plan-00.dwg");
+    clipboard::write_files(std::slice::from_ref(&folder), true).unwrap();
+    send_key(win,cx,"ctrl-shift-c");
+    assert_eq!(entity.read(cx).status, format!("Путь скопирован: {}", folder.join("rd/plan-01.dwg").display()));
+    entity.update(cx, |ui,cx| {
+        ui.search_mode = true;
+        ui.filter_open = true;
+        win.focus(&ui.search_input.focus_handle(cx),cx);
+        cx.notify();
+    });
+    draw(win,cx);
+    send_key(win,cx,"space");
+    assert!(entity.read(cx).quick_look.is_none(), "space in the query belongs to the editor");
+    let bounds = entity.read(cx).search.scroll.0.borrow().base_handle.bounds();
+    let position = gpui::point(bounds.center().x, bounds.top() + px(layout::row_height() * 0.5));
+    press_at(win,cx,MouseButton::Left,position);
+    check(cx,"click",0);
+    assert!(entity.read(cx).focus_handle.is_focused(win));
+    send_key(win,cx,"ctrl-c");
+    let files = clipboard::read_files().unwrap().unwrap();
+    assert!(!files.cut);
+    assert_eq!(files.paths.as_slice(), std::slice::from_ref(&first));
+    assert_eq!(std::fs::read(&files.paths[0]).unwrap(), b"plan0");
+    send_key(win,cx,"ctrl-x");
+    assert!(!clipboard::read_files().unwrap().unwrap().cut);
+    send_key(win,cx,"ctrl-v");
+    assert!(!entity.read(cx).transfers.copying);
+    assert!(!folder.join("plan-00.dwg").exists());
+    assert!(entity.read(cx).status.contains("папку назначения"));
+    win.focus(&entity.read(cx).search_input.focus_handle(cx),cx);
+    draw(win,cx);
+    let second = gpui::point(position.x, position.y + px(layout::row_height()));
+    press_at(win,cx,MouseButton::Right,second);
+    assert!(entity.read(cx).focus_handle.is_focused(win));
+    check(cx,"right click",1);
+
+    send_key(win,cx,"space");
+    assert!(entity.read(cx).quick_look.is_some());
+    entity.update(cx, |ui,_| { ui.search.generation += 1; ui.status.clear(); });
+    draw(win,cx);
+    assert!(entity.read(cx).quick_look.is_none(), "outdated results must close their preview");
+    send_key(win,cx,"space");
+    assert!(entity.read(cx).quick_look.is_none());
+    send_key(win,cx,"ctrl-c");
+    send_key(win,cx,"ctrl-shift-c");
+    assert_eq!(clipboard::read_files().unwrap().unwrap().paths, [first]);
+    assert!(!entity.read(cx).status.starts_with("Путь скопирован:"));
+    for key in ["end","pagedown","ctrl-a","down"] {
+        send_key(win,cx,key);
+        check(cx,key,1);
+    }
+    entity.update(cx, |ui,_| ui.search.clear_results());
+    for key in ["home","end","pageup","ctrl-a","ctrl-c","ctrl-shift-c"] {
+        send_key(win,cx,key);
+        let ui = entity.read(cx);
+        assert!(ui.search.selected.is_none() && ui.selection().is_empty(), "{key}");
+    }
+    send_key(win,cx,"ctrl-f");
+    assert!(entity.read(cx).search_input.focus_handle(cx).is_focused(win));
+    entity.update(cx, |ui,_| ui.status.clear());
+    send_key(win,cx,"ctrl-a");
+    assert!(entity.read(cx).status.is_empty(), "Ctrl+A in the input belongs to the text editor");
+    send_key(win,cx,"escape");
+    let ui = entity.read(cx);
+    assert!(!ui.search.active && ui.selection().is_empty());
+    send_key(win,cx,"ctrl-shift-c");
+    assert_eq!(entity.read(cx).status, format!("Путь скопирован: {}", folder.display()));
+}
+
+fn check_search_reveal(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, root: &std::path::Path) {
+    let folder = root.join("reveal");
+    std::fs::create_dir(&folder).unwrap();
+    let plan = folder.join("План_v1.dwg");
+    let sheet = folder.join("Сводка.xlsx");
+    for file in ["План_v1.dwg","План_v2.dwg","Узел_v1.dwg","Узел_v2.dwg","Сводка.xlsx",".hidden.dwg"] {
+        std::fs::write(folder.join(file), "fixture").unwrap();
+    }
+    entity.update(cx, |ui,cx| {
+        ui.set_stack_versions(true);
+        ui.set_kind_filter(Some(Kind::Sheets),cx);
+        ui.set_label_filter(Some(Label::Important),cx);
+        ui.dirs.cache.insert(folder.clone(),Arc::new(browser::scan_directory(&folder,100).unwrap()));
+    });
+    let reveal = |cx: &mut App, path: &std::path::Path, interrupt: bool| {
+        entity.update(cx, |ui,cx| {
+            let request = ui.dirs.begin(&folder,true).unwrap();
+            ui.search.active = true;
+            ui.reveal_search_hit(path.to_owned(),false,cx);
+            assert!(ui.selection().is_empty(), "cached rows must not authorize an operation");
+            if interrupt {
+                ui.click_entry(ui.active_side(),&folder,sheet.clone(),Default::default(),cx);
+            }
+            let read = browser::scan_directory(&folder,100).unwrap();
+            ui.dirs.finish(&folder,request,Ok(read),&[folder.clone()].into_iter().collect());
+        });
+    };
+    reveal(cx,&plan,false);
+    draw(win,cx);
+    entity.update(cx, |ui,cx| {
+        let side = ui.active_side();
+        assert_eq!(ui.selection(), [plan.clone()]);
+        let (listing,order) = ui.folder_view(side,&folder).unwrap();
+        assert!(order.iter().any(|&i| listing.entries[i].path == plan));
+        assert!(!order.iter().any(|&i| listing.entries[i].name == "Узел_v1.dwg"));
+        assert!(ui.kinds.get(side).is_none() && ui.label_filter(side).is_none());
+        ui.set_label(vec![sheet.clone()],Some(Label::Important),cx);
+        ui.set_label_filter(Some(Label::Important),cx);
+        ui.set_kind_filter(Some(Kind::Sheets),cx);
+    });
+    reveal(cx,&sheet,false);
+    draw(win,cx);
+    let ui = entity.read(cx);
+    assert_eq!(ui.selection(), [sheet.clone()]);
+    assert_eq!(ui.kinds.get(ui.active_side()), Some(Kind::Sheets));
+    assert_eq!(ui.label_filter(ui.active_side()), Some(Label::Important));
+
+    reveal(cx,&folder.join(".hidden.dwg"),false);
+    draw(win,cx);
+    assert!(!entity.read(cx).show_hidden && entity.read(cx).selection().is_empty());
+    assert!(entity.read(cx).status.contains("Ctrl+H"));
+    reveal(cx,&folder.join("removed.dwg"),false);
+    draw(win,cx);
+    assert!(entity.read(cx).selection().is_empty());
+    reveal(cx,&plan,true);
+    draw(win,cx);
+    assert_eq!(entity.read(cx).selection(), [sheet.clone()]);
+
+    // Only the incompatible chip is removed. The other remains usable.
+    entity.update(cx, |ui,cx| ui.set_label(vec![plan.clone()],Some(Label::Important),cx));
+    reveal(cx,&plan,false);
+    draw(win,cx);
+    let ui = entity.read(cx);
+    assert_eq!(ui.selection(), [plan.clone()]);
+    assert_eq!(ui.label_filter(ui.active_side()), Some(Label::Important));
+    assert!(ui.kinds.get(ui.active_side()).is_none());
+    entity.update(cx, |ui,cx| {
+        ui.set_label_filter(Some(Label::Work),cx);
+        ui.set_kind_filter(Some(Kind::Drawings),cx);
+    });
+    reveal(cx,&plan,false);
+    draw(win,cx);
+    let ui = entity.read(cx);
+    assert_eq!(ui.selection(), [plan]);
+    assert!(ui.label_filter(ui.active_side()).is_none());
+    assert_eq!(ui.kinds.get(ui.active_side()), Some(Kind::Drawings));
+}
+
 fn check_sidebar(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, height: usize, other: &std::path::Path) {
     entity.update(cx, |ui,cx| { ui.zone.clear(); ui.transfers = Default::default(); cx.notify(); });
     draw(win,cx);
@@ -231,10 +695,41 @@ fn status_and_sidebar() {
                     cx.new(|cx| Root::new(entity,win,cx))
                 }).unwrap();
                 let entity = explorer.unwrap();
+                let mut reflow = None;
                 cx.update_window(handle.into(), |_,win,cx| {
                     check_status(win,cx,&entity,width,light);
+                    if width == 640 && !light { check_reopen_visit(win,cx,&entity,&root); }
+                    if width == 640 && light { check_search_reveal(win,cx,&entity,&root); }
+                    if width == 1200 && !light {
+                        check_search_keys(win,cx,&entity);
+                        preview::check_open(win,cx,&entity,&root);
+                        preview::check_pages(win,cx,&entity,&root);
+                        preview::check_key_scope(win,cx,&entity,&root);
+                        versions::check_collapse(win,cx,&entity,&root);
+                    }
+                    if width == 1200 && light { check_background_close(win,cx,&entity,&root.join("other")); }
+                    if height == 1080 && light {
+                        let target = root.join("filtered-copy");
+                        std::fs::create_dir(&target).unwrap();
+                        check_filter_targets(win,cx,&entity,&target);
+                        reflow = Some(check_tile_ranges(win,cx,&entity));
+                    }
                     if width == 804 && !light { check_sidebar(win,cx,&entity,height,&root.join("other")); }
                 }).unwrap();
+                if width == 640 && !light { address::check_address(handle.into(),cx,&entity,&root); }
+                if width == 804 && height == 720 && !light {
+                    cx.update_window(handle.into(), |_,win,cx| workspaces::check_return(win,cx,&entity,&root)).unwrap();
+                    cx.update_window(handle.into(), |_,win,cx| workspaces::check_delete(win,cx,&entity,&root)).unwrap();
+                    cx.update_window(handle.into(), |_,win,cx| workspaces::check_active_removal(win,cx,&entity,&root)).unwrap();
+                    workspaces::check_creation(handle.into(),cx,&entity,&root);
+                }
+                if width == 804 && height == 720 && light {
+                    check_search_return(handle.into(),cx,&entity,&root);
+                    cx.update_window(handle.into(), |_,win,cx| versions::check_regroup(win,cx,&entity,&root)).unwrap();
+                }
+                if let Some((columns,paths)) = reflow {
+                    cx.update_window(handle.into(), |_,win,cx| check_tile_reflow(win,cx,&entity,columns,&paths)).unwrap();
+                }
             }
         }
         cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();

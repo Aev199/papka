@@ -151,13 +151,21 @@ impl Explorer {
                     .text_color(rgb(if failed { DANGER } else { TEXT })).child(report.title.clone()))
                 .child(icon_button("transfer-close", "fm/x.svg", "Закрыть", false, true)
                     .on_click(cx.listener(move |this, _, _, cx| { this.transfers.dismiss(id); cx.notify(); }))));
-            card = card.child(div().id("transfer-report-target").min_w_0().truncate().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
-                .child(target_label)
-                .tooltip(move |window, cx| Tooltip::new(target.clone()).build(window, cx)));
+            if !failed || report.targets.len() > 1 {
+                card = card.child(div().id("transfer-report-target").min_w_0().truncate().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
+                    .child(target_label)
+                    .tooltip(move |window, cx| Tooltip::new(target.clone()).build(window, cx)));
+            }
             if failed {
                 // Every error in full: the text wraps, the list scrolls.
                 let mut list = div().id("transfer-errors").max_h(px(220.)).overflow_y_scroll().flex().flex_col().gap_2();
-                for (index, failure) in report.failures.iter().take(200).enumerate() {
+                for (index, (heading, failure)) in transfers::failure_rows(&report.failures).take(200).enumerate() {
+                    if let Some(route) = heading {
+                        let route = route.to_string();
+                        list = list.child(div().id(("transfer-route",index)).min_w_0().truncate()
+                            .text_size(px(ui::SECONDARY_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(route.clone()).tooltip(move |window,cx| Tooltip::new(route.clone()).build(window,cx)));
+                    }
                     let full = failure.path.display().to_string();
                     list = list.child(div().flex().flex_col()
                         .child(div().id(("transfer-error", index)).min_w_0().truncate().child(browser::display_name(&failure.path))
@@ -168,17 +176,22 @@ impl Explorer {
                     list = list.child(dim(format!("…и ещё {}", report.failures.len() - 200)));
                 }
                 card = card.child(list);
-                let text = transfers::failures_text(&report.title, &report.failures);
+                // Do not assemble a potentially huge clipboard payload on every frame.
+                let title = report.title.clone();
+                let failures = report.failures.clone();
                 let retry = Some(report.retry_count).filter(|count| *count > 0 && !self.transfers.busy && self.transfers.pending.is_none());
+                let hint = self.transfers.retry_hint();
                 card = card.child(div().flex().gap_2().justify_end()
                     .child(text_button("transfer-copy-errors", "Скопировать текст", ButtonKind::Ghost)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            let text = transfers::failures_text(&title,&failures);
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
                             this.status = "Текст ошибок скопирован".into();
                             cx.notify();
                         })))
                     .when_some(retry, |row, count| row.child(text_button("transfer-retry", format!("Повторить сбойные ({count})"), ButtonKind::Primary)
-                        .on_click(cx.listener(move |this, _, _, cx| { this.retry_failed(cx); })))));
+                        .tooltip(move |window,cx| Tooltip::new(hint.clone()).build(window,cx))
+                        .on_click(cx.listener(move |this, _, _, cx| { this.retry_failed(id,cx); })))));
             }
         }
         // Only the retiring card blocks input; the file panes remain usable.
@@ -199,7 +212,7 @@ mod tests {
             id,
             title: format!("{name}"),
             targets: vec![name.into()],
-            failures: vec![crate::transfers::Failure { path: name.into(), error: "failed".into() }],
+            failures: vec![crate::transfers::Failure { route:crate::transfers::failure_route("Копирование",std::path::Path::new(name)), path: name.into(), error: "failed".into() }],
         }
     }
 

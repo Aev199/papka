@@ -742,8 +742,10 @@ pub struct Conflict {
 
 impl Conflict {
     pub fn read(source: &Path, existing: &Path) -> Self {
-        let source_meta = fs::metadata(source).ok();
-        let existing_meta = fs::metadata(existing).ok();
+        Self::from_metadata(source,fs::metadata(source).ok(),fs::metadata(existing).ok())
+    }
+
+    fn from_metadata(source: &Path, source_meta: Option<fs::Metadata>, existing_meta: Option<fs::Metadata>) -> Self {
         let size = |m: &Option<fs::Metadata>| m.as_ref().filter(|m| m.is_file()).map(fs::Metadata::len);
         let modified = |m: &Option<fs::Metadata>| m.as_ref().and_then(|m| m.modified().ok());
         Self {
@@ -799,11 +801,34 @@ impl DropZone {
     pub fn transfer_to_audited_replace(&mut self, action: Action, target: &Path,
         control: &CopyControl, journal: &crate::operation_journal::OperationJournal,
     ) -> Vec<(PathBuf, io::Result<Receipt>)> {
+        self.transfer_with_replacements(action,target,control,journal,None)
+    }
+
+    /// A dialog or folder comparison supplies the exact reviewed versions.
+    /// None is reserved for the explicit batch-replace API above.
+    pub fn transfer_with_replacements(&mut self, action: Action, target: &Path,
+        control: &CopyControl, journal: &crate::operation_journal::OperationJournal,
+        reviewed: Option<&[Conflict]>,
+    ) -> Vec<(PathBuf, io::Result<Receipt>)> {
+        let approved = reviewed.map(|rows| rows.iter().map(|row|(row.source.as_path(),row))
+            .collect::<std::collections::HashMap<_,_>>());
         let mut queue = OperationQueue::default();
         let mut results = Vec::new();
         for source in std::mem::take(&mut self.sources) {
             let destination = target.join(source.file_name().unwrap_or_default());
-            match Plan::prepare_replace(action, &source, &destination) {
+            let plan = match &approved {
+                None => Plan::prepare_replace(action,&source,&destination),
+                Some(rows) => match rows.get(source.as_path()) {
+                    None => Plan::prepare(action,&source,Some(&destination)),
+                    Some(shown) => Plan::prepare_replace(action,&source,&destination).and_then(|plan| {
+                        if !plan.replacement.as_ref().is_some_and(|guard| guard.matches_review(shown)) {
+                            return Err(io::Error::other("File changed since replace confirmation"));
+                        }
+                        Ok(plan)
+                    }),
+                },
+            };
+            match plan {
                 Ok(plan) => queue.submit(plan),
                 Err(error) => { self.sources.push(source.clone()); results.push((source, Err(error))); }
             }
@@ -892,17 +917,18 @@ impl DropZone {
             .collect()
     }
 
-    /// Occupied names in `target`; the first `detailed` with sizes and
-    /// dates of both sides (the dialog shows a few; on a network share each
-    /// costs two requests, made on the window's thread).
+    /// Keep target metadata for every collision, even those below the fold.
+    /// The existence check already returns it. Read extra source details only
+    /// for the rows actually shown, especially on a network share.
     pub fn conflict_details(&self, target: &Path, detailed: usize) -> Vec<Conflict> {
-        self.conflicts_in(target).iter().enumerate()
-            .map(|(index, source)| if index < detailed {
-                Conflict::read(source, &target.join(source.file_name().unwrap_or_default()))
-            } else {
-                Conflict { source: source.clone(), source_size: None, existing_size: None, source_modified: None, existing_modified: None }
-            })
-            .collect()
+        let mut found = Vec::new();
+        for source in &self.sources {
+            let Some(name) = source.file_name() else { continue };
+            let Ok(existing) = fs::symlink_metadata(target.join(name)) else { continue };
+            let incoming = if found.len() < detailed { fs::metadata(source).ok() } else { None };
+            found.push(Conflict::from_metadata(source,incoming,Some(existing)));
+        }
+        found
     }
 
     /// Drops `paths` from the zone.
@@ -999,6 +1025,47 @@ mod tests {
         let pruned = copying.prune_for(&target, false);
         assert!(pruned.in_place.is_empty());
         assert_eq!(copying.items().len(), 2);
+    }
+
+    #[test]
+    fn replacement_only_targets_the_collisions_that_were_reviewed() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let journal = crate::operation_journal::OperationJournal::open(temp.path().join("audit")).unwrap();
+        let mut zone = DropZone::default();
+        for index in 0..7 {
+            let name = format!("{index}.txt");
+            let source = temp.path().join(&name);
+            fs::write(&source,"incoming").unwrap();
+            zone.add(&source).unwrap();
+            if index < 5 { fs::write(target.join(&name),"old").unwrap(); }
+        }
+        let reviewed = zone.conflict_details(&target,4);
+        assert_eq!(reviewed.len(),5);
+        // 0 is unchanged, 1–4 changed (including the fifth, collapsed row),
+        // 5 appeared late, 6 is a new file. Only 0 and 6 may be planned.
+        for index in 1..=5 {
+            fs::write(target.join(format!("{index}.txt")),"someone else's edit").unwrap();
+        }
+        // Stop before execution: we inspect only the preflight and journal,
+        // never send a file to a real Recycle Bin.
+        let control = CopyControl::default();
+        control.cancel();
+        let results = zone.transfer_with_replacements(Action::Copy,&target,&control,&journal,Some(&reviewed));
+        assert_eq!(results.len(),7);
+        assert_eq!(results.iter().filter(|(_,result)|result.as_ref().err().is_some_and(|error|
+            error.to_string().contains("changed since replace confirmation"))).count(),4);
+        let mut admitted: Vec<_> = journal.recent(10).unwrap().into_iter()
+            .map(|row|row.source.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        admitted.sort();
+        assert_eq!(admitted,["0.txt","6.txt"],"unreviewed replacements reached the executor");
+        assert_eq!(zone.items().len(),7);
+        assert_eq!(fs::read_to_string(target.join("0.txt")).unwrap(),"old");
+        assert!(!target.join("6.txt").exists());
+        for index in 1..=5 {
+            assert_eq!(fs::read_to_string(target.join(format!("{index}.txt"))).unwrap(),"someone else's edit");
+        }
     }
 
     #[test]

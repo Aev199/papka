@@ -2,6 +2,11 @@ use std::{io, path::{Path, PathBuf}, time::Duration};
 use gpui::{Context, Focusable, Window};
 use filemanager_core::panes::{GroupId, Workspace};
 use crate::Explorer;
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ProjectRemoval {
+    pub name: String,
+    id: String,
+}
 #[derive(Clone)]
 pub(crate) struct FavoriteDrag { pub index: usize }
 #[derive(Clone)]
@@ -25,6 +30,11 @@ pub(crate) fn arrange_places(all: &[filemanager_core::places::Place], layout: Op
 }
 impl Explorer {
     pub(crate) fn prepare_window_close(&mut self,cx: &mut Context<Self>) -> bool {
+        if let Some(message) = self.cards.close_blocker(cx) {
+            self.status = message;
+            cx.notify();
+            return false;
+        }
         match self.persist_workspace() {
             Ok(()) => { self.close_document_preview(cx); true }
             Err(error) => { self.close_error=Some(error.to_string()); cx.notify(); false }
@@ -39,18 +49,23 @@ impl Explorer {
     pub(crate) fn persist_workspace(&self) -> io::Result<()> {
         self.save_session(&self.browser,&[])
     }
+    pub(crate) fn writable_store(&self) -> io::Result<&filemanager_core::workspace::WorkspaceStore> {
+        self.session_writable()?;
+        self.workspaces.as_ref().ok_or_else(||io::Error::other("База проектов недоступна"))
+    }
     /// Writes `next` with the projects it closed or replaced; the window
     /// changes only after the write succeeded.
     fn save_session(&self,next: &Workspace,outgoing: &[(String,Workspace)]) -> io::Result<()> {
-        self.session_writable()?;
-        let store=self.workspaces.as_ref().ok_or_else(||io::Error::other("База проектов недоступна"))?;
-        store.save_session(next,outgoing)
+        self.writable_store()?.save_session(next,outgoing)
     }
     fn commit_session(&mut self,group: GroupId,next: Workspace,outgoing: Vec<(String,Workspace)>,cx: &mut Context<Self>) -> io::Result<()> {
         self.save_session(&next,&outgoing)?;
+        self.apply_session(group,next,cx);
+        Ok(())
+    }
+    fn apply_session(&mut self,group: GroupId,next: Workspace,cx: &mut Context<Self>) {
         self.leave_project_card(group,cx);
         self.browser=next;self.reset_project_view(group,cx);self.refresh_workspace_names();self.publish_active_project(cx);
-        Ok(())
     }
     pub(crate) fn start_project_autosave(&mut self,cx: &mut Context<Self>) {
         cx.spawn(async move |weak,cx| {loop {
@@ -84,6 +99,8 @@ impl Explorer {
         self.folder_views.retain(|(id,_),_| *id != group);
         if self.active_side() != group { return; }
         self.request_navigation_restore();
+        // The return tabs were not watched while this pane showed a project.
+        self.refresh_activated_tab(cx);
         self.selected_history_event = None;
         self.close_document_preview(cx);
         self.inspector.path = None;
@@ -112,32 +129,88 @@ impl Explorer {
         cx.notify();
     }
     /// The active pane's tabs become a new project.
-    pub(crate) fn save_named_workspace(&mut self,cx: &mut Context<Self>) {
+    pub(crate) fn save_named_workspace(&mut self,window: &mut Window,cx: &mut Context<Self>) {
+        if !self.saving_workspace { return; }
         let name=self.workspace_input.read(cx).value().trim().to_string();
         // start_project clones the return tabs. Include the live cursor,
         // marks, Shift anchor and offsets in that snapshot before cloning it.
         self.remember_navigation_view();
-        let result=if !filemanager_core::projects::valid_name(&name) {Err(io::Error::other("Введите другое имя проекта"))}
-            else if self.workspace_names.iter().any(|old|old==&name) {Err(io::Error::other("Проект с таким именем уже есть"))}
+        let result=if !filemanager_core::projects::valid_name(&name) {
+                Err(io::Error::other(if name.is_empty() { "Введите имя проекта" }
+                    else if name.chars().count() > 100 { "Сократите имя до 100 символов" }
+                    else { "Это имя зарезервировано. Выберите другое" }))
+            }
             else {
                 let mut next=self.browser.clone();
                 next.start_project(next.active,&name).and_then(|outgoing| {
-                    self.save_session(&next,&outgoing.into_iter().collect::<Vec<_>>())?;
+                    self.writable_store()?.create_project_session(&next,outgoing.as_slice())?;
                     self.browser=next;self.refresh_workspace_names();self.publish_active_project(cx);Ok(())
                 })
             };
-        match result {Ok(())=>{self.saving_workspace=false;self.project_error=None;self.status.clear();},
-            Err(e)=>self.project_error=Some(e.to_string())}
+        match result {
+            Ok(()) => {
+                self.saving_workspace=false;
+                self.project_error=None;
+                self.status=format!("Проект «{name}» создан");
+                window.focus(&self.focus_handle,cx);
+            }
+            Err(error) => {
+                if error.kind() == io::ErrorKind::AlreadyExists { self.refresh_workspace_names(); }
+                self.project_error=Some(error.to_string());
+                self.focus_project_name(window,cx);
+            }
+        }
         cx.notify();
     }
-    pub(crate) fn delete_workspace(&mut self,name: &str,cx: &mut Context<Self>) {
-        if let Err(error)=self.session_writable() {self.status=error.to_string();cx.notify();return;}
-        if let Some(group)=self.browser.project_group(name) {
-            self.close_project(group,cx);
-            if self.browser.project_group(name).is_some() {return;}
+    pub(crate) fn begin_delete_workspace(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.interface_modal() || !self.workspace_names.iter().any(|entry| entry == name) { return; }
+        if let Err(error) = self.session_writable() { self.status=error.to_string(); cx.notify(); return; }
+        if self.cards.editing_project(name) {
+            self.status = "Сначала завершите редактирование карточки проекта".into();
+            cx.notify();
+            return;
         }
-        if let Some(store)=&self.workspaces {if let Err(e)=store.delete(name) {self.status=format!("Проект не удалён: {e}");}}
-        self.refresh_workspace_names();cx.notify();
+        let identity = self.workspaces.as_ref().ok_or_else(||io::Error::other("База проектов недоступна"))
+            .and_then(|store| store.project_identity(name));
+        match identity {
+            Ok((id,_)) => self.project_to_delete = Some(ProjectRemoval { name: name.to_owned(), id }),
+            Err(error) => {
+                self.status = format!("Проект не удалён: {error}");
+                self.refresh_workspace_names();
+                cx.notify();
+                return;
+            }
+        }
+        window.focus(&self.focus_handle,cx);
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_delete_workspace(&mut self, target: &ProjectRemoval, cx: &mut Context<Self>) {
+        // A closing surface must never approve a different project's prompt.
+        if self.project_to_delete.as_ref() != Some(target) || self.close_error.is_some() { return; }
+        self.project_to_delete = None;
+        self.status = match self.delete_workspace(target,cx) {
+            Ok(()) => format!("Проект «{}» удалён из Papka",target.name),
+            Err(error) => format!("Проект не удалён: {error}"),
+        };
+        cx.notify();
+    }
+
+    fn delete_workspace(&mut self, target: &ProjectRemoval, cx: &mut Context<Self>) -> io::Result<()> {
+        let name = target.name.as_str();
+        self.session_writable()?;
+        if self.cards.editing_project(name) { return Err(io::Error::other("Завершите редактирование карточки проекта")); }
+        let store = self.workspaces.as_ref().ok_or_else(||io::Error::other("База проектов недоступна"))?;
+        if let Some(group) = self.browser.project_group(name) {
+            let mut next = self.browser.clone();
+            next.close_project(group).ok_or_else(||io::Error::other("Не удалось закрыть проект"))?;
+            store.delete_project(name,&target.id,Some(&next))?;
+            self.apply_session(group,next,cx);
+        } else {
+            store.delete_project(name,&target.id,None)?;
+            self.refresh_workspace_names();
+        }
+        Ok(())
     }
     pub(crate) fn refresh_workspace_names(&mut self) {
         // Other programs see the list soon after it changes.
@@ -149,7 +222,12 @@ impl Explorer {
         self.saving_workspace=true;self.project_error=None;
         let suggestion=self.browser.active().title.clone();
         self.workspace_input.update(cx,|input,cx|input.set_value(suggestion,window,cx));
-        window.focus(&self.workspace_input.focus_handle(cx),cx);cx.notify();
+        self.focus_project_name(window,cx);
+        cx.notify();
+    }
+    fn focus_project_name(&mut self,window: &mut Window,cx: &mut Context<Self>) {
+        self.workspace_input.update(cx,|input,cx| input.select_all(window,cx));
+        window.focus(&self.workspace_input.focus_handle(cx),cx);
     }
     fn set_favorites(&mut self,paths: Vec<PathBuf>,cx: &mut Context<Self>) {
         let result=self.workspaces.as_ref().ok_or_else(||io::Error::other("База избранного недоступна"))

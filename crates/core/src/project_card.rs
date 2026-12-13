@@ -71,7 +71,16 @@ impl Card {
     /// The saved card; a project that has none (or whose record cannot
     /// be read) gets the starter.
     pub fn load(saved: Option<&str>) -> Card {
-        saved.and_then(|text| serde_json::from_str::<Card>(text).ok()).unwrap_or_else(Card::starter)
+        Self::load_for_edit(saved).unwrap_or_else(|_|Card::starter())
+    }
+
+    /// Read-only summaries may fall back to an empty card, but an editor
+    /// must not overwrite damaged data while initializing a folder list.
+    pub fn load_for_edit(saved: Option<&str>) -> std::io::Result<Card> {
+        let Some(text) = saved else { return Ok(Card::starter()) };
+        serde_json::from_str(text).map_err(|error| std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("запись повреждена (строка {}, столбец {})",error.line(),error.column())))
     }
 
     pub fn to_json(&self) -> String {
@@ -238,6 +247,18 @@ mod tests {
             Section { title: "б".into(), text: "\\\\srv\\x".into() },
         ], ..Card::default() };
         assert_eq!(links(&card), [PathBuf::from("Z:\\A"), PathBuf::from("\\\\srv\\x")]);
+    }
+
+    #[test]
+    fn writable_card_requires_valid_saved_data_or_a_genuinely_new_project() {
+        assert_eq!(Card::load_for_edit(None).unwrap(),Card::starter());
+        for invalid in ["", "{ broken", r#"{"sections":"wrong"}"#] {
+            let error = Card::load_for_edit(Some(invalid)).unwrap_err();
+            assert_eq!(error.kind(),std::io::ErrorKind::InvalidData);
+        }
+        let old = Card::load_for_edit(Some(r#"{"sections":[]}"#)).unwrap();
+        assert!(old.sections.is_empty());
+        assert!(!old.folders_started);
     }
 
     #[test]

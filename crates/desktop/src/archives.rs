@@ -79,7 +79,19 @@ impl Explorer {
         self.transfers.copying = false;
         self.transfers.control = None;
         self.transfers.fraction = None;
-        let (title, failures) = match result {
+        let published = match &result {
+            Ok(created) => created.len(),
+            Err(error) => archive::published_before_error(error),
+        };
+        if published > 0 {
+            // Extraction has no safe rollback receipt. Ctrl+Z must not
+            // accidentally undo the copy that preceded this extraction.
+            self.record_undo(crate::Undo {
+                receipts: Vec::new(), unavailable: true,
+                label: format!("распаковка «{}»",filemanager_core::browser::display_name(&archive)),
+            });
+        }
+        let (mut title, failures) = match result {
             Ok(created) => {
                 let title = format!("Извлечено: {}", created.len());
                 self.motion.flash(created.iter().cloned());
@@ -92,13 +104,16 @@ impl Explorer {
             Err(error) if crate::transfers::is_cancellation(&error) =>
                 ("Распаковка отменена".into(), Vec::new()),
             Err(error) => ("Ошибка распаковки".into(),
-                vec![crate::transfers::Failure { path: archive, error: error.to_string() }]),
+                vec![crate::transfers::Failure {
+                    route: crate::transfers::extraction_route(&target),
+                    path: archive, error: error.to_string(),
+                }]),
         };
         self.forget_sizes(&target);
         self.load_directory(target.clone(), true, cx);
+        if published > 0 { title.push_str(". Отмена недоступна."); }
         self.status = title.clone();
-        // Extraction does not yet produce undo receipts. Do not advertise
-        // Ctrl+Z or retry through the unrelated copy/move machinery.
+        // Do not retry through the unrelated copy/move machinery.
         if let Some(id) = self.transfers.finish(title, target, failures) {
             cx.spawn(async move |weak, cx| {
                 cx.background_executor().timer(std::time::Duration::from_secs(6)).await;

@@ -12,15 +12,19 @@ use crate::{Explorer, FolderView, GroupId};
 actions!(filemanager, [
     PaletteEnter, SettingsToggle, SettingsApply, OpenPalette, OpenSettings, Back, Forward, Up, NewTab, CloseTab, NextTab, PrevTab, Split, Refresh, Stage, Find,
     AddressBar, RenameSelected, NewFolder, DismissOverlay, SelectNext, SelectPrev,
-    SelectFirst, SelectLast, SelectPageDown, SelectPageUp, OpenSelected, ColumnLeft, ColumnRight, RecycleSelected,
+    SelectFirst, SelectLast, SelectPageDown, SelectPageUp, OpenSelected, ColumnLeft, ColumnRight, RecycleSelected, ToggleDeleteChoice, AcceptDeleteChoice,
     SplitRight, SplitDown, ClosePane, ExpandPane, RestorePane, BalancePanes, ReopenTab, PreviousPane, PaneLeft, PaneRight, PaneUp, PaneDown,
     ToggleHidden, SwitchPane, ToggleSidebar, ToggleInspector, ViewList, ViewColumns,
-    CopyPath, SelectAll, ExtendNext, ExtendPrev, ClipboardCopy, ClipboardCut, ClipboardPaste, UndoLast,
+    CopyPath, SelectAll, ExtendNext, ExtendPrev, ExtendLeft, ExtendRight, ExtendFirst, ExtendLast,
+    ExtendPageUp, ExtendPageDown, ClipboardCopy, ClipboardCut, ClipboardPaste, UndoLast,
     OpenJump, FilterEnter, FilterSearch, LabelWork, LabelReview, LabelIssued, LabelObsolete, LabelImportant, LabelClear,
     CopyToOther, MoveToOther, NewFile, Terminal, TerminalAdmin, ViewThumbs,
 ]);
 
 const CONTEXT: &str = "Filemanager";
+// Only browsing and read-only actions are shared with the preview. A
+// shortcut added for the file list should not mutate it behind the overlay.
+const BROWSE: &str = "Filemanager || PapkaPreview";
 
 pub fn bind(cx: &mut App) {
     cx.bind_keys([
@@ -90,16 +94,24 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("alt-m", MoveToOther, Some(CONTEXT)),
         KeyBinding::new("f10", Terminal, Some(CONTEXT)),
         KeyBinding::new("ctrl-f10", TerminalAdmin, Some(CONTEXT)),
-        KeyBinding::new("escape", DismissOverlay, Some(CONTEXT)),
-        KeyBinding::new("down", SelectNext, Some(CONTEXT)),
-        KeyBinding::new("up", SelectPrev, Some(CONTEXT)),
-        KeyBinding::new("home", SelectFirst, Some(CONTEXT)),
-        KeyBinding::new("end", SelectLast, Some(CONTEXT)),
-        KeyBinding::new("pagedown", SelectPageDown, Some(CONTEXT)),
-        KeyBinding::new("pageup", SelectPageUp, Some(CONTEXT)),
-        KeyBinding::new("enter", OpenSelected, Some(CONTEXT)),
-        KeyBinding::new("left", ColumnLeft, Some(CONTEXT)),
-        KeyBinding::new("right", ColumnRight, Some(CONTEXT)),
+        KeyBinding::new("escape", DismissOverlay, Some(BROWSE)),
+        KeyBinding::new("escape", DismissOverlay, Some("PapkaNameDialog")),
+        KeyBinding::new("escape", DismissOverlay, Some("PapkaDelete")),
+        KeyBinding::new("enter", AcceptDeleteChoice, Some("PapkaDelete")),
+        KeyBinding::new("tab", ToggleDeleteChoice, Some("PapkaDelete")),
+        KeyBinding::new("shift-tab", ToggleDeleteChoice, Some("PapkaDelete")),
+        // Only an explicit click on the destructive action deletes a saved project.
+        KeyBinding::new("escape", DismissOverlay, Some("PapkaDeleteProject")),
+        KeyBinding::new("enter", DismissOverlay, Some("PapkaDeleteProject")),
+        KeyBinding::new("down", SelectNext, Some(BROWSE)),
+        KeyBinding::new("up", SelectPrev, Some(BROWSE)),
+        KeyBinding::new("home", SelectFirst, Some(BROWSE)),
+        KeyBinding::new("end", SelectLast, Some(BROWSE)),
+        KeyBinding::new("pagedown", SelectPageDown, Some(BROWSE)),
+        KeyBinding::new("pageup", SelectPageUp, Some(BROWSE)),
+        KeyBinding::new("enter", OpenSelected, Some(BROWSE)),
+        KeyBinding::new("left", ColumnLeft, Some(BROWSE)),
+        KeyBinding::new("right", ColumnRight, Some(BROWSE)),
         KeyBinding::new("delete", RecycleSelected, Some(CONTEXT)),
         KeyBinding::new("ctrl-h", ToggleHidden, Some(CONTEXT)),
         KeyBinding::new("tab", SwitchPane, Some(CONTEXT)),
@@ -114,11 +126,17 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("alt-4", LabelObsolete, Some(CONTEXT)),
         KeyBinding::new("alt-5", LabelImportant, Some(CONTEXT)),
         KeyBinding::new("alt-0", LabelClear, Some(CONTEXT)),
-        KeyBinding::new("ctrl-shift-c", CopyPath, Some(CONTEXT)),
+        KeyBinding::new("ctrl-shift-c", CopyPath, Some(BROWSE)),
         KeyBinding::new("ctrl-a", SelectAll, Some(CONTEXT)),
         KeyBinding::new("shift-down", ExtendNext, Some(CONTEXT)),
         KeyBinding::new("shift-up", ExtendPrev, Some(CONTEXT)),
-        KeyBinding::new("ctrl-c", ClipboardCopy, Some(CONTEXT)),
+        KeyBinding::new("shift-left", ExtendLeft, Some(CONTEXT)),
+        KeyBinding::new("shift-right", ExtendRight, Some(CONTEXT)),
+        KeyBinding::new("shift-home", ExtendFirst, Some(CONTEXT)),
+        KeyBinding::new("shift-end", ExtendLast, Some(CONTEXT)),
+        KeyBinding::new("shift-pageup", ExtendPageUp, Some(CONTEXT)),
+        KeyBinding::new("shift-pagedown", ExtendPageDown, Some(CONTEXT)),
+        KeyBinding::new("ctrl-c", ClipboardCopy, Some(BROWSE)),
         KeyBinding::new("ctrl-x", ClipboardCut, Some(CONTEXT)),
         KeyBinding::new("ctrl-v", ClipboardPaste, Some(CONTEXT)),
         KeyBinding::new("ctrl-z", UndoLast, Some(CONTEXT)),
@@ -185,7 +203,22 @@ impl Explorer {
         let (indices, stacks) = if self.stack_versions && !manual {
             let name_of = |row: usize| { let entry = &listing.entries[row]; (!entry.is_directory).then(|| entry.name.clone()) };
             let open = |key: &str| self.open_stacks.contains(&(folder.to_path_buf(), key.to_owned()));
-            let (order, roles) = filemanager_core::versions::stack(&indices, &name_of, &open);
+            // A filter clearing or a new revision arriving is not an explicit
+            // fold. Keep the user's exact targets visible, not the new heads.
+            let active = group == self.active_side() && folder == self.pane_path(group)
+                && (self.selected.is_some() || !self.marked.is_empty());
+            let mut revealed = Vec::new();
+            let (order, roles) = filemanager_core::versions::stack_preserving(&indices, &name_of, &open, |key,row| {
+                if !active { return false; }
+                let path = &listing.entries[row].path;
+                if self.selected.as_ref() != Some(path) && !self.marked.contains(path) { return false; }
+                revealed.push((folder.to_owned(), key.to_owned()));
+                true
+            });
+            if !revealed.is_empty() {
+                self.open_stacks.extend(revealed);
+                self.stacks_rev += 1;
+            }
             let roles = roles.into_iter().map(|(row, role)| (listing.entries[row].path.clone(), role)).collect();
             (order, roles)
         } else {
@@ -200,7 +233,7 @@ impl Explorer {
             self.motion.rows.remove(&motion_key);
             let old=self.motion.lists.remove(&motion_key);
             self.motion.lists.retain(|(id,_),_|*id!=group);
-            if crate::theme::animations() && !self.miller(group) && !self.thumbs_view(group) && !self.renaming && !self.file_drag && self.marquee.is_none() {
+            if crate::theme::animations() && !self.miller(group) && !self.thumbs_view(group) && self.renaming.is_none() && !self.file_drag && self.marquee.is_none() {
                 if let Some(motion)=crate::list_motion::ListMotion::new(listing.clone(),&before,&indices,old.as_ref(),std::time::Instant::now()) {
                     self.motion.lists.insert(motion_key,motion);
                 }
@@ -237,7 +270,11 @@ impl Explorer {
 
     /// Opens or closes the stack of versions `key` in `folder`.
     pub(crate) fn toggle_stack(&mut self, folder: &Path, key: &str, cx: &mut Context<Self>) {
-        let sides=self.browser.leaves().into_iter().filter(|&side| !self.miller(side) && !self.thumbs_view(side) && self.pane_path(side)==folder).collect::<Vec<_>>();
+        // Stacking is shared by folder, but the visible head depends on each
+        // pane's filters. Capture all modes, not just the lists that animate.
+        let active = self.active_side();
+        let sides: Vec<_> = self.browser.leaves().into_iter()
+            .filter(|&side| self.pane_path(side) == folder).collect();
         let before=sides.into_iter().filter_map(|side| {
             let (listing,order)=self.folder_view(side,folder)?;
             let roles=self.folder_views.get(&(side,folder.to_path_buf()))?.stacks.clone();
@@ -246,24 +283,32 @@ impl Explorer {
         let id = (folder.to_path_buf(), key.to_owned());
         let closing=self.open_stacks.remove(&id);
         if !closing { self.open_stacks.insert(id); }
-        if closing {
-            if let Some((_,_,_,roles))=before.first() {
-                let head=roles.iter().find_map(|(path,role)|matches!(role,filemanager_core::versions::Stacked::Head{key:family,..} if family==key).then(||path.clone()));
-                if let Some(head)=head {
-                    let hidden=roles.iter().filter_map(|(path,role)|matches!(role,filemanager_core::versions::Stacked::Member{key:family,..} if family==key).then(||path.clone())).collect();
-                    self.marked.collapse_to_head(&mut self.selected,&mut self.anchor,&hidden,&head);
+        self.stacks_rev += 1;
+        if closing && let Some((_,_,_,roles)) = before.iter().find(|(side,..)| *side == active) {
+            use filemanager_core::versions::Stacked;
+            let head = roles.iter().find_map(|(path,role)|
+                matches!(role, Stacked::Head { key: family, .. } if family == key).then_some(path));
+            if let Some(head) = head {
+                let hidden: std::collections::HashSet<_> = roles.iter().filter_map(|(path,role)| {
+                    let targeted = self.selected.as_ref() == Some(path) || self.anchor.as_ref() == Some(path)
+                        || self.marked.contains(path);
+                    (targeted && matches!(role, Stacked::Member { key: family, .. } if family == key)).then(|| path.clone())
+                }).collect();
+                if !hidden.is_empty() {
+                    self.marked.collapse_to_head(&mut self.selected,&mut self.anchor,&hidden,head);
+                    self.reconcile_filter_selection();
                 }
             }
         }
-        self.stacks_rev += 1;
         let now=std::time::Instant::now();
         for(side,listing,order,roles)in before {
             let Some((_,after))=self.folder_view(side,folder)else{continue};
+            if self.miller(side) || self.thumbs_view(side) { continue; }
             let id=(side,folder.to_path_buf());self.motion.lists.remove(&id);let old=self.motion.rows.remove(&id);
             let mut roles=(*roles).clone();
             if let Some(view)=self.folder_views.get(&(side,folder.to_path_buf())) {roles.extend(view.stacks.iter().map(|(p,r)|(p.clone(),r.clone())));}
             let roles=Arc::new(roles);
-            if !crate::theme::animations() || self.renaming || self.marquee.is_some() || self.dragging_files(cx) {continue;}
+            if !crate::theme::animations() || self.renaming.is_some() || self.marquee.is_some() || self.dragging_files(cx) {continue;}
             let motion=if let Some(mut old)=old.filter(|old|Arc::ptr_eq(&old.listing,&listing)) {
                 let merged=Arc::make_mut(&mut old.roles);merged.extend(roles.iter().map(|(p,r)|(p.clone(),r.clone())));
                 old.retarget(&after,now);Some(old)
@@ -439,6 +484,7 @@ impl Explorer {
         self.name_tips.clear();
         self.network.invalidate_open();
         self.leave_project_card(side, cx);
+        self.search.reveal_on_load = None;
         self.marquee=None;
         self.focus_group(side,cx);
         if self.pane_path(side) != folder { self.remember_navigation_view(); }
@@ -625,7 +671,7 @@ impl Explorer {
             self.motion.renamed.take()
         } else { None };
         let side = self.active_side();
-        if self.search.active || self.renaming || self.marquee.is_some() || self.file_drag
+        if self.search.active || self.renaming.is_some() || self.marquee.is_some() || self.file_drag
             || folder != self.pane_path(side) || self.browser.active_pane().pending_view().is_some() { return; }
         let key = (side, folder.to_path_buf());
         let Some(previous) = self.folder_views.get(&key) else { return };
@@ -688,17 +734,18 @@ impl Explorer {
         entry_at(&listing, &selected).cloned()
     }
 
-    fn extend_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn extend_selection(&mut self, delta: isize, edge: Option<bool>, cx: &mut Context<Self>) {
+        if self.search.active { return; } // Search has its own single cursor.
         self.browser.active_pane_mut().discard_pending_view();
         let side = self.active_side();
         let folder = self.pane_path(side);
         let Some((listing, indices)) = self.folder_view(side, &folder) else { return };
         let position = |path: &Path| position_of(&listing, &indices, path);
         let Some(current) = self.selected.as_deref().and_then(position) else {
-            self.move_selection(delta, None, cx);
+            self.move_selection(delta, edge, cx);
             return;
         };
-        let next = current.saturating_add_signed(delta).min(indices.len() - 1);
+        let next = row_target(Some(current), indices.len() - 1, delta, edge);
         // A filter or watcher can remove the old anchor between keystrokes.
         let anchor = self.anchor.as_deref().filter(|a| a.parent() == Some(folder.as_path()))
             .and_then(position).unwrap_or(current);
@@ -709,14 +756,20 @@ impl Explorer {
         cx.notify();
     }
 
-    /// ↑ ↓: a row up or down; in tiles, a whole row of them.
-    fn move_rows(&mut self, rows: isize, cx: &mut Context<Self>) {
+    /// Shift changes which items are marked, not where an arrow lands.
+    fn row_stride(&self) -> isize {
         let side = self.active_side();
-        let step = if self.thumbs_view(side) { self.thumb_columns.get(&side).copied().unwrap_or(1) as isize } else { 1 };
-        self.move_selection(rows * step, None, cx);
+        if !self.thumbs_view(side) { return 1; }
+        self.thumb_columns.get(&side).copied()
+            .unwrap_or_else(|| crate::thumbs::columns(self.pane_width_for(side))).max(1) as isize
+    }
+
+    fn move_rows(&mut self, rows: isize, cx: &mut Context<Self>) {
+        self.move_selection(rows * self.row_stride(), None, cx);
     }
 
     fn move_selection(&mut self, delta: isize, edge: Option<bool>, cx: &mut Context<Self>) {
+        if self.search.active { self.move_search_selection(delta, edge, cx); return; }
         self.browser.active_pane_mut().discard_pending_view();
         let side = self.active_side();
         let folder = self.pane_path(side);
@@ -726,16 +779,10 @@ impl Explorer {
         }
         let current = self.selected.as_ref()
             .and_then(|selected| position_of(&listing, &indices, selected));
-        let last = indices.len() as isize - 1;
-        let position = match (edge, current) {
-            (Some(false), _) => 0,
-            (Some(true), _) => last,
-            (None, None) => if delta < 0 { last } else { 0 },
-            (None, Some(current)) => (current as isize + delta).clamp(0, last),
-        } as usize;
+        let position = row_target(current, indices.len() - 1, delta, edge);
         let path = listing.entries[indices[position]].path.clone();
         // Keyboard steps use the same selection glide in rows and tiles.
-        let animate=self.marked.len()<=1 && !self.renaming && !self.file_drag && self.marquee.is_none();
+        let animate=self.marked.len()<=1 && self.renaming.is_none() && !self.file_drag && self.marquee.is_none();
         if self.thumbs_view(side) {
             if let Some(from)=current.filter(|_|animate && edge.is_none()) {
                 self.motion.tile_plate.begin(side.0,&folder,crate::thumbs::columns(self.pane_width_for(side)),
@@ -867,24 +914,30 @@ impl Explorer {
     }
 
     pub(crate) fn close_tab_at(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.close_tab_impl(index, false, cx);
+        self.close_tab_impl(self.browser.active, index, false, cx);
     }
 
-    pub(crate) fn close_tab_impl(&mut self, index: usize, pointer: bool, cx: &mut Context<Self>) {
-        let tabs = &self.browser.active_group().tabs;
+    /// A close gesture targets the tab under the pointer, not the keyboard
+    /// source. Removing a neighbour must not reset the active visit or input.
+    pub(crate) fn close_tab_impl(&mut self, group: GroupId, index: usize, pointer: bool, cx: &mut Context<Self>) {
+        let Some(source) = self.browser.group(group) else { return };
+        let tabs = &source.tabs;
         if index >= tabs.len() || (tabs.len() == 1 && self.browser.groups.len() == 1) { return; }
-        if self.browser.active_group().tabs.get(index).is_some_and(|tab|tab.pinned) {
+        if tabs[index].pinned {
             self.status = "Закреплённая вкладка не закрывается — сначала открепите её".into();
             self.context_menu = None;
             cx.notify();
             return;
         }
-        let group = self.browser.active;
+        let focused = group == self.browser.active;
+        let displayed = source.active_tab == index;
         if self.motion.layout.closing.is_some() {return;}
-        if crate::theme::animations() && self.browser.groups.len()>1 && self.browser.active_group().tabs.len()==1 {
-            let closing_tab = self.browser.active_tab().id();
+        if crate::theme::animations() && self.browser.groups.len()>1 && tabs.len()==1 {
+            let closing_tab = tabs[index].id();
             self.motion.layout.begin_close(group);
-            if let Some(next)=self.browser.leaves().into_iter().find(|id|*id!=group){self.focus_group(next,cx);}
+            if focused && let Some(next) = self.browser.leaves().into_iter().find(|id| *id != group) {
+                self.focus_group(next,cx);
+            }
             self.context_menu=None;
             cx.spawn(async move|this,cx|{
                 for tick in 0..64 {
@@ -908,17 +961,19 @@ impl Explorer {
             cx.notify();return;
         }
         let width = self.tab_scroll.get(&group).and_then(|scroll| scroll.bounds_for_item(index)).map_or(120., |tab| f32::from(tab.size.width));
-        self.motion.close_slot = self.browser.active_group().tabs.get(index + 1)
+        self.motion.close_slot = tabs.get(index + 1)
             .filter(|next| pointer && !next.pinned && (96.0..=200.0).contains(&width))
             .map(|next| (group, index, next.id(), width));
         self.motion.tab_closed(group, index, width);
-        let previous = self.browser.active_tab().id();
-        self.remember_navigation_view();
-        self.browser.close_tab(self.browser.active, index);
+        if focused && displayed { self.remember_navigation_view(); }
+        self.browser.close_tab(group, index);
         self.prune_group_state();
-        self.request_navigation_restore();
-        if self.browser.active == group && self.browser.active_tab().id() != previous {
-            self.refresh_activated_tab(cx);
+        if focused && displayed {
+            self.request_navigation_restore();
+            if self.browser.active == group { self.refresh_activated_tab(cx); }
+        } else if displayed && self.browser.group(group).is_some() {
+            // The newly revealed tab may have been hidden through external edits.
+            self.load_directory(self.pane_path(group), true, cx);
         }
         self.context_menu = None;
         cx.notify();
@@ -926,7 +981,7 @@ impl Explorer {
 
     pub(crate) fn split_group(&mut self, group: GroupId, edge: crate::Edge,
         tab: Option<(GroupId,usize)>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.motion.layout.closing.is_some() || self.interface_modal() || self.renaming || self.creating_folder { return; }
+        if self.motion.layout.closing.is_some() || self.interface_modal() || self.renaming.is_some() || self.creating_folder { return; }
         // A sole tab dragged onto its own edge must not destroy its source.
         if tab.is_some_and(|(src,_)|src==group && self.browser.group(group).is_some_and(|g|g.tabs.len()==1)) {return;}
         self.remember_navigation_view();
@@ -937,7 +992,7 @@ impl Explorer {
     }
 
     pub(crate) fn split_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.interface_modal() || self.renaming || self.creating_folder { return; }
+        if self.interface_modal() || self.renaming.is_some() || self.creating_folder { return; }
         let side = self.browser.active;
         let edge = if self.pane_width_for(side) < 480. { crate::Edge::Bottom } else { crate::Edge::Right };
         self.split_group(side, edge, None, window, cx);
@@ -997,6 +1052,7 @@ impl Explorer {
         let folder = self.pane_path(self.active_side());
         if self.refuse_in_archive(&folder, cx) { return; }
         self.creating_folder = true;
+        self.creation_error = None;
         self.creating_file = file;
         self.creation_parent = Some(folder.clone());
         let suggested = template.as_ref().map(|t| t.suggested_name()).unwrap_or_else(||
@@ -1126,6 +1182,34 @@ impl Explorer {
     pub(crate) fn key_dismiss(&mut self, _: &DismissOverlay, window: &mut Window, cx: &mut Context<Self>) {
         if self.version_editing.is_some() { self.close_version_rules(window, cx); return; }
         if self.close_error.take().is_some() {cx.notify();return;}
+        if self.confirm_recycle.take().is_some() {
+            self.status = "Удаление отменено".into();
+            window.focus(&self.focus_handle,cx);
+            cx.notify();
+            return;
+        }
+        if self.rename_pending() {
+            self.renaming = None;
+            self.status = "Переименование продолжается…".into();
+            window.focus(&self.focus_handle,cx);
+            cx.notify();
+            return;
+        }
+        if std::mem::take(&mut self.creating_folder) {
+            self.creation_parent = None;
+            self.creation_template = None;
+            self.creation_error = None;
+            if self.creation_pending { self.status = "Создание продолжается…".into(); }
+            window.focus(&self.focus_handle,cx);
+            cx.notify();
+            return;
+        }
+        if self.project_to_delete.take().is_some() || std::mem::take(&mut self.saving_workspace) {
+            self.project_error = None;
+            window.focus(&self.focus_handle,cx);
+            cx.notify();
+            return;
+        }
         if self.dismiss_project_card(cx) {return;}
         if std::mem::take(&mut self.about_open) {cx.notify();return;}
         if std::mem::take(&mut self.updates.dialog) {cx.notify();return;}
@@ -1136,7 +1220,8 @@ impl Explorer {
             return;
         }
         if self.quick_look.is_some() {self.close_quick_look(cx);return;}
-        if self.comparison.take().is_some() {cx.notify();return;}
+        if self.cancel_sync_approval(cx) { return; }
+        if let Some(view) = &self.comparison { self.close_comparison(view.request_id,cx); return; }
         if self.tour.is_some() {self.close_tour(cx);return;}
         self.dock_hover=None;
         self.motion.tab_reorder.clear();
@@ -1159,30 +1244,25 @@ impl Explorer {
             return;
         }
         if self.escape_marquee(cx) {return;}
-        if self.dismiss_interface(window,cx) { return; }
-        let had_popup = self.renaming || self.creating_folder || self.address_editing.is_some() || self.saving_workspace
-            || self.context_menu.is_some() || self.confirm_recycle.is_some() || self.bulk_rename.is_some() || !self.bulk_rename_errors.is_empty();
-        if self.transfers.pending.is_some() {
-            self.resolve_transfer(crate::ConflictChoice::Cancel, cx);
+        if let Some(prompt) = &self.transfers.pending {
+            self.resolve_transfer(prompt.id, crate::ConflictChoice::Cancel, cx);
             window.focus(&self.focus_handle, cx);
             return;
         }
+        if self.dismiss_interface(window,cx) { return; }
+        let had_popup = self.renaming.is_some() || self.address_editing.is_some()
+            || self.context_menu.is_some() || self.bulk_rename.is_some() || !self.bulk_rename_errors.is_empty();
         if !had_popup && self.network.cancel_open() {
             self.status = "Сетевой переход отменён".into();
             cx.notify();
             return;
         }
-        self.renaming = false;
+        self.renaming = None;
         self.bulk_rename = None;
         self.bulk_rename_errors = Arc::default();
         self.bulk_rename_generation = self.bulk_rename_generation.wrapping_add(1);
-        self.creating_folder = false;
-        self.creation_parent = None;
-        self.creation_template = None;
-        self.saving_workspace = false;
         self.address_editing = None;
         self.context_menu = None;
-        self.confirm_recycle = None;
         // Dismissing a dialog must not also clear the file list underneath.
         if had_popup {
             self.status = "Отменено, файлы не изменены".into();
@@ -1194,7 +1274,7 @@ impl Explorer {
         self.filter_open = false;
         self.search_mode = false;
         if self.search.active || !self.filter.is_empty() || !self.search.query.is_empty() {
-            self.close_search();
+            self.dismiss_search(cx);
             self.filter.clear();
             self.search.query.clear();
             self.search_input.update(cx, |input, cx| input.set_value("", window, cx));
@@ -1219,9 +1299,9 @@ impl Explorer {
             self.palette_move(step, cx);
         } else if self.settings.is_some() {
             self.settings_move(step, cx);
-        } else if self.search.active {
+        } else if self.search.active && !self.interface_modal() {
             self.leave_filter_input(window, cx);
-            self.move_search_selection(step, cx);
+            self.move_search_selection(step, None, cx);
         } else if !self.interface_modal() {
             self.leave_filter_input(window, cx);
             self.move_rows(step, cx);
@@ -1266,27 +1346,55 @@ impl Explorer {
     pub(crate) fn start_full_search(&mut self, cx: &mut Context<Self>) {
         if self.search.query.trim().is_empty() { return; }
         if !self.search.active {
+            // Park the selection with its tab, never in the result model.
+            // A restarted search must not overwrite it with the empty list.
+            if self.selected.is_some() || !self.marked.is_empty() {
+                self.remember_navigation_view();
+                self.browser.active_pane_mut().request_saved_view();
+            }
             self.search.clear_results();
         }
         self.search.active = true;
         self.search.root = None;
         // The panes are hidden behind the results: their selection
         // must not be cut, copied or deleted from there.
+        self.select_first_when_loaded = false;
         self.selected = None;
         self.marked.clear();
         self.anchor = None;
         self.run_search(cx);
     }
 
-    /// While the filter narrows the list, the selection stays on a visible
-    /// name: the first match when the old one was filtered out.
+    /// Reconcile before the next command, not on a later paint. Use the full
+    /// filtered order, including offscreen rows, just like history restoration.
+    /// A removed mark must not reappear when the filter is cleared.
+    pub(crate) fn reconcile_filter_selection(&mut self) {
+        if self.search.active || self.browser.active_pane().pending_view().is_some()
+            || (self.selected.is_none() && self.marked.is_empty() && self.anchor.is_none()) { return; }
+        let side = self.active_side();
+        let folder = self.pane_path(side);
+        let Some((listing, order)) = self.folder_view(side, &folder) else { return };
+        let mut view = browser::NavigationView {
+            selected: self.selected.take(), marked: std::mem::take(&mut self.marked),
+            anchor: self.anchor.take(), ..Default::default()
+        };
+        view.reconcile_selection(&listing, &order);
+        self.selected = view.selected;
+        self.marked = view.marked;
+        self.anchor = view.anchor;
+        self.confirm_recycle = None;
+        self.reveal_selected();
+    }
+
+    /// Quick typing alone selects the first match when no selection survives.
+    /// Choosing a type or a label should never target an unrelated file.
     pub(crate) fn select_first_match(&mut self, cx: &mut Context<Self>) {
         if self.filter.is_empty() { return; }
         self.browser.active_pane_mut().discard_pending_view();
+        self.reconcile_filter_selection();
+        if self.selected.is_some() { return; }
         let folder = self.pane_path(self.active_side());
         let Some((listing, indices)) = self.folder_view(self.browser.active, &folder) else { return };
-        let visible = self.selected.as_ref().is_some_and(|selected| position_of(&listing, &indices, selected).is_some());
-        if visible { return; }
         let first = indices.first().map(|&i| listing.entries[i].path.clone());
         self.anchor = first.clone();
         self.selected = first;
@@ -1295,27 +1403,34 @@ impl Explorer {
         cx.notify();
     }
 
-    fn move_search_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn move_search_selection(&mut self, delta: isize, edge: Option<bool>, cx: &mut Context<Self>) {
         if !self.search.current_rows() { return; }
-        let count = self.search.hits.len();
-        if count == 0 { return; }
-        let next = match self.search.selected {
-            Some(current) => (current as isize + delta).clamp(0, count as isize - 1) as usize,
-            None => if delta < 0 { count - 1 } else { 0 },
-        };
+        let Some(last) = self.search.hits.len().checked_sub(1) else { return };
+        let next = row_target(self.search.selected, last, delta, edge);
+        self.smooth.cancel(&"search-hits".into());
         self.search.select_row(next);
         self.search.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
         cx.notify();
     }
     pub(crate) fn key_select_first(&mut self, _: &SelectFirst, _: &mut Window, cx: &mut Context<Self>) { self.move_selection(0, Some(false), cx); }
     pub(crate) fn key_select_last(&mut self, _: &SelectLast, _: &mut Window, cx: &mut Context<Self>) { self.move_selection(0, Some(true), cx); }
-    /// PageDown / PageUp: the selection a screenful of rows on (the list
-    /// glides there).
-    pub(crate) fn key_select_page_down(&mut self, _: &SelectPageDown, _: &mut Window, cx: &mut Context<Self>) { let page = self.page_rows(); self.move_selection(page, None, cx); }
-    pub(crate) fn key_select_page_up(&mut self, _: &SelectPageUp, _: &mut Window, cx: &mut Context<Self>) { let page = self.page_rows(); self.move_selection(-page, None, cx); }
+    // GPUI resolves the action before the raw key-down handler. Decide
+    // between a page of the document and a page of files at that boundary.
+    fn navigate_page(&mut self, direction: isize, cx: &mut Context<Self>) {
+        if self.quick_look_owns_pages() { self.quick_look_page(direction as i64,cx); return; }
+        let page = direction * self.page_rows();
+        self.move_selection(page,None,cx);
+    }
+
+    pub(crate) fn key_select_page_down(&mut self, _: &SelectPageDown, _: &mut Window, cx: &mut Context<Self>) { self.navigate_page(1,cx); }
+    pub(crate) fn key_select_page_up(&mut self, _: &SelectPageUp, _: &mut Window, cx: &mut Context<Self>) { self.navigate_page(-1,cx); }
 
     /// Rows that fit in the active list, less one kept for context.
     fn page_rows(&mut self) -> isize {
+        if self.search.active {
+            let height = f32::from(self.search.scroll.0.borrow().base_handle.bounds().size.height);
+            return ((height / crate::layout::row_height()).floor() as isize - 1).max(1);
+        }
         let side = self.active_side();
         let folder = self.pane_path(side);
         let view = f32::from(self.scroll_handle(side, &folder).0.borrow().base_handle.bounds().size.height);
@@ -1332,26 +1447,25 @@ impl Explorer {
     pub(crate) fn key_open(&mut self, _: &OpenSelected, window: &mut Window, cx: &mut Context<Self>) {
         // Enter in a name, path or search field belongs to that field: the
         // input passes the key on, and it must not also open the old file.
-        if self.renaming || self.creating_folder || self.address_editing.is_some() || self.saving_workspace
+        if self.renaming.is_some() || self.creating_folder || self.address_editing.is_some() || self.saving_workspace
             || self.search_input.focus_handle(cx).is_focused(window)
             || self.comment_input.focus_handle(cx).is_focused(window)
             || self.author_input.focus_handle(cx).is_focused(window)
             || self.bulk_rename.is_some() {
             return;
         }
+        if self.confirm_recycle.is_some() || self.transfers.pending.is_some() { return; }
+        let preview = self.quick_look.as_ref().map(|look| look.path.clone());
+        self.open_current_item(preview.as_deref(),cx);
+    }
+
+    /// Enter and Quick Look share the listing's file kind. Never call
+    /// Path::is_dir on the UI thread (the share may be disconnected).
+    pub(super) fn open_current_item(&mut self, preview: Option<&Path>, cx: &mut Context<Self>) {
+        if let Some(path) = preview && !self.take_current_preview(path,cx) { return; }
         if self.search.active {
-            if let Some(index) = self.search.selected { self.open_search_hit(index, cx); }
-            return;
-        }
-        // Enter confirms an open Recycle dialog instead of opening a file.
-        if self.confirm_recycle.is_some() {
-            self.recycle(cx);
-            return;
-        }
-        if self.transfers.pending.is_some() {
-            return;
-        }
-        if let Some(entry) = self.selected_entry() {
+            if let Some(index) = self.search.selected { self.open_search_hit(index,cx); }
+        } else if let Some(entry) = self.selected_entry() {
             let side = self.active_side();
             self.open_entry(entry.path, entry.is_directory, side, cx);
         }
@@ -1359,7 +1473,8 @@ impl Explorer {
 
     pub(crate) fn key_column_left(&mut self, _: &ColumnLeft, _: &mut Window, cx: &mut Context<Self>) {
         // In the quick look ← → turn the pages of a PDF.
-        if self.quick_look_paged() { self.quick_look_page(-1, cx); return; }
+        if self.quick_look_owns_pages() { self.quick_look_page(-1, cx); return; }
+        if self.search.active || (self.quick_look.is_some() && self.miller(self.active_side())) { return; }
         if self.thumbs_view(self.active_side()) { self.move_selection(-1, None, cx); return; }
         if self.miller(self.active_side()) {
             self.go_up(cx);
@@ -1370,7 +1485,8 @@ impl Explorer {
     }
 
     pub(crate) fn key_column_right(&mut self, _: &ColumnRight, _: &mut Window, cx: &mut Context<Self>) {
-        if self.quick_look_paged() { self.quick_look_page(1, cx); return; }
+        if self.quick_look_owns_pages() { self.quick_look_page(1, cx); return; }
+        if self.search.active || (self.quick_look.is_some() && self.miller(self.active_side())) { return; }
         if self.thumbs_view(self.active_side()) { self.move_selection(1, None, cx); return; }
         if !self.miller(self.active_side()) { return; }
         if let Some(entry) = self.selected_entry().filter(|entry| entry.is_directory) {
@@ -1389,6 +1505,7 @@ impl Explorer {
     /// One action for the keyboard, status-bar eye and folder context menu.
     pub(crate) fn toggle_hidden_files(&mut self,cx:&mut Context<Self>) {
         self.show_hidden=!self.show_hidden;
+        if !self.show_hidden { self.reconcile_filter_selection(); }
         self.marquee=None;
         self.motion.cancel_plate();
         self.status=if self.show_hidden {"Скрытые файлы и папки показаны"}else{"Скрытые файлы и папки скрыты"}.into();
@@ -1408,6 +1525,7 @@ impl Explorer {
 
     pub(crate) fn focus_group(&mut self, id: GroupId, cx: &mut Context<Self>) {
         if self.browser.active != id && self.browser.group(id).is_some() {
+            self.cards.invalidate_visit();
             self.network.invalidate_open();
             self.name_tips.clear();
             self.motion.cancel_plate();
@@ -1472,9 +1590,15 @@ impl Explorer {
         self.remember_navigation_view();
         self.network.invalidate_open();
         if self.browser.reopen_closed() {
-            let folder=self.pane_path(self.active_side());
-            if filemanager_core::path_utils::is_network_path(&folder) { self.load_directory(folder,true,cx); }
-            self.initialize_new_tab_view();
+            if self.browser.active_pane().pending_view().is_some() {
+                self.request_navigation_restore();
+                self.refresh_activated_tab(cx);
+            } else {
+                // Never visited: use the same blank start as a new tab.
+                let folder = self.pane_path(self.active_side());
+                if filemanager_core::path_utils::is_network_path(&folder) { self.load_directory(folder,true,cx); }
+                self.initialize_new_tab_view();
+            }
         } else {self.status="Закрытых вкладок нет".into();} cx.notify();
     }
 
@@ -1491,13 +1615,38 @@ impl Explorer {
     pub(crate) fn key_view_list(&mut self, _: &ViewList, _: &mut Window, cx: &mut Context<Self>) { self.set_view(false, false, cx); }
     pub(crate) fn key_view_columns(&mut self, _: &ViewColumns, _: &mut Window, cx: &mut Context<Self>) { self.set_view(true, false, cx); }
 
+    /// Copy and copy-path share one source. A search result is not a
+    /// selection in the folder underneath, especially for mutations.
+    pub(super) fn copy_targets(&mut self, cx: &mut Context<Self>) -> Vec<PathBuf> {
+        if self.quick_look.is_some() {
+            return self.current_preview_path().map(Path::to_owned).into_iter().collect();
+        }
+        if !self.search.active { return self.selection(); }
+        if let Some(hit) = self.search.current_hit() { return vec![hit.path.clone()]; }
+        self.status = if self.search.current_rows() {
+            "Выберите результат поиска".into()
+        } else {
+            "Дождитесь обновления результатов поиска".into()
+        };
+        cx.notify();
+        Vec::new()
+    }
+
     pub(crate) fn key_copy_path(&mut self, _: &CopyPath, _: &mut Window, cx: &mut Context<Self>) {
-        let mut paths = self.selection();
-        if paths.is_empty() { paths.push(self.pane_path(self.active_side())); }
+        let mut paths = self.copy_targets(cx);
+        if paths.is_empty() {
+            if self.search.active || self.quick_look.is_some() { return; }
+            paths.push(self.pane_path(self.active_side()));
+        }
         self.copy_paths(&paths, crate::CopyAs::Path, cx);
     }
 
     pub(crate) fn key_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if self.search.active {
+            self.status = "В поиске можно выбрать один результат".into();
+            cx.notify();
+            return;
+        }
         self.browser.active_pane_mut().discard_pending_view();
         let folder = self.pane_path(self.active_side());
         let order = self.ordered_paths(&folder);
@@ -1514,8 +1663,24 @@ impl Explorer {
 
     pub(crate) fn key_undo(&mut self, _: &UndoLast, _: &mut Window, cx: &mut Context<Self>) { self.undo_last(cx); }
 
-    pub(crate) fn key_extend_next(&mut self, _: &ExtendNext, _: &mut Window, cx: &mut Context<Self>) { self.extend_selection(1, cx); }
-    pub(crate) fn key_extend_prev(&mut self, _: &ExtendPrev, _: &mut Window, cx: &mut Context<Self>) { self.extend_selection(-1, cx); }
+    pub(crate) fn key_extend_next(&mut self, _: &ExtendNext, _: &mut Window, cx: &mut Context<Self>) { self.extend_selection(self.row_stride(), None, cx); }
+    pub(crate) fn key_extend_prev(&mut self, _: &ExtendPrev, _: &mut Window, cx: &mut Context<Self>) { self.extend_selection(-self.row_stride(), None, cx); }
+
+    pub(crate) fn extend_page(&mut self, direction: isize, window: &Window, cx: &mut Context<Self>) {
+        if !self.list_focused(window) { return; }
+        let step = direction * self.page_rows();
+        self.extend_selection(step, None, cx);
+    }
+
+    pub(crate) fn extend_edge(&mut self, end: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.list_focused(window) { self.extend_selection(0, Some(end), cx); }
+    }
+
+    pub(crate) fn extend_tile(&mut self, delta: isize, window: &Window, cx: &mut Context<Self>) {
+        if self.list_focused(window) && self.thumbs_view(self.active_side()) {
+            self.extend_selection(delta, None, cx);
+        }
+    }
 }
 
 /// Whether `entry` is the one at `path` of the same folder. Names, not
@@ -1539,6 +1704,16 @@ pub(crate) fn entry_at<'a>(listing: &'a browser::Listing, path: &Path) -> Option
 pub(crate) fn position_of(listing: &browser::Listing, indices: &[usize], path: &Path) -> Option<usize> {
     let name = listing_name(path)?;
     indices.iter().position(|&i| is_entry(&listing.entries[i], &name))
+}
+
+/// Plain navigation and range selection must land on the same row.
+fn row_target(current: Option<usize>, last: usize, delta: isize, edge: Option<bool>) -> usize {
+    match (edge, current) {
+        (Some(false), _) => 0,
+        (Some(true), _) => last,
+        (None, Some(current)) => current.saturating_add_signed(delta).min(last),
+        (None, None) => if delta < 0 { last } else { 0 },
+    }
 }
 
 fn neighbour(previous: usize, order: &[usize]) -> Option<usize> {

@@ -185,7 +185,7 @@ impl Explorer {
         let first_file = base.iter().take_while(|&&i| listing.entries[i].is_directory).count();
         let dragging = self.dragging_files(cx);
         let candidate = if dragging && !self.manual_drag.transfer_modifier && self.right_drag.is_none() && self.filter.is_empty()
-            && self.label_filter(side).is_none() && self.kinds.get(side).is_none() && !self.renaming {
+            && self.label_filter(side).is_none() && self.kinds.get(side).is_none() && self.renaming.is_none() {
             pointer.as_ref().and_then(|p| {
                 let at = pointer_boundary(scroll, p.position, base.len(), first_file, columns, cell, tiles)?;
                 let selected = self.manual_drag.previews.get(&side)
@@ -251,7 +251,7 @@ impl Explorer {
         position: Point<Pixels>, modifiers: gpui::Modifiers, cx: &mut Context<Self>) -> bool {
         if modifiers.control || modifiers.shift || !self.manual_orders.enabled(folder)
             || folder != self.pane_path(side) || !self.filter.is_empty() || self.label_filter(side).is_some()
-            || self.kinds.get(side).is_some() || self.renaming
+            || self.kinds.get(side).is_some() || self.renaming.is_some()
             || data.source.as_ref().is_none_or(|(group, path)| *group != side || path != folder) { return false; }
         let Some((listing, base)) = self.folder_view(side, folder) else { return false; };
         if listing.truncated || base.len() > LIMIT { return false; }

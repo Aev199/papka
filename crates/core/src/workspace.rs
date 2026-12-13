@@ -249,15 +249,35 @@ impl WorkspaceStore {
     /// just closed or replaced (`outgoing`), in one transaction.
     pub fn save_session(&self, current: &Workspace, outgoing: &[(String, Workspace)]) -> io::Result<()> {
         let mut conn = self.connection()?; let tx = conn.transaction().map_err(db_error)?;
-        for (name,content) in outgoing { Self::save_in(&tx,name,content)?; }
-        Self::save_in(&tx, SESSION, current)?;
+        Self::save_session_in(&tx,current,outgoing)?;
+        tx.commit().map_err(db_error)
+    }
+
+    /// "Create project" must not use the autosave upsert on a name that
+    /// another window has claimed since our sidebar was last refreshed.
+    pub fn create_project_session(&self, current: &Workspace, outgoing: &[(String, Workspace)]) -> io::Result<()> {
+        let name = current.active_group().project.as_ref().map(|p| p.name.as_str())
+            .filter(|name| crate::projects::valid_name(name))
+            .ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"Введите имя проекта"))?;
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
+        let exists = tx.query_row("SELECT EXISTS(SELECT 1 FROM workspaces WHERE name=?1)",
+            [name], |row| row.get::<_,bool>(0)).map_err(db_error)?;
+        if exists { return Err(io::Error::new(io::ErrorKind::AlreadyExists,"Проект с таким именем уже есть")); }
+        Self::save_session_in(&tx,current,outgoing)?;
+        tx.commit().map_err(db_error)
+    }
+
+    fn save_session_in(tx: &rusqlite::Transaction<'_>, current: &Workspace, outgoing: &[(String, Workspace)]) -> io::Result<()> {
+        for (name,content) in outgoing { Self::save_in(tx,name,content)?; }
+        Self::save_in(tx, SESSION, current)?;
         for (name,content) in current.groups.iter().filter_map(|g| g.project_snapshot()) {
-            Self::save_in(&tx,&name,&content)?;
+            Self::save_in(tx,&name,&content)?;
         }
         // The earlier window-wide project model is finished once saved this way.
         tx.execute("DELETE FROM workspaces WHERE name=?1",params![LEGACY_RETURN]).map_err(db_error)?;
         tx.execute("UPDATE project_session SET name=NULL",[]).map_err(db_error)?;
-        tx.commit().map_err(db_error)
+        Ok(())
     }
     /// The window as last saved. A session from the window-wide project model
     /// comes back as the window it would have returned to; the project
@@ -346,13 +366,39 @@ impl WorkspaceStore {
     /// Removes a workspace and its tabs. Returns false if it did not exist.
     pub fn delete(&self, name: &str) -> io::Result<bool> {
         Self::valid_name(name)?;
-        let conn = self.connection()?;
-        let removed = conn.execute("DELETE FROM workspaces WHERE name=?1", params![name]).map_err(db_error)?;
-        // The project's card goes with it: a new project of the same name
-        // starts with a clean one.
-        conn.execute("DELETE FROM app_values WHERE name=?1", params![crate::project_card::storage_key(name)]).map_err(db_error)?;
-        conn.execute("DELETE FROM project_info WHERE name=?1", params![name]).map_err(db_error)?;
-        Ok(removed > 0)
+        let mut conn = self.connection()?;
+        let tx = conn.transaction().map_err(db_error)?;
+        let removed = Self::delete_in(&tx,name)?;
+        tx.commit().map_err(db_error)?;
+        Ok(removed)
+    }
+
+    /// Never persist closing a pane if removing its project subsequently fails.
+    /// A closed project needs no session change at all.
+    pub fn delete_project(&self, name: &str, expected_id: &str, returned: Option<&Workspace>) -> io::Result<()> {
+        if !crate::projects::valid_name(name) || returned.is_some_and(|w| w.project_group(name).is_some()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,"Невозможно удалить этот проект"));
+        }
+        let mut conn = self.connection()?;
+        let tx = conn.transaction().map_err(db_error)?;
+        let matches = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_info WHERE name=?1 AND id=?2)",
+            params![name,expected_id], |row| row.get::<_,bool>(0)).map_err(db_error)?;
+        if !matches { return Err(io::Error::other("Проект уже удалён или заменён. Проверьте список проектов.")); }
+        if let Some(window) = returned { Self::save_session_in(&tx,window,&[])?; }
+        if !Self::delete_in(&tx,name)? {
+            return Err(io::Error::new(io::ErrorKind::NotFound,"Проект не найден"));
+        }
+        tx.commit().map_err(db_error)
+    }
+
+    fn delete_in(tx: &rusqlite::Transaction<'_>, name: &str) -> io::Result<bool> {
+        let removed = tx.execute("DELETE FROM workspaces WHERE name=?1", params![name]).map_err(db_error)?;
+        if removed == 0 { return Ok(false); }
+        // A new project with the same name starts with a fresh card and ID.
+        tx.execute("DELETE FROM app_values WHERE name=?1", params![crate::project_card::storage_key(name)]).map_err(db_error)?;
+        tx.execute("DELETE FROM project_info WHERE name=?1", params![name]).map_err(db_error)?;
+        Ok(true)
     }
 
     /// A project's lasting number and the object's folder set by hand. The
@@ -361,12 +407,17 @@ impl WorkspaceStore {
     pub fn project_identity(&self, name: &str) -> io::Result<(String, Option<PathBuf>)> {
         Self::valid_name(name)?;
         let conn = self.connection()?;
-        let found = conn.query_row("SELECT id,root FROM project_info WHERE name=?1", params![name],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))).optional().map_err(db_error)?;
-        if let Some((id, root)) = found { return Ok((id, root.map(PathBuf::from))); }
-        let id = new_project_id(name);
-        conn.execute("INSERT INTO project_info(name,id,root) VALUES(?1,?2,NULL)", params![name, id]).map_err(db_error)?;
-        Ok((id, None))
+        let find = || conn.query_row(
+            "SELECT id,root FROM project_info JOIN workspaces USING(name) WHERE name=?1", [name],
+            |row| Ok((row.get::<_,String>(0)?, row.get::<_,Option<String>>(1)?.map(PathBuf::from))))
+            .optional().map_err(db_error);
+        if let Some(found) = find()? { return Ok(found); }
+        // A delayed registry refresh must not recreate an ID for an already
+        // deleted project. Concurrent first readers converge on one number.
+        conn.execute("INSERT INTO project_info(name,id,root)
+            SELECT name,?2,NULL FROM workspaces WHERE name=?1 ON CONFLICT(name) DO NOTHING",
+            params![name,new_project_id(name)]).map_err(db_error)?;
+        find()?.ok_or_else(||io::Error::new(io::ErrorKind::NotFound,"Проект не найден"))
     }
 
     /// Sets (or with `None` clears) the object's folder of a project.
@@ -498,6 +549,98 @@ impl WorkspaceStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_a_project_rolls_back_its_tabs_and_card_on_identity_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::open(dir.path().join("delete.sqlite")).unwrap();
+        let project = "Проект";
+        let card = crate::project_card::storage_key(project);
+        store.save(project,&Workspace::new(dir.path()).unwrap()).unwrap();
+        store.set_value(&card,"notes").unwrap();
+        store.set_project_root(project,Some(dir.path())).unwrap();
+        let identity = store.project_identity(project).unwrap();
+        store.connection().unwrap().execute_batch("
+            CREATE TRIGGER blocked BEFORE DELETE ON project_info
+            BEGIN SELECT RAISE(ABORT, 'fixture: identity protected'); END;
+        ").unwrap();
+        let error = store.delete(project).unwrap_err();
+        assert!(error.to_string().contains("identity protected"));
+        assert!(store.load_project(project).unwrap().is_some(), "lost the project's tabs");
+        assert_eq!(store.value(&card).unwrap().as_deref(),Some("notes"));
+        assert_eq!(store.project_identity(project).unwrap(),identity);
+    }
+
+    #[test]
+    fn deleting_a_project_commits_or_rolls_back_the_return_session_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Объект");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("Чертёж.dwg");
+        fs::write(&file,"untouched").unwrap();
+        let store = WorkspaceStore::open(dir.path().join("project.sqlite")).unwrap();
+        let name = "Дом";
+        let card = crate::project_card::storage_key(name);
+        let mut window = Workspace::new(dir.path()).unwrap();
+        let group = window.active;
+        window.open_project(group,name,&Workspace::new(&folder).unwrap()).unwrap();
+        store.save_session(&window,&[]).unwrap();
+        store.set_value(&card,"notes").unwrap();
+        let id = store.project_identity(name).unwrap();
+        assert!(store.delete_project(name,&id.0,Some(&window)).is_err());
+        window.close_project(group).unwrap();
+
+        let conn = store.connection().unwrap();
+        conn.execute_batch("CREATE TRIGGER blocked BEFORE DELETE ON project_info
+            BEGIN SELECT RAISE(ABORT, 'failure at last step'); END;").unwrap();
+        let error = store.delete_project(name,&id.0,Some(&window)).unwrap_err();
+        assert!(error.to_string().contains("failure at last step"));
+        let saved = store.load_session().unwrap().unwrap();
+        assert_eq!(saved.project_group(name),Some(group));
+        assert_eq!(saved.active_pane().path,folder);
+        assert_eq!(store.load_project(name).unwrap().unwrap().active_pane().path,folder);
+        assert_eq!(store.value(&card).unwrap().as_deref(),Some("notes"));
+        assert_eq!(store.project_identity(name).unwrap(),id);
+
+        conn.execute_batch("DROP TRIGGER blocked").unwrap();
+        store.delete_project(name,&id.0,Some(&window)).unwrap();
+        let saved = store.load_session().unwrap().unwrap();
+        assert_eq!(saved.active_pane().path,dir.path());
+        assert!(saved.project_group(name).is_none());
+        assert!(store.load_project(name).unwrap().is_none());
+        assert!(store.value(&card).unwrap().is_none());
+        assert_eq!(store.project_identity(name).unwrap_err().kind(),io::ErrorKind::NotFound);
+        assert_eq!(conn.query_row("SELECT count(*) FROM project_info WHERE name=?1",[name],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(fs::read_to_string(file).unwrap(),"untouched");
+    }
+
+    #[test]
+    fn creation_never_overwrites_another_project_or_the_return_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::open(dir.path().join("create.sqlite")).unwrap();
+        let mut window = Workspace::new(dir.path()).unwrap();
+        let side = window.active;
+        window.start_project(side,"Текущий").unwrap();
+        store.create_project_session(&window,&[]).unwrap();
+        window.new_tab(side,dir.path()).unwrap();
+        let mut next = window.clone();
+        let outgoing = next.start_project(side,"Новый").unwrap();
+        let other = WorkspaceStore::open(dir.path().join("create.sqlite")).unwrap();
+        let folder = dir.path().join("Другая папка");
+        fs::create_dir(&folder).unwrap();
+        other.save("Новый",&Workspace::new(&folder).unwrap()).unwrap();
+        let id = other.project_identity("Новый").unwrap();
+        let result = store.create_project_session(&next,outgoing.as_slice());
+        assert_eq!(result.unwrap_err().kind(),io::ErrorKind::AlreadyExists);
+        assert_eq!(other.project_identity("Новый").unwrap(),id);
+        assert_eq!(other.load_project("Новый").unwrap().unwrap().active_pane().path,folder);
+        assert_eq!(other.load_project("Текущий").unwrap().unwrap().tab_count(),1);
+        assert_eq!(other.load_session().unwrap().unwrap().project_group("Текущий"),Some(side));
+        let outgoing = window.start_project(side,"Другое имя").unwrap();
+        store.create_project_session(&window,outgoing.as_slice()).unwrap();
+        assert_eq!(other.load_project("Текущий").unwrap().unwrap().tab_count(),2);
+        assert_eq!(other.load_session().unwrap().unwrap().project_group("Другое имя"),Some(side));
+    }
 
     #[test]
     fn named_workspaces_can_be_listed_and_deleted() {

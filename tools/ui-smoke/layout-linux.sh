@@ -11,3 +11,15 @@ cargo test --locked -p filemanager-desktop layout_smoke::status_and_sidebar -- -
 # Read only the bounded, anonymous Papka-Test trace.
 awk -F, '$2 == 0 && $14 > 0 {seen[$14]=1}
     END {exit !(seen[640] && seen[804] && seen[1200])}' "$box/profile/Papka-Test/ui-frames.csv"
+
+# Run the asynchronous command loop separately so no other Explorer instance
+# shares its journal, profile or fixture.
+mkdir "$box/items" "$box/items/files" "$box/items/profile"
+export USERPROFILE="$box/items/files" LOCALAPPDATA="$box/items/profile" PAPKA_LAYOUT_TEST="$box/items"
+# Build our own one-file fixture. No user archive or network access.
+python3 - "$PAPKA_LAYOUT_TEST/zip-check.zip" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "x") as archive:
+    archive.writestr("plan.txt", "isolated")
+PY
+timeout 120s cargo test --locked -p filemanager-desktop layout_smoke::creation::new_items -- --exact --ignored --nocapture

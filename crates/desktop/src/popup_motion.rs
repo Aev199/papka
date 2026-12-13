@@ -33,8 +33,9 @@ impl<T:Clone> Presence<T> {
 }
 #[derive(Clone)]
 pub(crate) enum Prompt {
-    CloseError(String), NewItem{file:bool,path:String},Project{count:usize,error:Option<String>},
-    Delete{what:String,permanent:usize,total:usize},
+    CloseError(String), NewItem{file:bool,path:String,error:Option<String>,pending:bool},Project{count:usize,error:Option<String>},
+    DeleteProject(crate::projects::ProjectRemoval),
+    Delete{what:String,permanent:usize,total:usize,approve:bool,ticket:std::sync::Arc<()>},
 }
 #[derive(Clone)]
 pub(crate) struct Bulk {
@@ -43,7 +44,12 @@ pub(crate) struct Bulk {
 }
 #[derive(Clone)]
 pub(crate) struct Conflict {
-    pub target:String,pub recycle:bool,pub total:usize,pub lines:Vec<(bool,String,String)>,
+    pub id: u64,
+    pub title: String,
+    pub target: String,
+    pub recycle: bool,
+    pub total: usize,
+    pub lines: Vec<(bool, std::path::PathBuf, String)>,
 }
 /// Layers are ordered from the topmost popup down to its parents. A closing
 /// child blocks its still-live parent; a newly opened child replaces a closing parent.

@@ -89,14 +89,14 @@ impl Explorer {
         cx.notify();
     }
 
-    pub(crate) fn open_network_location(&mut self,path:PathBuf,cx:&mut Context<Self>) {
+    pub(crate) fn open_network_location(&mut self,path:PathBuf,cx:&mut Context<Self>) -> bool {
         // UNC paths from the user address bar are validated lexically before
         // reaching Win32. Mapped drive paths keep their original aliases.
         let normalized=filemanager_core::path_utils::normalize_extended_path(&path);
         let path=if normalized.to_string_lossy().starts_with(r"\\") {
             let Some(path)=filemanager_core::network::unc_path(&normalized.to_string_lossy()) else {
                 self.status="Введите полный путь к общему ресурсу: \\\\сервер\\ресурс".into();
-                cx.notify();return;
+                cx.notify();return false;
             };
             path
         } else { normalized };
@@ -106,7 +106,7 @@ impl Explorer {
             } else {
                 "Ожидание ответа сети. Повторите позже или откройте локальную папку."
             }.into();
-            cx.notify();return;
+            cx.notify();return false;
         };
         let group=self.active_side();
         let tab=self.browser.active_tab().id();
@@ -119,7 +119,7 @@ impl Explorer {
                 if !this.network.finish_open(generation) { return; }
                 if this.active_side()!=group
                     || this.browser.active_tab().id()!=tab || this.pane_path(group)!=from
-                    || this.interface_modal() || this.renaming || this.creating_folder
+                    || this.interface_modal() || this.renaming.is_some() || this.creating_folder
                     || this.context_menu.is_some() || this.confirm_recycle.is_some()
                     || this.search.active || this.quick_look.is_some() {
                     cx.notify();return;
@@ -147,6 +147,7 @@ impl Explorer {
             });
         }).detach();
         cx.notify();
+        true
     }
 }
 

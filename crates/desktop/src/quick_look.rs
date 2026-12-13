@@ -101,7 +101,7 @@ impl QuickLook {
 }
 
 impl QuickLook {
-    fn new(path: PathBuf, content: QuickContent) -> Self {
+    pub(super) fn new(path: PathBuf, content: QuickContent) -> Self {
         let loading = matches!(&content, QuickContent::Loading);
         let transition = if loading { PreviewTransition::Stable } else { PreviewTransition::FadeIn(Instant::now()) };
         Self { path, content, previous: None, zoom: 1., pan: gpui::point(0., 0.), frame: gpui::Bounds::default(), grab: None,
@@ -280,10 +280,30 @@ impl Explorer {
         look.present(content,Instant::now());
     }
 
+    fn quick_look_target(&self) -> Option<&Path> {
+        if self.search.active { return self.search.current_hit().map(|hit| hit.path.as_path()); }
+        self.selected.as_deref()
+    }
+
+    pub(super) fn current_preview_path(&self) -> Option<&Path> {
+        let look = self.quick_look.as_ref()?;
+        if look.closing() || self.quick_look_target() != Some(&look.path) { return None; }
+        Some(&look.path)
+    }
+
+    /// A button from the previous frame can still be clicked after the
+    /// cursor, query or preview has changed. Never launch its old target.
+    pub(super) fn take_current_preview(&mut self, expected: &Path, cx: &mut Context<Self>) -> bool {
+        if self.current_preview_path() != Some(expected) { return false; }
+        self.quick_look = None;
+        cx.notify();
+        true
+    }
+
     /// Space: open the quick look for the selection, or close it.
     pub(crate) fn toggle_quick_look(&mut self, cx: &mut Context<Self>) {
         if self.quick_look.as_ref().is_some_and(|look|!look.closing()) { self.close_quick_look(cx); return; }
-        if let Some(path) = self.selected.clone() { self.show_quick_look(path, cx); }
+        if let Some(path) = self.quick_look_target() { self.show_quick_look(path.to_owned(), cx); }
     }
 
     /// Starts the closing fade. The renderer removes the state when
@@ -303,16 +323,18 @@ impl Explorer {
     pub(crate) fn follow_quick_look(&mut self, cx: &mut Context<Self>) {
         let Some(look) = &self.quick_look else { return };
         if look.closing() { return; }
-        match self.selected.clone() {
-            Some(path) if path != look.path => self.show_quick_look(path, cx),
+        match self.quick_look_target() {
+            Some(path) if path != look.path => self.show_quick_look(path.to_owned(), cx),
             Some(_) => {}
             None => self.close_quick_look(cx),
         }
     }
 
-    /// Whether ← → turn pages now.
-    pub(crate) fn quick_look_paged(&self) -> bool {
-        self.quick_look.as_ref().is_some_and(|look| !look.closing() && !look.request_pending && matches!(look.content, QuickContent::Pdf { pages, .. } if pages > 1))
+    /// A PDF owns its page keys even at the ends, while waiting for a
+    /// replacement page, or when Windows supplied only a single thumbnail.
+    pub(crate) fn quick_look_owns_pages(&self) -> bool {
+        self.quick_look.as_ref().is_some_and(|look|
+            look.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")))
     }
 
     /// PageDown / PageUp and the arrows under a PDF: another page.

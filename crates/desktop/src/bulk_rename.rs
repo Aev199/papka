@@ -21,7 +21,7 @@ impl Explorer {
         }
         self.context_menu = None;
         self.bulk_rename_errors = Arc::default();
-        self.renaming = false;
+        self.renaming = None;
         self.bulk_rename = Some(BulkRenameDialog {
             paths,
             preview: None,

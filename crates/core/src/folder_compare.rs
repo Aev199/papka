@@ -19,6 +19,8 @@ pub enum Difference {
     RightNewer,
     /// Same time, different size: which one is right is the user's call.
     SizeDiffers,
+    /// A file and a folder have the same name. Never synchronized.
+    TypeDiffers,
 }
 
 #[derive(Clone, Debug)]
@@ -28,25 +30,57 @@ pub struct Side { pub size: u64, pub modified: Option<SystemTime> }
 pub struct Row {
     /// Path relative to both roots.
     pub relative: PathBuf,
+    /// Kind on the left, or the only present side. See directory_sides
+    /// before displaying both columns of a type conflict.
     pub is_dir: bool,
     pub left: Option<Side>,
     pub right: Option<Side>,
     pub difference: Difference,
 }
 
+impl Row {
+    pub fn directory_sides(&self) -> (bool, bool) {
+        let right = if self.difference == Difference::TypeDiffers { !self.is_dir } else { self.is_dir };
+        (self.left.is_some() && self.is_dir, self.right.is_some() && right)
+    }
+}
+
 #[derive(Default)]
 struct Entry { name: String, is_dir: bool, size: u64, modified: Option<SystemTime> }
 
-fn read(folder: &Path) -> io::Result<BTreeMap<String, Entry>> {
+fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted,"Сравнение отменено"));
+    }
+    Ok(())
+}
+
+fn read(folder: &Path, cancel: &AtomicBool) -> io::Result<BTreeMap<String, Entry>> {
+    check_cancel(cancel)?;
     let mut entries = BTreeMap::new();
-    for item in fs::read_dir(folder)? {
+    let mut items = fs::read_dir(folder)?;
+    loop {
+        // Do not start another potentially blocking read on an abandoned share.
+        check_cancel(cancel)?;
+        let Some(item) = items.next() else { break };
+        check_cancel(cancel)?;
         let item = item.map_err(|error| at(folder, error))?;
         let meta = item.metadata().map_err(|error| at(&item.path(), error))?;
+        check_cancel(cancel)?;
         crate::folder_copy::reject_link(&item.path()).map_err(|error| at(&item.path(), error))?;
-        // Windows names ignore case: one key for "Отчёт.docx" and "отчёт.docx".
-        let name = item.file_name().to_string_lossy().into_owned();
-        entries.insert(name.to_lowercase(),
-            Entry { name, is_dir: meta.is_dir(), size: meta.len(), modified: meta.modified().ok() });
+        // We match Windows names without case. A case-sensitive directory can
+        // contain *both* spellings; picking one would hide a file and make
+        // the synchronization plan unsafe. Never synthesize a lossy name.
+        let name = item.file_name().into_string().map_err(|name| io::Error::new(
+            io::ErrorKind::InvalidData, format!("Не удалось точно прочитать имя «{}»",name.to_string_lossy())))?;
+        use std::collections::btree_map::Entry as Slot;
+        match entries.entry(name.to_lowercase()) {
+            Slot::Vacant(slot) => {
+                slot.insert(Entry { name, is_dir: meta.is_dir(), size: meta.len(), modified: meta.modified().ok() });
+            }
+            Slot::Occupied(slot) => return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("Имена «{}» и «{name}» совпадают без учёта регистра",slot.get().name))),
+        }
     }
     Ok(entries)
 }
@@ -64,16 +98,18 @@ fn seconds(time: Option<SystemTime>) -> u64 {
 pub fn compare(left: &Path, right: &Path, cancel: &AtomicBool) -> io::Result<Vec<Row>> {
     let mut rows = Vec::new();
     walk(left, right, Path::new(""), cancel, &mut rows)?;
+    check_cancel(cancel)?;
     Ok(rows)
 }
 
 fn walk(left: &Path, right: &Path, relative: &Path, cancel: &AtomicBool, rows: &mut Vec<Row>) -> io::Result<()> {
-    if cancel.load(Ordering::Relaxed) { return Err(io::Error::new(io::ErrorKind::Interrupted, "Сравнение отменено")); }
-    let a = read(&left.join(relative)).map_err(|error| at(&left.join(relative), error))?;
-    let b = read(&right.join(relative)).map_err(|error| at(&right.join(relative), error))?;
+    let a = read(&left.join(relative),cancel).map_err(|error| at(&left.join(relative), error))?;
+    let b = read(&right.join(relative),cancel).map_err(|error| at(&right.join(relative), error))?;
+    check_cancel(cancel)?;
     let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
     keys.sort(); keys.dedup();
     for key in keys {
+        check_cancel(cancel)?;
         let name = &a.get(key).or_else(|| b.get(key)).unwrap().name;
         let path = relative.join(&name);
         let side = |e: &Entry| Side { size: e.size, modified: e.modified };
@@ -83,7 +119,7 @@ fn walk(left: &Path, right: &Path, relative: &Path, cancel: &AtomicBool, rows: &
             (Some(l), Some(r)) if l.is_dir && r.is_dir => walk(left, right, &path, cancel, rows)?,
             (Some(l), Some(r)) if l.is_dir != r.is_dir => {
                 // A file against a folder: shown, never copied over each other.
-                rows.push(Row { relative: path, is_dir: l.is_dir, left: Some(side(l)), right: Some(side(r)), difference: Difference::SizeDiffers });
+                rows.push(Row { relative: path, is_dir: l.is_dir, left: Some(side(l)), right: Some(side(r)), difference: Difference::TypeDiffers });
             }
             (Some(l), Some(r)) => {
                 let (lt, rt) = (seconds(l.modified), seconds(r.modified));
@@ -141,9 +177,68 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_case_difference_across_two_sides_can_still_match() {
+        let (left, right) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        touch(&left.path().join("Отчёт.dwg"), b"a", 100);
+        touch(&right.path().join("отчёт.dwg"), b"a", 100);
+        assert!(compare(left.path(), right.path(), &AtomicBool::new(false)).unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os="linux")]
+    fn ambiguous_names_on_one_side_do_not_hide_files_or_unlock_sync() {
+        let (left, right) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for root in [left.path(),right.path()] {
+            fs::create_dir(root.join("РД")).unwrap();
+            touch(&root.join("РД/Отчёт.dwg"), b"x", 100);
+        }
+        touch(&right.path().join("РД/отчёт.dwg"), b"y", 100);
+        for (a,b) in [(left.path(),right.path()),(right.path(),left.path())] {
+            let error = compare(a,b,&AtomicBool::new(false)).unwrap_err();
+            assert_eq!(error.kind(),io::ErrorKind::InvalidData);
+            for label in ["РД","Отчёт.dwg","отчёт.dwg"] { assert!(error.to_string().contains(label),"{error}"); }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn invalid_utf8_must_not_create_a_different_source_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let (left, right) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        touch(&left.path().join(std::ffi::OsStr::from_bytes(b"plan\xff.dwg")), b"x", 100);
+        let error = compare(left.path(),right.path(),&AtomicBool::new(false)).unwrap_err();
+        assert_eq!(error.kind(),io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("plan"));
+    }
+
+    #[test]
     fn cancellation_is_not_a_successful_empty_comparison() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(compare(dir.path(), dir.path(), &AtomicBool::new(true)).unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn cancellation_between_sides_stops_before_another_directory_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(read(dir.path(),&cancel).is_ok());
+        cancel.store(true,Ordering::Relaxed);
+        let error = read(&dir.path().join("unavailable"),&cancel).err().unwrap();
+        assert_eq!(error.kind(),io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn file_against_folder_is_not_a_size_difference() {
+        let (left,right) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        fs::create_dir(left.path().join("A")).unwrap();
+        fs::write(right.path().join("A"),b"file").unwrap();
+        fs::write(left.path().join("B"),b"file").unwrap();
+        fs::create_dir(right.path().join("B")).unwrap();
+        let rows = compare(left.path(),right.path(),&AtomicBool::new(false)).unwrap();
+        assert_eq!(rows.len(),2);
+        assert!(rows.iter().all(|row| row.difference == Difference::TypeDiffers));
+        assert_eq!(rows[0].directory_sides(),(true,false));
+        assert_eq!(rows[1].directory_sides(),(false,true));
     }
 
     #[test]

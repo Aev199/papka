@@ -200,12 +200,15 @@ struct ClosedTab {
     path: PathBuf,
     view: ViewMode,
     widths: Vec<(PathBuf, u16)>,
+    // Only the last visit, not the entire tab history. Marks share storage.
+    visit: Option<crate::browser::NavigationView>,
 }
 
 impl ClosedTab {
     fn snapshot(owner: GroupId, tab: &Tab, fallback: ViewMode) -> Self {
         Self { owner, tab_id: tab.id(), path: tab.pane.path.clone(),
-            view: tab.view.unwrap_or(fallback), widths: tab.column_widths.clone() }
+            view: tab.view.unwrap_or(fallback), widths: tab.column_widths.clone(),
+            visit: tab.pane.saved_view().cloned() }
     }
 }
 fn invalid(message: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, message) }
@@ -289,7 +292,7 @@ impl Workspace {
     }
     pub fn reopen_closed(&mut self) -> bool {
         if self.tab_count() >= MAX_TABS { return false; }
-        while let Some(ClosedTab { owner: id, tab_id, path, view, widths }) = self.closed.pop() {
+        while let Some(ClosedTab { owner: id, tab_id, path, view, widths, visit }) = self.closed.pop() {
             let target = if self.group(id).is_some() { id } else { self.active };
             if self.new_tab(target, path).is_ok() {
                 if self.closed_pane.as_ref().is_some_and(|(g, _, _)| g.tabs.iter().any(|t| t.id() == tab_id)) {
@@ -297,6 +300,11 @@ impl Workspace {
                 }
                 self.active_group_mut().set_view(view);
                 self.active_mut().column_widths = widths;
+                if let Some(visit) = visit {
+                    let pane = self.active_pane_mut();
+                    pane.remember_view(visit);
+                    pane.request_saved_view();
+                }
                 return true;
             }
         } false
@@ -620,6 +628,38 @@ mod tab_view_tests {
                 assert_eq!(ws.entry_paths(left, &folder.join("b"), &live).as_slice(), &[folder.join("b")]);
             }
         }
+    }
+
+    #[test]
+    fn reopened_tab_keeps_just_its_visit_until_a_fresh_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(dir.path()).unwrap();
+        let side = ws.active;
+        ws.new_tab(side, dir.path()).unwrap();
+        ws.active_group_mut().set_view(ViewMode::Thumbnails);
+        let folder = ws.active_pane().path.clone();
+        let [first, second, last] = ["a", "b", "c"].map(|name| folder.join(name));
+        for path in [&first, &second, &last] { std::fs::write(path, "file").unwrap(); }
+        let marked: Marked = vec![first.clone(), second.clone(), last.clone()].into();
+        let shared = marked.drag_snapshot();
+        ws.active_pane_mut().remember_view(crate::browser::NavigationView {
+            selected: Some(last.clone()), anchor: Some(first.clone()), marked,
+            scroll: vec![(folder.clone(), -300.)], mode: 2, ..Default::default()
+        });
+        ws.close_tab(side, 1);
+        assert!(ws.active_pane().pending_view().is_none());
+        std::fs::remove_file(last).unwrap();
+        assert!(ws.reopen_closed());
+        assert_eq!(ws.active_group().view(), ViewMode::Thumbnails);
+        let mut visit = ws.active_pane_mut().take_pending_view().expect("reopened tab lost its visit");
+        assert!(std::sync::Arc::ptr_eq(&shared, &visit.marked.drag_snapshot()));
+        assert_eq!(visit.scroll, vec![(folder.clone(), -300.)]);
+        let listing = crate::browser::scan_directory(&folder, 100).unwrap();
+        visit.reconcile_selection(&listing, &[0, 1]);
+        assert_eq!(visit.marked.to_vec(), vec![first.clone(), second.clone()]);
+        assert_eq!(visit.selected, Some(second));
+        assert_eq!(visit.anchor, Some(first));
+        assert_eq!(shared.len(), 3);
     }
 
     #[test]
