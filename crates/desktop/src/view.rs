@@ -4318,10 +4318,6 @@ impl Explorer {
                         .child(div().flex_none().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM)).child(count.to_string()))
                         .menu_action(menu, format!("kind-{index}"), true, None, cx, move |this, _, _, cx| this.set_kind_filter((!current).then_some(kind), cx)));
                 }
-                if chosen.is_some() {
-                    list = list.child(Self::separator()).child(Self::menu_item("kind-all", "fm/x.svg", "Все типы", "", false, true)
-                        .menu_action(menu, "kind-all", true, None, cx, |this, _, _, cx| this.set_kind_filter(None, cx)));
-                }
                 list = list.child(Self::separator()).child(
                     Self::menu_item("kind-settings", "fm/settings.svg", "Настроить фильтры…", "", false, true)
                         .menu_action(menu, "kind-settings", true, None, cx, |this, _, window, cx| {
@@ -4329,6 +4325,11 @@ impl Explorer {
                             this.open_settings(window, cx);
                             if let Some(settings) = &mut this.settings { settings.page = 1; }
                         }));
+                // End + Enter clears the active type, even with custom groups.
+                if chosen.is_some() {
+                    list = list.child(Self::separator()).child(Self::menu_item("kind-all", "fm/x.svg", "Все типы", "", false, true)
+                        .menu_action(menu, "kind-all", true, None, cx, |this, _, _, cx| this.set_kind_filter(None, cx)));
+                }
             }
             MenuTarget::Recent(path) => {
                 let (open, tab, forget, star) = (path.clone(), path.clone(), path.clone(), path.clone());

@@ -92,3 +92,34 @@ Use-LabelFilter 'Показать все файлы, без отбора по м
 Send-Key '^a'
 Assert-Names $names
 Write-Host 'Status: quick, type and label filters cleared individually'
+
+# Same hosted 1024 × 768 desktop as the status checks above. Create a
+# named extension filter, then verify actual clipboard targets and reset.
+Click-At 264 704
+Assert-MenuDepth 1
+Send-Key '{END}'
+Send-Key '{ENTER}'
+Click-At 320 210
+Send-Key 'Design'
+Click-At 530 210
+[Windows.Forms.Clipboard]::SetText('*.PDF, .p3d')
+Send-Key '^v'
+Save-Window '60-filter-draft'
+Click-At 731 653
+Start-Sleep -Seconds 1
+Click-At 264 704
+Assert-MenuDepth 1
+Save-Window '61-filter-menu'
+Send-Key '{END}'
+Send-Key '{UP}'
+Send-Key '{ENTER}'
+Send-Key '^a'
+Assert-Names @('other.pdf')
+Save-Window '62-filter-result'
+Click-At 264 704
+Assert-MenuDepth 1
+Send-Key '{END}'
+Send-Key '{ENTER}'
+Send-Key '^a'
+Assert-Names $names
+Write-Host 'Custom filter selected only other.pdf and End restored all files'
