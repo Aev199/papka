@@ -339,11 +339,22 @@ impl WorkspaceStore {
     }
 
     pub fn save_preferences(&self, prefs: &crate::interface::Preferences) -> io::Result<()> {
-        self.connection()?.execute("INSERT INTO interface_preferences VALUES(1,?1,?2,?3,?4)
+        self.save_preferences_with_values(prefs, &[])
+    }
+
+    /// Commit the settings draft and its associated values together.
+    pub fn save_preferences_with_values(&self, prefs: &crate::interface::Preferences, values: &[(&str, &str)]) -> io::Result<()> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction().map_err(db_error)?;
+        tx.execute("INSERT INTO interface_preferences VALUES(1,?1,?2,?3,?4)
             ON CONFLICT(id) DO UPDATE SET light=excluded.light,show_hidden=excluded.show_hidden,
             show_sidebar=excluded.show_sidebar,show_inspector=excluded.show_inspector",
             params![prefs.light,prefs.show_hidden,prefs.show_sidebar,prefs.show_inspector]).map_err(db_error)?;
-        Ok(())
+        for &(name, value) in values {
+            tx.execute("INSERT INTO app_values VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                params![name, value]).map_err(db_error)?;
+        }
+        tx.commit().map_err(db_error)
     }
     /// Persist the quick hidden-items switch without overwriting other preferences.
     pub fn save_show_hidden(&self,show_hidden:bool)->io::Result<()> {

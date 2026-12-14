@@ -3251,7 +3251,7 @@ impl Explorer {
                 } else if let Some(Some(size)) = self.sizes.known.get(&entry.path) {
                     props = props.child(property("Размер", format!("{}{}", if size.complete { "" } else { "не меньше " }, format_size(size.bytes))))
                         .child(property("Содержит", format!("файлов: {}, папок: {}", size.files, size.folders)));
-                } else if !filemanager_core::archive::is_inside(&entry.path) {
+                } else if entry.origin.is_some() {
                     let target = vec![entry.path.clone()];
                     props = props.child(div().child(text_button("inspector-measure", "Посчитать размер", ButtonKind::Ghost)
                         .on_click(cx.listener(move |this,_,_,cx| this.measure_folders(target.clone(), cx)))));
@@ -3348,7 +3348,7 @@ impl Explorer {
         // GPUI only decodes dimension-validated small PNGs from the helper.
         let current = self.inspector.path.as_ref() == Some(&entry.path);
         let visual = !entry.is_directory && crate::wants_shell_thumbnail(&entry.path)
-            && !filemanager_core::archive::is_inside(&entry.path);
+            && entry.origin.is_some();
         if visual && current {
             let mut frame = div().w_full().h(px(ui::INSPECTOR_PREVIEW_HEIGHT)).p_1().flex_none()
                 .rounded(px(ui::PANEL_RADIUS)).bg(rgb(SURFACE)).border_1().border_color(rgb(BORDER))
@@ -3529,7 +3529,11 @@ impl Explorer {
         } else { None };
         let counts = status_count(count, if multi {marked} else {0}, width, bytes.as_deref());
         let rename_issue = self.renaming.as_ref().and_then(|edit|edit.issue.as_ref()) == Some(&self.status);
-        let selection = if card || rename_issue { None } else if multi { bytes } else { self.selected.clone().and_then(|selected| {
+        // The inspector already shows the name. In a tight window keep
+        // transient feedback readable until the notice expires.
+        let duplicate = compact && self.show_inspector && !self.operation_review
+            && !multi && !self.status.trim().is_empty();
+        let selection = if card || rename_issue || duplicate { None } else if multi { bytes } else { self.selected.clone().and_then(|selected| {
             let folder = selected.parent()?.to_path_buf();
             let (listing, _) = self.folder_view(self.browser.active, &folder)?;
             crate::keys::entry_at(&listing, &selected).map(|entry| {
@@ -5117,6 +5121,14 @@ impl Render for Explorer {
             }))
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this,_: &keys::PaletteEnter,window,cx|this.palette_enter(window,cx)))
+            .on_action(cx.listener(|this, _: &keys::ShortcutHelp, window, cx| {
+                if !this.interface_modal() && this.focus_handle.is_focused(window) {
+                    this.open_settings(window, cx);
+                    if let Some(settings) = &mut this.settings { settings.page = 2; }
+                }
+            }))
+            .on_action(cx.listener(|this, _: &keys::NextSettingsPage, window, cx| this.change_settings_page(1,window,cx)))
+            .on_action(cx.listener(|this, _: &keys::PreviousSettingsPage, window, cx| this.change_settings_page(2,window,cx)))
             .on_action(cx.listener(|this,_: &keys::SettingsToggle,_,cx|this.settings_toggle(cx)))
             .on_action(cx.listener(|this,_: &keys::SettingsApply,_,cx|this.apply_settings(cx)))
             .on_drag_move::<TabDrag>(cx.listener(|this,event: &gpui::DragMoveEvent<TabDrag>,_,cx| {
@@ -5476,7 +5488,7 @@ const TOUR: &[(&str, &[(&str, &str)])] = &[
     ("ПОИСК И СВЕДЕНИЯ", &[
         ("Набор букв", "фильтр по имени в этой папке"),
         ("Ctrl+F", "поиск во вложенных папках"),
-        ("Ctrl+K", "команды · Ctrl+, → Клавиши — справка"),
+        ("Ctrl+K", "команды · F1 — список клавиш"),
         ("Ctrl+I", "сведения о файле и лента изменений папки"),
     ]),
 ];

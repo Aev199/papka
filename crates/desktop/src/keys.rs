@@ -10,7 +10,7 @@ use gpui::{px, actions, App, Context, Focusable, KeyBinding, ScrollStrategy, Win
 use crate::{Explorer, FolderView, GroupId};
 
 actions!(filemanager, [
-    PaletteEnter, SettingsToggle, SettingsApply, OpenPalette, OpenSettings, Back, Forward, Up, NewTab, CloseTab, NextTab, PrevTab, Split, Refresh, Stage, Find,
+    ShortcutHelp, NextSettingsPage, PreviousSettingsPage, PaletteEnter, SettingsToggle, SettingsApply, OpenPalette, OpenSettings, Back, Forward, Up, NewTab, CloseTab, NextTab, PrevTab, Split, Refresh, Stage, Find,
     AddressBar, RenameSelected, NewFolder, DismissOverlay, SelectNext, SelectPrev,
     SelectFirst, SelectLast, SelectPageDown, SelectPageUp, OpenSelected, ColumnLeft, ColumnRight, RecycleSelected, ToggleDeleteChoice, AcceptDeleteChoice,
     SplitRight, SplitDown, ClosePane, ExpandPane, RestorePane, BalancePanes, ReopenTab, PreviousPane, PaneLeft, PaneRight, PaneUp, PaneDown,
@@ -42,6 +42,9 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("down", SelectNext, Some("CommandPalette > Input")),
         KeyBinding::new("enter", PaletteEnter, Some("CommandPalette > Input")),
         KeyBinding::new("escape", DismissOverlay, Some("CommandPalette > Input")),
+        KeyBinding::new("f1", ShortcutHelp, Some(CONTEXT)),
+        KeyBinding::new("ctrl-tab", NextSettingsPage, Some("SettingsOverlay")),
+        KeyBinding::new("ctrl-shift-tab", PreviousSettingsPage, Some("SettingsOverlay")),
         KeyBinding::new("up", SelectPrev, Some("SettingsOverlay")),
         KeyBinding::new("down", SelectNext, Some("SettingsOverlay")),
         KeyBinding::new("space", SettingsToggle, Some("SettingsOverlay")),

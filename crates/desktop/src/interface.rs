@@ -130,7 +130,7 @@ impl Explorer {
             && self.bulk_rename_errors.is_empty()
     }
     pub(crate) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_palette_mode("Найти команду…", None, window, cx);
+        self.open_palette_mode("Команда или сочетание клавиш…", None, window, cx);
     }
     pub(crate) fn open_palette_mode(&mut self, placeholder: &'static str, folders: Option<crate::jump::Folders>, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_open_interface() || self.settings.is_some() {
@@ -406,6 +406,14 @@ impl Explorer {
         cx.notify();
         true
     }
+    pub(crate) fn change_settings_page(&mut self, delta: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(settings) = self.settings.as_mut().filter(|s| !s.saving) {
+            settings.page = (settings.page + delta) % 3;
+            window.focus(&settings.focus, cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn settings_move(&mut self, delta: isize, cx: &mut Context<Self>) {
         if let Some(s) = self.settings.as_mut().filter(|s| !s.saving && s.page == 0) {
             let at = SETTING_ORDER.iter().position(|&index| index == s.selected).unwrap_or(0);
@@ -467,11 +475,12 @@ impl Explorer {
                     let store = filemanager_core::workspace::WorkspaceStore::open(
                         filemanager_core::workspace::WorkspaceStore::default_path(),
                     )?;
-                    store.save_preferences(&prefs)?;
-                    store.set_value(theme::ACCENT_DARK_KEY, theme::ACCENT_SCHEMES[accent_dark].key)?;
-                    store.set_value(theme::ACCENT_LIGHT_KEY, theme::ACCENT_SCHEMES[accent_light].key)?;
-                    store.set_history_recording_enabled(history_recording)?;
-                    store.set_value(crate::kind_filter::CUSTOM_KEY, &encoded)?;
+                    store.save_preferences_with_values(&prefs, &[
+                        (theme::ACCENT_DARK_KEY, theme::ACCENT_SCHEMES[accent_dark].key),
+                        (theme::ACCENT_LIGHT_KEY, theme::ACCENT_SCHEMES[accent_light].key),
+                        ("history_recording", if history_recording { "1" } else { "0" }),
+                        (crate::kind_filter::CUSTOM_KEY, &encoded),
+                    ])?;
                     // Wait for any old observation off the UI thread. Merely
                     // detaching the watcher would leave inspector jobs writing.
                     *filemanager_core::guard::lock(&recording) = history_recording;
@@ -706,8 +715,8 @@ impl Explorer {
                     .children(settings.filters.iter().enumerate().map(|(index, (name, values))| {
                         div().flex().items_center().gap_2().py_1().flex_none()
                             .child(div().text_color(rgb(TEXT_DIM)).child((index + 1).to_string()))
-                            .child(div().w(px(155.)).flex_none().child(Input::new(name)))
-                            .child(div().flex_1().min_w_0().child(Input::new(values)))
+                            .child(div().w(px(155.)).flex_none().child(Input::new(name).readonly(settings.saving)))
+                            .child(div().flex_1().min_w_0().child(Input::new(values).readonly(settings.saving)))
                     }))
                     .child(div().px_2().pt_2().text_color(rgb(TEXT_MUTED))
                         .child("Выбор группы — кнопка фильтра внизу окна. Папки остаются видимыми. Изменённый фильтр нужно выбрать заново."));
@@ -719,11 +728,18 @@ impl Explorer {
                 };
                 body = section("СПИСОК И БЫСТРЫЙ ПРОСМОТР");
                 for (label, keys) in [
+                    ("Справка по клавишам", "F1"),
+                    ("Разделы настроек", "Ctrl+Tab / Ctrl+Shift+Tab"),
                     ("Команды и поиск по сочетанию", "Ctrl+K / Ctrl+Shift+P"),
                     ("Фильтр текущей папки", "Начните вводить имя"),
                     ("Искать введённое во вложенных папках", "Shift+Enter"),
                     ("На уровень выше из списка", "Backspace"),
                     ("Открыть выбранное", "Enter"),
+                    ("Войти в папку или выйти в колонках", "→ / ←"),
+                    ("Первая или последняя строка", "Home / End"),
+                    ("Страница списка или PDF", "PgUp / PgDn"),
+                    ("Начало или конец текста в поле", "Ctrl+Home / End"),
+                    ("Выделить до края текста", "Ctrl+Shift+Home / End"),
                     ("Просмотр, в том числе Markdown", "Пробел"),
                     ("Соседний файл в просмотре", "↑ / ↓"),
                     ("Выйти из просмотра или меню", "Esc"),

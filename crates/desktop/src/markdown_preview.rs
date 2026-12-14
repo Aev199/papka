@@ -82,7 +82,7 @@ fn append(node: &Node, text: &mut String, spans: &mut Vec<(std::ops::Range<usize
     match node {
         Node::Text(value) => text.push_str(&value.value),
         Node::InlineCode(value) => {
-            style.background_color = Some(rgb(HOVER).into());
+            style.background_color = Some(gpui::rgb_to_hsla(rgb(HOVER)));
             text.push_str(&value.value);
         }
         Node::Break(_) => text.push('\n'),
@@ -93,7 +93,7 @@ fn append(node: &Node, text: &mut String, spans: &mut Vec<(std::ops::Range<usize
             match node {
                 Node::Strong(_) => style.font_weight = Some(FontWeight::BOLD),
                 Node::Emphasis(_) => style.font_style = Some(FontStyle::Italic),
-                Node::Link(_) | Node::LinkReference(_) => style.color = Some(rgb(ACCENT).into()),
+                Node::Link(_) | Node::LinkReference(_) => style.color = Some(gpui::rgb_to_hsla(rgb(ACCENT))),
                 Node::Delete(_) => style.strikethrough = Some(Default::default()),
                 _ => {}
             }

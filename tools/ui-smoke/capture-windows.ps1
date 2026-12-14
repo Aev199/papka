@@ -1011,6 +1011,50 @@ else:
     }
     Send-Key '{F11}'
     Save-Frame '14-final' 4
+    # Exercise the new views in this disposable profile after the shared
+    # layout checks. Keep all fixtures outside the normal test folder.
+    if ($env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+        Send-Key '^,'
+        Save-Window '56-preferences'
+        Send-Key '^{TAB}'
+        Save-Window '57-extension-groups'
+        Send-Key '{ESC}'
+        Send-Key '{F1}'
+        Save-Window '58-shortcuts'
+        Send-Key '{ESC}'
+        $docDir = New-Item -ItemType Directory -Path (Join-Path $sample 'Markdown')
+        $docName = Join-Path $docDir.FullName 'README.md'
+        [IO.File]::WriteAllText($docName, @'
+# Проект ограждения
+
+**Редакция 3** · Проверить *перед выдачей*. Файл `section-02.dwg`.
+
+> Данные для проверки предпросмотра.
+
+- [x] Сверить отметки
+- [ ] Обновить ведомость
+
+| Разрез | Стадия |
+| --- | --- |
+| 1–1 | РД |
+| 2–2 | В работе |
+'@)
+        Send-Key '^l'
+        [Windows.Forms.Clipboard]::SetText($docDir.FullName)
+        Send-Key '^a'
+        Send-Key '^v'
+        Send-Key '{ENTER}'
+        Start-Sleep -Seconds 1
+        Send-Key '{HOME}'
+        $docSelection = @(Copy-Selection)
+        if ($docSelection.Count -ne 1 -or [IO.Path]::GetFileName($docSelection[0]) -ne 'README.md') {
+            throw 'Markdown fixture not selected'
+        }
+        Send-Key ' '
+        Save-Frame '59-markdown' 4
+        Send-Key '{ESC}'
+        Assert-Selection $docSelection 'Markdown close'
+    }
     if ($ProfileDirectory -eq 'Papka-Test' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
         Point-At 510 310
         Assert-Idle 'Four panes'
