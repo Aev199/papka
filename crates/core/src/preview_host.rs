@@ -35,9 +35,12 @@ pub struct PreviewProcess {
 }
 impl PreviewProcess {
     fn spawn(command: &mut Command) -> io::Result<Self> {
+        Self::spawn_output(command, Stdio::null())
+    }
+    fn spawn_output(command: &mut Command, output: Stdio) -> io::Result<Self> {
         command
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(output)
             .stderr(Stdio::null());
         #[cfg(windows)]
         {
@@ -238,10 +241,32 @@ pub fn isolated_thumbnail(exe: &Path, path: &Path, edge: u32) -> io::Result<Path
     Ok(target)
 }
 
+/// Pipe text to the parent without leaving a copy of the document on disk.
+pub fn pdf_text(exe: &Path, path: &Path, index: u32) -> Option<crate::pdf_text::Page> {
+    use std::io::Read;
+    let mut child = PreviewProcess::spawn_output(
+        Command::new(exe).arg("--preview-pdf-text").arg(path).arg(index.to_string()),
+        Stdio::piped(),
+    ).ok()?;
+    let pipe = child.child.as_mut()?.stdout.take()?;
+    let reader = std::thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.take(4 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    }).ok()?;
+    child.wait_until(Duration::from_secs(5)).ok()?;
+    serde_json::from_slice(&reader.join().ok()??).ok()
+}
+
 /// Called before GPUI startup; no ordinary file-open arguments are intercepted.
 pub fn helper_main(args: &[OsString]) -> Option<i32> {
     let flag = args.first()?.to_str()?;
     match flag {
+        "--preview-pdf-text" => {
+            let ok = args.len() == 3 && args[2].to_str().and_then(|s| s.parse().ok())
+                .and_then(|index| crate::pdf_text::helper(Path::new(&args[1]), index)).is_some();
+            Some(if ok { 0 } else { 1 })
+        }
         "--preview-thumbnail" => {
             let succeeded = if args.len() == 3 {
                 args[2]

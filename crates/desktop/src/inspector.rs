@@ -8,6 +8,7 @@ pub(crate) struct InspectorState {
     pub(crate) request: u64,
     pub(crate) loading: bool,
     pub(crate) dirty: bool,
+    pub(crate) selection: crate::preview_selection::Selection,
     pub(crate) preview: Option<(String, String)>,
     /// Shell thumbnail (PNG in the cache) for the selected file, if any.
     pub(crate) thumbnail: Option<PathBuf>,
@@ -28,6 +29,7 @@ impl InspectorState {
         self.dirty=false;
         self.request=self.request.wrapping_add(1);
         self.path=selected;
+        self.selection.clear();
         self.preview=None;self.thumbnail=None;
         self.thumbnail_ready=false;self.thumbnail_failed=false;
         self.history.clear();self.versions.clear();

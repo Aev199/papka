@@ -1,5 +1,6 @@
 //! Read-only GFM preview. Never resolve embedded resources or execute HTML.
 use crate::theme::*;
+use crate::preview_selection::Frame;
 use gpui::{div, prelude::*, px, Div, FontStyle, FontWeight, HighlightStyle, StyledText};
 use markdown::mdast::Node;
 use std::path::Path;
@@ -21,12 +22,12 @@ impl Document {
         Self { source, truncated, root }
     }
 
-    pub fn render(&self, raw: bool) -> Div {
+    pub fn render(&self, raw: bool, frame: &Frame) -> Div {
         let body = div().text_color(rgb(TEXT)).text_size(px(15.)).line_height(px(23.));
         if let Some(root) = self.root.as_ref().filter(|_| !raw) {
-            return body.flex().flex_col().gap_2().children(root.children().into_iter().flatten().map(block));
+            return body.flex().flex_col().gap_2().children(root.children().into_iter().flatten().map(|n| block(n, frame)));
         }
-        body.font_family("Consolas").text_size(px(14.)).child(self.source.clone())
+        body.font_family("Consolas").text_size(px(14.)).child(frame.plain(self.source.clone()))
     }
 }
 
@@ -34,17 +35,17 @@ fn children(node: &Node) -> impl Iterator<Item = &Node> {
     node.children().into_iter().flatten()
 }
 
-fn block(node: &Node) -> Div {
+fn block(node: &Node, frame: &Frame) -> Div {
     let row = div().flex_none().min_w_0();
     match node {
         Node::Heading(h) => {
             let size = match h.depth { 1 => 25., 2 => 21., 3 => 18., _ => 16. };
-            row.pt_2().font_weight(FontWeight::BOLD).text_size(px(size)).line_height(px(size + 8.)).child(inline(node))
+            row.pt_2().font_weight(FontWeight::BOLD).text_size(px(size)).line_height(px(size + 8.)).child(inline(node, frame))
         }
         Node::Code(code) => row.p_3().rounded_sm().bg(rgb(PANEL)).font_family("Consolas")
-            .text_size(px(14.)).child(code.value.clone()),
+            .text_size(px(14.)).child(frame.plain(code.value.clone())),
         Node::Blockquote(_) => row.pl_3().border_l_2().border_color(rgb(ACCENT)).text_color(rgb(TEXT_MUTED))
-            .flex().flex_col().children(children(node).map(block)),
+            .flex().flex_col().children(children(node).map(|n| block(n, frame))),
         Node::ThematicBreak(_) => row.h(px(1.)).bg(rgb(BORDER)),
         Node::List(list) => row.flex().flex_col().gap_1().children(list.children.iter().enumerate().map(|(i,item)| {
             let checked = match item { Node::ListItem(v) => v.checked, _ => None };
@@ -55,7 +56,7 @@ fn block(node: &Node) -> Div {
                 None => "•".to_owned(),
             };
             div().flex().items_start().gap_2().child(div().text_color(rgb(ACCENT)).child(marker))
-                .child(div().flex_1().min_w_0().flex().flex_col().children(children(item).map(block)))
+                .child(div().flex_1().min_w_0().flex().flex_col().children(children(item).map(|n| block(n, frame))))
         })),
         Node::Table(table) => {
             let width = table.children.iter().map(|r| children(r).count()).max().unwrap_or(1).max(1);
@@ -63,18 +64,18 @@ fn block(node: &Node) -> Div {
                 div().flex().flex_none().border_b_1().border_color(rgb(BORDER))
                     .when(index == 0, |r| r.bg(rgb(PANEL)).font_weight(FontWeight::SEMIBOLD))
                     .children(children(r).map(|cell| div().w(gpui::relative(1. / width as f32))
-                        .min_w_0().px_2().py_1().child(inline(cell))))
+                        .min_w_0().px_2().py_1().child(inline(cell, frame))))
             }))
         }
-        _ => row.child(inline(node)),
+        _ => row.child(inline(node, frame)),
     }
 }
 
-fn inline(node: &Node) -> StyledText {
+fn inline(node: &Node, frame: &Frame) -> StyledText {
     let mut text = String::new();
     let mut spans = Vec::new();
     append(node, &mut text, &mut spans, HighlightStyle::default());
-    StyledText::new(text).with_highlights(spans)
+    frame.styled(text, spans, '\n')
 }
 
 fn append(node: &Node, text: &mut String, spans: &mut Vec<(std::ops::Range<usize>, HighlightStyle)>, mut style: HighlightStyle) {

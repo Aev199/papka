@@ -27,6 +27,8 @@ pub(crate) enum QuickContent {
 pub(crate) struct QuickLook {
     pub(crate) path: PathBuf,
     pub(crate) content: QuickContent,
+    pub(crate) selection: crate::preview_selection::Selection,
+    pub(crate) pdf: crate::pdf_view::PdfView,
     pub(crate) markdown_raw: bool,
     pub(crate) sheet_scroll: gpui::ScrollHandle,
     /// Kept beneath the incoming body until its fade completes.
@@ -84,6 +86,7 @@ impl QuickLook {
     }
 
     fn closing(&self) -> bool { self.closing }
+    pub(crate) fn ready(&self) -> bool { !self.request_pending && !self.closing }
 
     pub(super) fn stage(&mut self,content:QuickContent) {
         if image_path(&content).is_some() {self.pending_content=Some(content);self.request_pending=true;}
@@ -95,11 +98,15 @@ impl QuickLook {
         if let QuickContent::Table(table) = &content {
             self.sheet_scroll.scroll_to_item(table.sheet);
         }
+        self.pdf.reset_page();
+        self.selection.clear();
         self.content=content;self.pending_content=None;self.request_pending=false;
         self.zoom=1.;self.pan=gpui::point(0.,0.);self.grab=None;
         self.transition=PreviewTransition::FadeIn(now);
     }
     fn begin_load(&mut self) -> u64 {
+        self.pdf.reset_page();
+        self.selection.clear();
         self.request_pending = true;
         self.pending_content = None;
         self.next_request()
@@ -110,7 +117,7 @@ impl QuickLook {
     pub(super) fn new(path: PathBuf, content: QuickContent) -> Self {
         let loading = matches!(&content, QuickContent::Loading);
         let transition = if loading { PreviewTransition::Stable } else { PreviewTransition::FadeIn(Instant::now()) };
-        Self { path, content, markdown_raw: false, sheet_scroll:Default::default(), previous: None, zoom: 1., pan: gpui::point(0., 0.), frame: gpui::Bounds::default(), grab: None,
+        Self { path, content, selection: Default::default(), pdf:Default::default(), markdown_raw: false, sheet_scroll:Default::default(), previous: None, zoom: 1., pan: gpui::point(0., 0.), frame: gpui::Bounds::default(), grab: None,
             request_id: NEXT_PREVIEW_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed), transition,
             request_pending: loading, shell:crate::layout_motion::Tween::default(), pending_content:None, closing:false,
             previous_pose:(1.,gpui::point(0.,0.)) }
@@ -291,6 +298,39 @@ impl Explorer {
         look.present(content,Instant::now());
     }
 
+    pub(crate) fn prepare_pdf_text(&mut self, cx:&mut Context<Self>) {
+        let Some(look)=self.quick_look.as_mut() else {return};
+        if look.closing || look.request_pending || !look.pdf.expanded || look.pdf.started {return}
+        let QuickContent::Pdf{page,..}=look.content else{return};
+        look.pdf.started=true;
+        let path=look.path.clone();
+        let id=look.request_id;
+        let task=cx.background_spawn(async move {
+            let exe=std::env::current_exe().ok()?;
+            filemanager_core::preview_host::pdf_text(&exe,&path,page).map(Arc::new)
+        });
+        cx.spawn(async move |weak,cx|{
+            let layer=task.await;
+            let _=weak.update(cx,|ui,cx|{
+                if let Some(look)=ui.quick_look.as_mut().filter(|l|l.request_id==id && !l.closing) {
+                    look.pdf.page=layer;
+                    look.pdf.finished=true;
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    pub(crate) fn expand_pdf(&mut self,path:&Path,cx:&mut Context<Self>) {
+        if self.quick_look_target()!=Some(path) {return;}
+        if self.quick_look.is_none() {self.show_quick_look(path.to_owned(),cx);}
+        if let Some(look)=self.quick_look.as_mut().filter(|l|l.path==path) {
+            look.pdf.expanded=!look.pdf.expanded;
+            look.pdf.release();
+            cx.notify();
+        }
+    }
+
     fn quick_look_target(&self) -> Option<&Path> {
         if self.search.active { return self.search.current_hit().map(|hit| hit.path.as_path()); }
         self.selected.as_deref()
@@ -386,6 +426,7 @@ impl Explorer {
 
     fn show_quick_look(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let request_id = if let Some(look) = self.quick_look.as_mut() {
+            if extension(&path)!="pdf" { look.pdf.expanded=false; }
             look.path = path.clone();
             look.closing = false;
             // Neither pose nor the visible crossfade changes until replacement is ready.

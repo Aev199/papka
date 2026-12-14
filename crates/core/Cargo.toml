@@ -6,6 +6,7 @@ license = "MIT"
 description = "Filesystem navigation, metadata-only activity history and safe operations"
 
 [dependencies]
+pdf-extract = "=0.12.1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 notify = "8"
 walkdir = "2"

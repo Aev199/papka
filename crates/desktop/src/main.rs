@@ -52,6 +52,8 @@ mod labels;
 mod jump;
 mod archives;
 mod markdown_preview;
+mod preview_selection;
+mod pdf_view;
 mod version_rules;
 mod thumbs;
 mod appearance;

@@ -130,7 +130,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("alt-5", LabelImportant, Some(CONTEXT)),
         KeyBinding::new("alt-0", LabelClear, Some(CONTEXT)),
         KeyBinding::new("ctrl-shift-c", CopyPath, Some(BROWSE)),
-        KeyBinding::new("ctrl-a", SelectAll, Some(CONTEXT)),
+        KeyBinding::new("ctrl-a", SelectAll, Some(BROWSE)),
         KeyBinding::new("shift-down", ExtendNext, Some(CONTEXT)),
         KeyBinding::new("shift-up", ExtendPrev, Some(CONTEXT)),
         KeyBinding::new("shift-left", ExtendLeft, Some(CONTEXT)),
@@ -1713,6 +1713,11 @@ impl Explorer {
     }
 
     pub(crate) fn key_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(look) = &mut self.quick_look {
+            if (look.pdf.expanded && look.pdf.all()) || look.selection.all() { cx.notify(); }
+            return;
+        }
+        self.inspector.selection.clear();
         if self.search.active {
             self.status = "В поиске можно выбрать один результат".into();
             cx.notify();
@@ -1728,7 +1733,18 @@ impl Explorer {
         cx.notify();
     }
 
-    pub(crate) fn key_clipboard_copy(&mut self, _: &ClipboardCopy, _: &mut Window, cx: &mut Context<Self>) { self.clipboard_put(false, cx); }
+    pub(crate) fn key_clipboard_copy(&mut self, _: &ClipboardCopy, _: &mut Window, cx: &mut Context<Self>) {
+        let text = if let Some(look) = &self.quick_look {
+            if look.pdf.expanded { look.pdf.selected() } else { look.selection.selected() }
+        } else if self.show_inspector && self.selected == self.inspector.path {
+            self.inspector.selection.selected()
+        } else { None };
+        if let Some(text) = text {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            return;
+        }
+        self.clipboard_put(false, cx);
+    }
     pub(crate) fn key_clipboard_cut(&mut self, _: &ClipboardCut, _: &mut Window, cx: &mut Context<Self>) { self.clipboard_put(true, cx); }
     pub(crate) fn key_clipboard_paste(&mut self, _: &ClipboardPaste, _: &mut Window, cx: &mut Context<Self>) { self.clipboard_paste(cx); }
 

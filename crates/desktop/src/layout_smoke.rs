@@ -534,6 +534,63 @@ fn check_search_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>) 
     assert_eq!(rect("shortcut-row"), end);
     send_key(win,cx,"escape");
     check(cx,"close shortcut help",1);
+    // Select backwards across formatted blocks, including multi-byte characters.
+    let raw = "# Начало\n\n**Конец**";
+    entity.update(cx, |ui,cx| {
+        let path = ui.search.hits[1].path.clone();
+        let doc = crate::markdown_preview::Document::parse(raw.into(), false);
+        ui.quick_look = Some(crate::quick_look::QuickLook::new(path,
+            crate::quick_look::QuickContent::Markdown(Arc::new(doc))));
+        cx.notify();
+    });
+    draw(win,cx);
+    let area = rect("selectable-text");
+    let start = area.origin + gpui::point(px(6.),px(26.));
+    let end = area.origin + gpui::point(px(200.),px(80.));
+    let button = MouseButton::Left;
+    win.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+        button, position:end, click_count:1, ..Default::default()
+    }),cx);
+    draw(win,cx);
+    win.dispatch_event(PlatformInput::MouseMove(gpui::MouseMoveEvent {
+        pressed_button:Some(button),position:start,..Default::default()
+    }),cx);
+    draw(win,cx);
+    win.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+        button,position:start,click_count:1,..Default::default()
+    }),cx);
+    draw(win,cx);
+    let selected = |cx:&App| entity.read(cx).quick_look.as_ref().unwrap().selection.selected();
+    assert_eq!(selected(cx).as_deref(),Some("Начало\nКонец"));
+    send_key(win,cx,"ctrl-c");
+    check(cx,"copy text",1);
+    press_at(win,cx,button,start);
+    assert_eq!(selected(cx),None);
+    send_key(win,cx,"ctrl-a");
+    assert_eq!(selected(cx).as_deref(),Some("Начало\nКонец"));
+    send_key(win,cx,"escape");
+    // The native expanded PDF owns Ctrl+A and discards text on page change.
+    entity.update(cx, |ui,cx| {
+        let path=ui.search.hits[1].path.clone();
+        let image=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/app/icon.png");
+        let mut look=crate::quick_look::QuickLook::new(path.clone(),
+            crate::quick_look::QuickContent::Pdf {image,page:0,pages:2});
+        look.pdf.page=Some(Arc::new(filemanager_core::pdf_text::Page{
+            text:"Лист".into(),aspect:1.,glyphs:vec![filemanager_core::pdf_text::Glyph{
+                rect:[0.1,0.2,0.3,0.25],start:0,end:"Лист".len()
+            }]
+        }));
+        look.pdf.started=true;
+        look.pdf.finished=true;
+        ui.quick_look=Some(look);
+        ui.expand_pdf(&path,cx);
+    });
+    draw(win,cx);
+    send_key(win,cx,"ctrl-a");
+    assert_eq!(entity.read(cx).quick_look.as_ref().unwrap().pdf.selected().as_deref(),Some("Лист"));
+    entity.update(cx,|ui,cx|ui.quick_look_page(1,cx));
+    assert!(entity.read(cx).quick_look.as_ref().unwrap().pdf.selected().is_none());
+    send_key(win,cx,"escape");
     // The preview follows the cursor, never a hidden folder selection.
     for (key,index) in [("space",1), ("down",2), ("up",1)] {
         send_key(win,cx,key);

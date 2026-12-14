@@ -1034,11 +1034,12 @@ impl Explorer {
         let name = browser::display_name(&path);
         // A picture or a page: the wheel enlarges it around the cursor, a
         // drag moves it, a double click switches between fitted and ×2.
-        let zoomed = |file: &std::path::PathBuf, pose:(f32,gpui::Point<f32>)| -> AnyElement {
+        let zoomed = |file: &std::path::PathBuf, pose:(f32,gpui::Point<f32>), layer:bool| -> AnyElement {
             let (zoom,pan)=pose;
             let weak = cx.weak_entity();
             div().id("quick-look-frame").relative().size_full().overflow_hidden()
                 .when(zoom > 1., |frame| frame.cursor_grab())
+                .when(layer && look.pdf.page.is_some(), |frame|frame.cursor_text())
                 .on_prepaint(move |bounds, _, cx| {
                     let weak = weak.clone();
                     cx.defer(move |cx| { let _ = weak.update(cx, |this, _| {
@@ -1057,6 +1058,13 @@ impl Explorer {
                 }))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| {
                     let Some(look) = this.quick_look.as_mut() else { return };
+                    look.grab=None;
+                    look.pdf.release();
+                    if event.click_count == 1 && !event.modifiers.alt &&
+                        look.pdf.pointer(look.frame, look.zoom, look.pan, event.position,true) {
+                        cx.notify();
+                        return;
+                    }
                     if event.click_count >= 2 {
                         look.zoom_at(if look.zoom > 1. { 0. } else { 2. }, event.position);
                     } else if look.zoom > 1. {
@@ -1065,35 +1073,45 @@ impl Explorer {
                     cx.notify();
                 }))
                 .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                    let Some(look) = this.quick_look.as_mut().filter(|look| look.grab.is_some()) else { return };
-                    if event.pressed_button != Some(MouseButton::Left) { look.grab = None; return; }
+                    let Some(look) = this.quick_look.as_mut() else { return };
+                    if event.pressed_button != Some(MouseButton::Left) { look.grab = None; look.pdf.release(); return; }
+                    if look.pdf.pointer(look.frame,look.zoom,look.pan,event.position,false) { cx.notify(); return; }
+                    if look.grab.is_none() {return;}
                     look.drag_to(event.position);
                     cx.notify();
                 }))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| {
-                    if let Some(look) = this.quick_look.as_mut() { look.grab = None; }
+                    if let Some(look) = this.quick_look.as_mut() { look.grab = None; look.pdf.release(); }
                 }))
                 .child(img(file.clone()).absolute().left(px(pan.x)).top(px(pan.y))
                     .w(gpui::relative(zoom)).h(gpui::relative(zoom)).object_fit(ObjectFit::Contain))
+                .when(layer, |frame|frame.child(look.pdf.overlay(zoom,pan)))
                 .into_any_element()
         };
-        let render_body = |content:&QuickContent,pose:(f32,gpui::Point<f32>)| -> AnyElement { match content {
+        let render_body = |content:&QuickContent,pose:(f32,gpui::Point<f32>)| -> AnyElement {
+            let current = look.ready() && std::ptr::eq(content, &look.content);
+            let selection = if current { look.selection.clone() } else { Default::default() };
+            let frame = selection.frame();
+            let rendered: AnyElement = match content {
             QuickContent::Loading => div().text_color(rgb(TEXT_DIM)).child("Загрузка…").into_any_element(),
-            QuickContent::Image(file) => zoomed(file,pose),
+            QuickContent::Image(file) => zoomed(file,pose,false),
             QuickContent::Markdown(doc) => div().id(SharedString::from(format!("markdown-{}-{}", path.display(), look.markdown_raw)))
-                .size_full().overflow_y_scroll().p_4().child(doc.render(look.markdown_raw)).into_any_element(),
+                .size_full().overflow_y_scroll().p_4().child(doc.render(look.markdown_raw, &frame)).into_any_element(),
             QuickContent::Text(text) => div().id("quick-look-text").size_full().overflow_y_scroll().p_3()
                 .font_family("Consolas").text_size(px(ui::SECONDARY_TEXT)).line_height(px(18.)).text_color(rgb(TEXT))
-                .child(text.clone()).into_any_element(),
+                .child(frame.plain(text.clone())).into_any_element(),
             QuickContent::Word(preview) => div().id("quick-look-word").size_full().overflow_y_scroll().p_4()
                 .text_size(px(ui::DIALOG_TITLE_TEXT)).line_height(px(23.)).text_color(rgb(TEXT))
-                .child(if preview.text.is_empty() { "В документе нет доступного текста".into() } else { preview.text.clone() })
+                .child(frame.plain(if preview.text.is_empty() { "В документе нет доступного текста".into() } else { preview.text.clone() }))
                 .into_any_element(),
             QuickContent::Message(message) => div().size_full().flex().items_center().justify_center().p_4()
                 .child(div().max_w(px(420.)).text_color(rgb(TEXT_MUTED)).child(message.clone())).into_any_element(),
-            QuickContent::Pdf { image, .. } => zoomed(image,pose),
-            QuickContent::Table(table) => Self::quick_table(table),
-        }
+            QuickContent::Pdf { image, .. } => zoomed(image,pose,current && look.pdf.expanded),
+            QuickContent::Table(table) => Self::quick_table(table, &frame),
+            };
+            if current && matches!(content, QuickContent::Markdown(_) | QuickContent::Text(_) | QuickContent::Word(_) | QuickContent::Table(_)) {
+                frame.wrap(rendered).into_any_element()
+            } else { rendered }
         };
         let body=div().relative().size_full()
             .when_some(look.previous.as_ref(),|body,previous|body.child(div().absolute().inset_0().opacity(1.-content_alpha).child(render_body(previous,look.previous_pose))))
@@ -1161,7 +1179,9 @@ impl Explorer {
         };
         // Reserve the PDF pager and its loading indicator before choosing
         // the secondary hint. Changing pages must never displace an arrow.
-        let full_hint = if look.zoomable() {
+        let pdf = matches!(look.content,QuickContent::Pdf{..});
+        let expanded = pdf && look.pdf.expanded;
+        let full_hint = if expanded { look.pdf.hint() } else if look.zoomable() {
             "Колесо — крупнее · двойной щелчок — ×2 · ↑ ↓ — соседние файлы · Пробел, Esc — закрыть"
         } else {
             "Пробел или Esc — закрыть · ↑ ↓ — соседние файлы"
@@ -1173,7 +1193,7 @@ impl Explorer {
             QuickContent::Table(table) if table.sheets.len()>1 => (true,table.cut),
             _ => (false,false),
         };
-        let hint = if compact_pdf { "Колесо — масштаб · ↑ ↓ — файлы · Esc — закрыть" }
+        let hint = if expanded { full_hint } else if compact_pdf { "Колесо — масштаб · ↑ ↓ — файлы · Esc — закрыть" }
             else if partial { "Показано начало листа" }
             else if sheets { "↑ ↓ — файлы · Esc — закрыть" }
             else { full_hint };
@@ -1183,7 +1203,8 @@ impl Explorer {
         #[cfg(all(test, target_os = "linux"))]
         let open_button = open_button.child(crate::layout_smoke::probe("quick-look-open"));
         let document = crate::quick_look::is_document(&path);
-        let card = div().id("quick-look").w(gpui::relative(0.8)).h(gpui::relative(0.85)).flex().flex_col()
+        let pdf_path=path.clone();
+        let card = div().id("quick-look").w(gpui::relative(if expanded {0.98}else{0.8})).h(gpui::relative(if expanded {0.98}else{0.85})).flex().flex_col()
             .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG))
             .on_mouse_down(MouseButton::Left, |_,_,cx| cx.stop_propagation())
             .child(div().h(px(40.)).flex_none().px_3().flex().items_center().gap_2().border_b_1().border_color(rgb(BORDER))
@@ -1192,11 +1213,14 @@ impl Explorer {
                     text_button("markdown-mode", if look.markdown_raw { "С оформлением" } else { "Исходный текст" }, ButtonKind::Ghost)
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(look) = this.quick_look.as_mut() {
+                                look.selection.clear();
                                 look.markdown_raw = !look.markdown_raw;
                                 cx.notify();
                             }
                         }))))
-                .when(document, |bar| bar.child(text_button("quick-look-preview", "Подробный предпросмотр", ButtonKind::Ghost)
+                .when(pdf, |bar| bar.child(text_button("pdf-expand", if expanded {"Свернуть"} else {"Расширить"}, ButtonKind::Ghost)
+                    .on_click(cx.listener(move |this,_,_,cx|this.expand_pdf(&pdf_path,cx)))))
+                .when(document, |bar| bar.child(text_button("quick-look-preview", if pdf {"В Windows"} else {"Подробный предпросмотр"}, ButtonKind::Ghost)
                     .on_click(cx.listener(move |this,_,_,cx| {
                         if this.take_current_preview(&preview,cx) { this.open_document_preview(preview.clone(),cx); }
                     }))))
@@ -1225,7 +1249,7 @@ impl Explorer {
 
     /// A table in the quick look: columns as wide as their text (within
     /// bounds), first row as a header, scrolled both ways.
-    fn quick_table(table: &filemanager_core::table::Table) -> AnyElement {
+    fn quick_table(table: &filemanager_core::table::Table, frame: &crate::preview_selection::Frame) -> AnyElement {
         if table.rows.is_empty() {
             return div().size_full().flex().items_center().justify_center()
                 .child(chrome_control("quick-empty-sheet").relative().text_color(rgb(TEXT_MUTED)).child("Лист пуст"))
@@ -1250,7 +1274,7 @@ impl Explorer {
             for (column, width) in widths.iter().enumerate() {
                 let cell = row.get(column).map(|cell| cell.replace('\n', " ")).unwrap_or_default();
                 line = line.child(div().w(px(*width)).flex_none().px_2().flex().items_center().truncate()
-                    .border_r_1().border_color(rgb(BORDER)).text_color(rgb(TEXT)).child(cell));
+                    .border_r_1().border_color(rgb(BORDER)).text_color(rgb(TEXT)).child(frame.styled(cell, Vec::new(), if column == 0 { '\n' } else { '\t' })));
             }
             grid = grid.child(line);
         }
@@ -2774,15 +2798,15 @@ impl Explorer {
         let tint = themed(tint);
         let mut row = div().id(SharedString::from(format!("row-{}", path.display())))
             .w_full().h(px(morph.as_ref().map_or(row_height(),|m|m.size.y))).pl(px(6.)).pr_2().flex().items_center().gap_2()
-            .border_l_2().border_color(rgb(if focused_pane && self.selected.as_ref() == Some(&path) { ACCENT } else if on_trail && !selected_bg { ACTIVE_PANE } else { bg.unwrap_or(base) }))
+            .border_l_2().border_color(rgb(if plate.is_none() && focused_pane && self.selected.as_ref() == Some(&path) { ACCENT } else if on_trail && !selected_bg { ACTIVE_PANE } else { bg.unwrap_or(base) }))
             .text_size(px(ui::BODY_TEXT)).text_color(rgb(text)).cursor_pointer()
             .when_some(bg, |this, bg| this.bg(rgb(bg)))
             .when(bg.is_none() && striped, |this| this.bg(rgb(STRIPE)))
             .when(bg.is_none(), |this| this.hover(|style| style.bg(rgb(HOVER))))
             .relative()
             .on_prepaint(track_landing(self.manual_drag.landings.clone(),side,folder.to_path_buf(),path.clone()))
-            .when_some(plate_part, |row, (top, height)| row.child(div().absolute().left_0().w_full()
-                .top(px(top * row_height())).h(px(height * row_height())).border_l_2().border_color(rgb(ACCENT)).bg(rgb(ACCENT_SOFT))))
+            .when_some(plate_part, |row, (top, height)| row.child(div().absolute().left(px(-2.)).right_0()
+                .top(px((top * row_height()).round())).h(px(((top + height) * row_height()).round() - (top * row_height()).round())).border_l_2().border_color(rgb(ACCENT)).bg(rgb(ACCENT_SOFT))))
             .children(item_overlays(self.motion.flash_of(&path),
                 is_dir.then(|| self.spring_fill(&crate::spring::SpringTarget::Folder(side, path.clone()))).flatten()))
             .when_some(self.manual_drag.strength(side,folder,&path), |item,(committed,strength)| {
@@ -3285,7 +3309,11 @@ impl Explorer {
                 if filemanager_core::preview_host::supports_document(&entry.path) {
                     let path = entry.path.clone();
                     panel = panel.child(text_button("document-preview-open", "Просмотреть документ", ButtonKind::Ghost)
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_document_preview(path.clone(), cx))));
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if path.extension().is_some_and(|e|e.eq_ignore_ascii_case("pdf")) {
+                                this.expand_pdf(&path,cx);
+                            } else {this.open_document_preview(path.clone(), cx);}
+                        })));
                 }
             }
             None if self.selected.is_some() => {
@@ -3380,13 +3408,15 @@ impl Explorer {
             let mut frame=div().relative().h(px(ui::INSPECTOR_TEXT_HEIGHT)).min_w_0().flex_none()
                 .rounded(px(ui::PANEL_RADIUS)).bg(rgb(SURFACE)).border_1().border_color(rgb(BORDER)).overflow_hidden();
             if let Some((_,description))=text {
-                frame=frame.child(div().id(SharedString::from(format!("preview-text:{}",entry.path.display())))
+                let selection = self.inspector.selection.frame();
+                let snippet = div().id(SharedString::from(format!("preview-text:{}",entry.path.display())))
                     .size_full().p_2().overflow_scrollbar().font_family("monospace").text_size(px(ui::SECONDARY_TEXT))
                     .text_color(rgb(TEXT))
                     .child(div().flex().flex_col().children(description.split('\n').enumerate().map(|(index,line)|
                         div().flex().items_start().gap_2().flex_none()
                             .child(div().w(px(28.)).flex_none().text_color(rgb(TEXT_DIM)).child((index+1).to_string()))
-                            .child(div().whitespace_nowrap().flex_none().child(if line.is_empty() {" ".to_owned()}else{line.to_owned()}))))));
+                            .child(div().whitespace_nowrap().flex_none().child(selection.plain(line.to_owned()))))));
+                frame = frame.child(selection.wrap(snippet));
             } else {
                 frame=frame.child(div().size_full().flex().items_center().justify_center()
                     .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child("Загрузка текста…"));
@@ -5060,6 +5090,7 @@ impl Render for Explorer {
         // including the first frame after Esc with motion disabled.
         self.follow_quick_look(cx);
         self.prepare_quick_look(window,cx);
+        self.prepare_pdf_text(cx);
         let preview_frame = if let Some(look) = self.quick_look.as_mut() {
             let (shell,content,loading,active,finished) = look.sample(std::time::Instant::now(),crate::theme::animations());
             if active { window.request_animation_frame(); }

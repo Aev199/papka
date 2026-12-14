@@ -10,6 +10,7 @@ pub mod archive;
 pub mod table;
 pub mod terminal;
 pub mod pdf;
+pub mod pdf_text;
 pub mod operations;
 pub mod bulk_rename;
 pub mod search;

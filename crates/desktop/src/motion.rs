@@ -119,6 +119,8 @@ pub(crate) struct Motion {
     pub(crate) tile_plate: crate::tile_selection::Selection,
     /// The selection sliding from row to row: pane, folder, from, to, start.
     plate: Option<(GroupId, PathBuf, f32, usize, Instant)>,
+    // Sample once before layout, including for rows built lazily by uniform_list.
+    plate_frame: f32,
 }
 
 pub(crate) const LIST_APPEAR: Duration = Duration::from_millis(140);
@@ -333,6 +335,7 @@ impl Motion {
         if !crate::theme::animations() || from == to || from.abs_diff(to) > 3 { self.plate = None; return; }
         // Repeated/reversed keys continue from the position actually drawn.
         let shown = self.plate_at(group, folder).map_or(from as f32, |(at, _)| at);
+        self.plate_frame = shown;
         self.plate = Some((group, folder.to_path_buf(), shown, to, Instant::now()));
     }
 
@@ -399,10 +402,19 @@ impl Motion {
     /// the row it goes to; None once it is there.
     pub(crate) fn plate_at(&self, group: GroupId, folder: &Path) -> Option<(f32, usize)> {
         if !crate::theme::animations() {return None;}
-        let (g, f, from, to, start) = self.plate.as_ref()?;
-        if *g != group || f != folder || start.elapsed() >= crate::motion_policy::diagnostic_span(PLATE) { return None; }
-        let t = ease_out(start.elapsed(), crate::motion_policy::diagnostic_span(PLATE));
-        Some((*from + (*to as f32 - *from) * t, *to))
+        let (g, f, _, to, _) = self.plate.as_ref()?;
+        (*g == group && f == folder).then_some((self.plate_frame, *to))
+    }
+
+    fn sample_plate(&mut self, now: Instant) {
+        let Some((_, _, from, to, start)) = self.plate.as_ref() else { return };
+        let span = crate::motion_policy::diagnostic_span(PLATE);
+        let elapsed = now.saturating_duration_since(*start);
+        if elapsed >= span {
+            self.plate = None;
+        } else {
+            self.plate_frame = *from + (*to as f32 - *from) * ease_out(elapsed, span);
+        }
     }
 
     /// Whether something is moving and the next frame must be drawn. Also
@@ -433,7 +445,7 @@ impl Motion {
         pictures.retain(|_, arrived| arrived.elapsed() < crate::motion_policy::diagnostic_span(PICTURE_IN) * 3);
         let pictures_coming = pictures.values().any(|arrived| arrived.elapsed() < crate::motion_policy::diagnostic_span(PICTURE_IN));
         drop(pictures);
-        if self.plate.as_ref().is_some_and(|plate| plate.4.elapsed() >= crate::motion_policy::diagnostic_span(PLATE)) { self.plate = None; }
+        self.sample_plate(Instant::now());
         let entering = self.entrances.values().any(|e|
             e.mode != 'c' && e.from < 1. && e.started.is_some_and(|at| at.elapsed() < crate::motion_policy::diagnostic_span(LIST_APPEAR)));
         let tile_moving=self.tile_plate.active(Instant::now(),true);
@@ -631,7 +643,11 @@ mod tests {
         let mut motion = Motion::default(); let g = GroupId(1); let f = Path::new("/a");
         motion.plate_moved(g, f, 2, 3);
         motion.plate.as_mut().unwrap().4 = Instant::now() - PLATE / 3;
+        motion.sample_plate(Instant::now());
         let shown = motion.plate_at(g, f).unwrap().0;
+        assert!(shown > 2. && shown < 3.);
+        motion.plate.as_mut().unwrap().4 = Instant::now() - PLATE * 2;
+        assert_eq!(motion.plate_at(g, f).unwrap().0, shown);
         motion.plate_moved(g, f, 3, 2);
         let reversed = motion.plate_at(g, f).unwrap().0;
         assert!((shown - reversed).abs() < 0.05);
