@@ -185,10 +185,10 @@ pub(crate) struct TabLine {
     drawn: Instant,
 }
 
-/// How long a picture takes to come in, and the selection to slide a row.
+/// How long a picture takes to come in.
 pub(crate) const PICTURE_IN: Duration = Duration::from_millis(160);
-// At 30 Hz a 100 ms cubic ease-out jumped 70% of the row in one frame.
-pub(crate) const PLATE: Duration = Duration::from_millis(150);
+// Keep the selection separate from picture and overlay timings.
+pub(crate) const PLATE: Duration = crate::motion_policy::ROW_SELECTION;
 /// Time constant of the tab line's glide.
 const LINE_TAU: f32 = 0.045;
 
@@ -443,7 +443,7 @@ impl Motion {
             self.plate = None;
         } else {
             let t = elapsed.as_secs_f32() / span.as_secs_f32();
-            let progress = if p.following { ease_out_fraction(t) } else { smoothstep(t) };
+            let progress = if p.following { ease_out_fraction(t) } else { crate::motion_policy::row_selection_progress(t) };
             p.at = p.from + (p.to as f32 - p.from) * progress;
             p.drawn = now;
         }
@@ -609,21 +609,24 @@ mod tests {
 
     #[test]
     fn adjacent_rows_move_continuously_at_video_frame_rate() {
-        for (from,to) in [(2,3),(3,2)] {
-            let mut motion = Motion::default();
-            let group = GroupId(1);
-            let folder = Path::new("/w");
-            motion.plate_moved(group,folder,from,to);
-            let start = motion.plate.as_ref().unwrap().started;
-            let mut last = from as f32;
-            for frame in 1..=5 {
-                motion.sample_plate(start + Duration::from_secs_f64(frame as f64 / 30.));
-                let at = motion.plate_at(group,folder).map_or(to as f32, |p| p.0);
-                assert!((at-last).abs() < 0.34);
-                assert!((at-last) * (to as f32-from as f32) >= 0.);
-                last = at;
+        for (from, to) in [(2, 3), (3, 2)] {
+            for phase_ms in [0, 8, 16, 24, 32] {
+                let mut motion = Motion::default();
+                let group = GroupId(1);
+                let folder = Path::new("/w");
+                let start = Instant::now();
+                motion.plate_moved_at(group, folder, from, to, start);
+                let mut last = from as f32;
+                for frame in 0..5 {
+                    let elapsed = Duration::from_millis(phase_ms) + Duration::from_secs_f64(frame as f64 / 30.);
+                    motion.sample_plate(start + elapsed);
+                    let at = motion.plate_at(group, folder).map_or(to as f32, |p| p.0);
+                    assert!((at - last).abs() < 0.34, "frame {frame}, phase {phase_ms}: {last} to {at}");
+                    assert!((at - last) * (to as f32 - from as f32) >= 0.);
+                    last = at;
+                }
+                assert_eq!(last, to as f32);
             }
-            assert_eq!(last,to as f32);
         }
     }
 

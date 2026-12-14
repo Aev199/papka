@@ -42,6 +42,23 @@ pub(crate) const PANE_OPEN_MS: u64 = 220;
 pub(crate) const PANE_CLOSE_MS: u64 = 140;
 pub(crate) const PREVIEW_FADE: Duration = Duration::from_millis(150);
 
+pub(crate) const ROW_SELECTION: Duration = Duration::from_millis(125);
+
+/// Ease into and out of near-linear travel so speeding up the selection
+/// cannot cause a one-frame jump on a 30 Hz display. Peak slope is only 1.25.
+pub(crate) fn row_selection_progress(t: f32) -> f32 {
+    const RAMP: f32 = 0.2;
+    let t = t.clamp(0., 1.);
+    if t < RAMP {
+        t * t / (2. * RAMP * (1. - RAMP))
+    } else if t > 1. - RAMP {
+        let left = 1. - t;
+        1. - left * left / (2. * RAMP * (1. - RAMP))
+    } else {
+        (t - RAMP / 2.) / (1. - RAMP)
+    }
+}
+
 /// Only Papka-Test may compare the two fixed review suggestions. Production
 /// and untraced test builds always use the shipping clocks. Keep this separate
 /// from diagnostic_span: other 100/220 ms timers must not be affected.
@@ -141,6 +158,29 @@ impl Spring {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_selection_is_faster_without_a_large_frame_step() {
+        let at = |ms: f32| row_selection_progress(ms / ROW_SELECTION.as_secs_f32() / 1000.);
+        assert_eq!(at(0.), 0.);
+        assert_eq!(at(125.), 1.);
+        assert!(at(100.) >= 0.875);
+        // Different event-to-frame phases at 30, 60 and 144 Hz.
+        for hz in [30., 60., 144.] {
+            let dt = 1000. / hz;
+            for phase in 0..32 {
+                let mut last = 0.;
+                let mut ms = phase as f32 * dt / 32.;
+                while ms < 125. + dt {
+                    let next = at(ms);
+                    assert!((0. ..=0.34).contains(&(next - last)));
+                    last = next;
+                    ms += dt;
+                }
+                assert_eq!(last, 1.);
+            }
+        }
+    }
 
     #[test]
     fn spring_retargets_with_continuous_position_and_velocity() {
