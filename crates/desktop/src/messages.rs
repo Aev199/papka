@@ -10,7 +10,7 @@ const PHRASES: &[(&str, &str)] = &[
     ("Pending notifications overflowed; history may be incomplete", "слишком много изменений сразу, часть истории могла не записаться"),
     ("History observation failed for", "не удалось записать историю для"),
     ("Filesystem notification failed", "ошибка уведомлений файловой системы"),
-    ("Too many visible directories to watch (maximum 32)", "открыто больше 32 папок, автообновление — только для первых"),
+    ("Too many visible directories to watch (maximum 32)", "до 32 папок одновременно. Чтобы обновить все, нажмите F5"),
     ("Filesystem watcher unavailable", "уведомления файловой системы недоступны"),
     ("Created file or folder changed since the action; undo refused", "Созданный файл или папка изменились после операции, отмена запрещена"),
     ("File changed since replace confirmation", "Файл изменился после проверки. Сравните версии заново и повторите передачу"),

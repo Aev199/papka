@@ -24,6 +24,10 @@ encoding_rs = "0.8"
 cfb = "0.15"
 quick-xml = "0.37"
 
+# Atomic same-volume moves without replacement for the Linux test desktop.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 # The Recycle Bin of Linux desktops; Windows uses the Shell (recycle_bin_windows).
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 trash = "5"

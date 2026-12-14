@@ -1,6 +1,6 @@
 //! Explicit file replacement. Old data is recycled, never overwritten.
 use crate::{
-    operations::{CopyControl, Plan, Receipt, UndoOutcome},
+    operations::{CopyControl, Plan, Receipt, UndoOutcome, safe_rename},
     recycle_bin::RecycleToken,
     undo_snapshot::Snapshot,
 };
@@ -129,8 +129,9 @@ pub(crate) fn execute(
         }))
     })();
     incoming.map_err(|error: io::Error| {
-        io::Error::new(
-            error.kind(),
+        // Even after cancellation, the old file is in the Recycle Bin.
+        // Show the recovery details instead of counting a clean cancellation.
+        io::Error::other(
             RecoveryError {
                 incoming: None,
                 old,
@@ -146,8 +147,8 @@ pub(crate) fn execute(
 
 /// Replacement where nothing can be recycled. The old file waits under a
 /// hidden name beside the target until the new one is in place and
-/// verified; if anything fails it comes back. Like Explorer's, such a
-/// replacement cannot be undone.
+/// verified. Restore it on failure only if that name is still free.
+/// Like Explorer's, such a replacement cannot be undone.
 fn replace_in_place(
     plan: &Plan,
     guard: &Guard,
@@ -157,39 +158,41 @@ fn replace_in_place(
 ) -> io::Result<Receipt> {
     let name = target.file_name().ok_or_else(|| io::Error::other("Missing replacement name"))?;
     let backup = target.with_file_name(format!(".papka-replacing-{}-{}", std::process::id(), name.to_string_lossy()));
-    if backup.exists() {
-        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("Временный файл {} уже есть", backup.display())));
-    }
     checkpoint("replace_setting_old_aside")?;
+    control.check()?;
     guard.target.verify(target)?;
-    std::fs::rename(target, &backup)?;
+    safe_rename(target, &backup)?;
     let incoming = (|| {
         checkpoint("replace_incoming")?;
-        guard.source.verify(&plan.source)?;
         control.check()?;
-        let incoming = plan.without_replacement().execute_with_checkpoint(control, checkpoint)?;
-        if plan.action == crate::operations::Action::Copy {
+        guard.source.verify(&plan.source)?;
+        plan.without_replacement().execute_with_copy_check(control, checkpoint, &|staged| {
             checkpoint("replace_verifying_copy")?;
             control.set_phase(crate::operations::TransferPhase::Verifying);
-            crate::copy_verification::verify(&plan.source, target, control)?;
-        }
-        Ok::<_, io::Error>(incoming)
+            crate::copy_verification::verify(&plan.source, staged, control)?;
+            guard.source.verify(&plan.source)
+        })
     })();
     match incoming {
         Ok(incoming) => {
-            // The new file is in place and checked; the old one goes. A
-            // backup that cannot be removed now only takes up space.
-            let _ = crate::path_utils::remove_permanently(&backup);
+            // Do not clean up a backup replaced by somebody else during the transfer.
+            if guard.target.republished(&backup).is_ok() {
+                let _ = crate::path_utils::remove_permanently(&backup);
+            }
             Ok(incoming.without_undo())
         }
         Err(error) => {
-            // Whatever reached the target is ours: the old file returns there.
-            if target.exists() { let _ = std::fs::remove_file(target); }
-            let place = match std::fs::rename(&backup, target) {
-                Ok(()) => "прежний файл на месте".to_string(),
-                Err(_) => format!("прежний файл сохранён как {}", backup.display()),
-            };
-            Err(io::Error::new(error.kind(), format!("Замена не выполнена ({place}): {error}")))
+            // A late writer or a partially completed cross-volume move may own
+            // the final name. Never unlink it, even when the user cancels.
+            let restore = guard.target.republished(&backup).and_then(|_| safe_rename(&backup, target));
+            match restore {
+                Ok(()) => Err(io::Error::new(error.kind(),
+                    format!("Замена не выполнена (прежний файл на месте): {error}"))),
+                Err(reason) => Err(io::Error::other(format!(
+                    "Не удалось вернуть прежний файл. Проверьте {} и {}. Причина: {reason}. Замена прервана: {error}",
+                    backup.display(), target.display()
+                ))),
+            }
         }
     }
 }
@@ -300,6 +303,79 @@ mod tests {
         assert!(error.to_string().contains("прежний файл на месте"));
         assert_eq!(fs::read(&target).unwrap(), b"old");
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn in_place_rollback_preserves_a_late_writer_and_reports_the_backup() {
+        for (action, stage) in [(Action::Copy, "replace_incoming"),
+                                (Action::Move, "replace_incoming"),
+                                (Action::Copy, "replace_verifying_copy")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let source = tmp.path().join("source");
+            let target = tmp.path().join("target");
+            fs::write(&source, b"incoming").unwrap();
+            fs::write(&target, b"old").unwrap();
+            let plan = Plan::prepare_replace(action, &source, &target).unwrap();
+            let guard = super::Guard::prepare(&source, &target).unwrap();
+            let control = CopyControl::default();
+            let error = super::replace_in_place(&plan, &guard, &target, &control, &|phase| {
+                if phase == stage {
+                    fs::write(&target, b"another writer")?;
+                    control.cancel();
+                }
+                Ok(())
+            }).unwrap_err();
+            assert_eq!(fs::read(&target).unwrap(), b"another writer", "{action:?} at {stage}");
+            assert_eq!(fs::read(&source).unwrap(), b"incoming");
+            let backup = tmp.path().join(format!(".papka-replacing-{}-target", std::process::id()));
+            assert_eq!(fs::read(&backup).unwrap(), b"old");
+            assert!(crate::path_utils::mentions(&error.to_string(), &backup));
+            // An ordinary cancellation is hidden by the transfer panel.
+            assert_ne!(error.kind(), io::ErrorKind::Interrupted);
+        }
+    }
+
+    #[test]
+    fn in_place_replacement_never_overwrites_a_late_backup_collision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("target");
+        let backup = tmp.path().join(format!(".papka-replacing-{}-target", std::process::id()));
+        fs::write(&source, b"incoming").unwrap();
+        fs::write(&target, b"old").unwrap();
+        let plan = Plan::prepare_replace(Action::Copy, &source, &target).unwrap();
+        let guard = super::Guard::prepare(&source, &target).unwrap();
+        let result = super::replace_in_place(&plan, &guard, &target, &CopyControl::default(), &|phase| {
+            if phase == "replace_setting_old_aside" { fs::write(&backup, b"another writer")?; }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&backup).unwrap(), b"another writer");
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(fs::read(&source).unwrap(), b"incoming");
+    }
+
+    #[test]
+    fn in_place_copy_is_not_public_until_verified_and_cancel_restores_old() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("target");
+        fs::write(&source, b"incoming").unwrap();
+        fs::write(&target, b"old").unwrap();
+        let plan = Plan::prepare_replace(Action::Copy, &source, &target).unwrap();
+        let guard = super::Guard::prepare(&source, &target).unwrap();
+        let control = CopyControl::default();
+        let error = super::replace_in_place(&plan, &guard, &target, &control, &|phase| {
+            if phase == "replace_verifying_copy" {
+                assert!(!target.exists(), "unverified data must remain private");
+                control.cancel();
+            }
+            Ok(())
+        }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(fs::read(&source).unwrap(), b"incoming");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
     }
 
     #[test]
@@ -515,6 +591,7 @@ mod tests {
         assert_eq!(fs::read(source).unwrap(), b"new");
         assert!(error.to_string().contains("Recycle Bin"));
         assert!(error.to_string().contains("Recycle identity:"));
+        assert_ne!(error.kind(), io::ErrorKind::Interrupted, "show recovery details even when cancelled");
         let identity = super::recovery(&error)
             .unwrap()
             .old

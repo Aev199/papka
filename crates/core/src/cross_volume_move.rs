@@ -76,7 +76,8 @@ pub(crate) fn execute(
     })();
     match complete {
         Ok(original) => Ok((copy, UndoState { original, restored: Mutex::new(None) })),
-        Err(error) => Err(io::Error::new(error.kind(), format!(
+        // A published copy requires attention even if the user cancelled.
+        Err(error) => Err(io::Error::other(format!(
             "Move did not complete: {error}. Published copy retained at {}; verify source {} manually. No automatic retry.",
             target.display(), plan.source.display()
         ))),
@@ -170,14 +171,15 @@ mod tests {
         fs::write(&source, b"original data").unwrap();
         let plan = Plan::prepare(Action::Move, &source, Some(&target)).unwrap();
         let control = CopyControl::default();
-        assert!(plan
+        let error = plan
             .execute_cross_volume(&control, &|phase| {
                 if phase == "move_recycling_source" {
                     control.cancel();
                 }
                 Ok(())
             })
-            .is_err());
+            .unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::Interrupted, "the published copy needs attention");
         assert_eq!(fs::read(source).unwrap(), b"original data");
         assert_eq!(fs::read(target).unwrap(), b"original data");
     }

@@ -1,7 +1,7 @@
 //! Thumbnails from the Windows Shell (the same ones Explorer shows): PDF,
 //! Office documents, videos and images, without our own decoders. Results
 //! are cached as PNG files keyed by path, size and modification time.
-//! Only file metadata and a small picture are stored, never contents.
+//! Quick Look shares this budget for rendered PDF pages, keyed by PNG bytes.
 
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 /// Maximum edge shared by thumbnail producers, isolated helpers and readers.
 pub const MAX_EDGE: u32 = 512;
+const CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub fn validate_bitmap(width: u32, height: u32, edge: u32) -> io::Result<usize> {
     if !(1..=MAX_EDGE).contains(&edge) || width == 0 || height == 0 || width > edge || height > edge {
@@ -40,21 +41,37 @@ pub fn validate_cached(path: &Path, edge: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Accept only Papka's thumbnail keys and its existing Quick Look page names.
+fn cache_file(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".png") else { return false };
+    let hash = if let Some(pdf) = stem.strip_prefix("pdf-") {
+        let Some((hash, page)) = pdf.split_once('-') else { return false };
+        if (page.len() > 1 && page.starts_with('0')) || page.starts_with('+') || page.parse::<u32>().is_err() {
+            return false;
+        }
+        hash
+    } else { stem };
+    hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Best effort: concurrent helpers may add entries and a Windows reader may
+/// still hold a file open. The next publication retries cleanup.
 pub(crate) fn prune_cache(cache: &Path, keep: &Path) -> io::Result<()> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(cache)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.len() != 20 || !name.ends_with(".png") || !name.as_bytes()[..16].iter().all(|b| b.is_ascii_hexdigit()) { continue; }
-        let meta = entry.metadata()?;
+        if !entry.file_name().to_str().is_some_and(cache_file) { continue; }
+        let meta = match entry.metadata() { // DirEntry::metadata does not follow symlinks
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue, // another helper pruned it
+            result => result?,
+        };
         if meta.is_file() { files.push((meta.modified().ok(), entry.path(), meta.len())); }
     }
     files.sort_by_key(|file| file.0);
     let mut count = files.len();
     let mut bytes: u64 = files.iter().map(|file| file.2).sum();
     for (_, path, size) in files {
-        if count <= 256 && bytes <= 64 * 1024 * 1024 { break; }
+        if count <= 256 && bytes <= CACHE_BYTES { break; }
         if path != keep && std::fs::remove_file(path).is_ok() { count -= 1; bytes = bytes.saturating_sub(size); }
     }
     Ok(())
@@ -62,6 +79,53 @@ pub(crate) fn prune_cache(cache: &Path, keep: &Path) -> io::Result<()> {
 
 pub fn cache_dir() -> PathBuf {
     crate::path_utils::app_data_dir().join("thumbnails")
+}
+
+/// The rendered page is already in memory. Key GPUI's asset by those bytes,
+/// not the source's timestamp: an older render must not overwrite a newer one.
+pub fn cache_pdf_page(page: u32, png: &[u8]) -> io::Result<PathBuf> {
+    store_pdf_page(&cache_dir(), page, png)
+}
+
+/// Check the actual bytes without allocating a second page-sized buffer.
+fn page_matches(path: &Path, png: &[u8]) -> io::Result<bool> {
+    use std::io::Read;
+    crate::folder_copy::reject_link(path)?;
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() != png.len() as u64 { return Ok(false); }
+    let mut bytes = [0; 16 * 1024];
+    for chunk in png.chunks(bytes.len()) {
+        file.read_exact(&mut bytes[..chunk.len()])?;
+        if &bytes[..chunk.len()] != chunk { return Ok(false); }
+    }
+    Ok(file.read(&mut [0])? == 0)
+}
+
+fn store_pdf_page(cache: &Path, page: u32, png: &[u8]) -> io::Result<PathBuf> {
+    use std::io::Write;
+    if png.is_empty() || png.len() as u64 > CACHE_BYTES {
+        return Err(io::Error::other("Размер изображения страницы вне пределов кэша"));
+    }
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    png.hash(&mut hash);
+    let target = cache.join(format!("pdf-{:016x}-{page}.png", hash.finish()));
+    let repair = match page_matches(&target, png) {
+        Ok(true) => return Ok(target),
+        Ok(false) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    std::fs::create_dir_all(cache)?;
+    // Never truncate a page that the image loader may still be reading.
+    let mut temporary = tempfile::NamedTempFile::new_in(cache)?;
+    temporary.write_all(png)?;
+    let saved = if repair { temporary.persist(&target) } else { temporary.persist_noclobber(&target) };
+    if let Err(error) = saved {
+        // A concurrent render may have won. Reuse only its complete output.
+        if !page_matches(&target, png).unwrap_or(false) { return Err(error.error); }
+    }
+    let _ = prune_cache(cache, &target);
+    Ok(target)
 }
 
 /// Cache file for `path` at its current size and modification time, so
@@ -205,6 +269,93 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_pdf_render_cannot_replace_changed_pixels_for_the_same_page() {
+        use image::ImageEncoder;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("pages");
+        let page = |shade: u8| {
+            let mut bytes = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut bytes)
+                .write_image(&[shade; 12], 2, 2, image::ColorType::Rgb8.into()).unwrap();
+            bytes
+        };
+        let (light, dark) = (page(255), page(0));
+        let before = store_pdf_page(&cache, 0, &light).unwrap();
+        let after = store_pdf_page(&cache, 0, &dark).unwrap();
+        assert_ne!(before, after);
+        let stamp = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        filetime::set_file_mtime(&before, stamp).unwrap();
+        assert_eq!(store_pdf_page(&cache, 0, &light).unwrap(), before);
+        assert_eq!(filetime::FileTime::from_last_modification_time(&std::fs::metadata(&before).unwrap()), stamp);
+        assert_eq!(std::fs::read(&after).unwrap(), dark);
+        std::fs::write(&before, vec![0; light.len()]).unwrap();
+        assert_eq!(store_pdf_page(&cache, 0, &light).unwrap(), before);
+        assert_eq!(std::fs::read(&before).unwrap(), light);
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 2);
+        assert!(store_pdf_page(&cache, 0, b"").is_err());
+        let legacy = cache.join("pdf-0000000000000000-4.png");
+        std::fs::File::create(&legacy).unwrap().set_len(CACHE_BYTES).unwrap();
+        let current = store_pdf_page(&cache, 4, &light).unwrap();
+        assert!(!legacy.exists());
+        assert_eq!(std::fs::read(current).unwrap(), light);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pdf_cache_neither_uses_nor_prunes_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let target = store_pdf_page(&cache, 0, b"pixels").unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::rename(&target, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &target).unwrap();
+        assert!(store_pdf_page(&cache, 0, b"pixels").is_err());
+        std::fs::File::create(&outside).unwrap().set_len(CACHE_BYTES + 1).unwrap();
+        prune_cache(&cache, &cache.join("other")).unwrap();
+        assert!(target.is_symlink());
+        assert_eq!(std::fs::metadata(outside).unwrap().len(), CACHE_BYTES + 1);
+    }
+
+    #[test]
+    fn concurrent_pdf_renders_reuse_one_complete_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let pixels = vec![42; 128 * 1024];
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let tasks: Vec<_> = (0..4).map(|_| scope.spawn(|| {
+                barrier.wait();
+                let page = store_pdf_page(dir.path(), 1, &pixels).unwrap();
+                assert_eq!(std::fs::read(page).unwrap(), pixels);
+            })).collect();
+            for task in tasks { task.join().unwrap(); }
+        });
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn pdf_pages_share_the_thumbnail_budget_but_lookalikes_are_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        for page in 0..256 {
+            std::fs::write(cache.join(format!("pdf-0123456789abcdef-{page}.png")), b"page").unwrap();
+        }
+        let keep = cache.join("0123456789abcdef.png");
+        std::fs::write(&keep, b"thumbnail").unwrap();
+        let unrelated = ["pdf-0123456789abcdef-001.png", "pdf-0123456789abcdef-x.png",
+            "pdf-0123456789abcdef-4294967296.png", "pdf-0123456789abcdef-+1.png",
+            "pdf-Эскиз-1.png", "pdf-0123456789abcdef-1.png.bak"];
+        for name in unrelated { std::fs::write(cache.join(name), b"leave").unwrap(); }
+        prune_cache(cache, &keep).unwrap();
+        assert_eq!(std::fs::read_dir(cache).unwrap().count() - unrelated.len(), 256);
+        assert!(keep.exists());
+        let big = cache.join("pdf-0000000000000000-42.png");
+        std::fs::File::create(&big).unwrap().set_len(64 * 1024 * 1024 + 1).unwrap();
+        prune_cache(cache, &keep).unwrap();
+        assert!(!big.exists());
+        for name in unrelated { assert_eq!(std::fs::read(cache.join(name)).unwrap(), b"leave"); }
+    }
 
     #[test]
     fn cache_eviction_limits_count_and_bytes_without_touching_other_files() {

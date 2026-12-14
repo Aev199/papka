@@ -112,6 +112,27 @@ pub(super) fn check_reopen_visit(win: &mut Window, cx: &mut App, entity: &Entity
         assert_eq!(entity.read(cx).selection(),[both[0].clone()]);
         assert!(both.iter().all(|path|std::fs::read_to_string(path).unwrap()=="fixture"));
     }
+
+    // Sorted views must not pin every visited listing after cache eviction.
+    entity.update(cx, |ui,_| {
+        let visible = ui.visible_directories().into_iter().collect();
+        let mut visits = Vec::new();
+        for n in 0..24 {
+            let (path, _) = drawings(root, &format!("cache-{n}"));
+            let request = ui.dirs.begin(&path, false).unwrap();
+            let listing = browser::scan_directory(&path, 100).unwrap();
+            assert_eq!(ui.dirs.finish(&path,request,Ok(listing),&visible),directories::Finished::Stored);
+            ui.listing_replaced(&path);
+            let (listing, _) = ui.folder_view(ui.active_side(), &path).unwrap();
+            visits.push((path, Arc::downgrade(&listing)));
+        }
+        assert!(ui.dirs.cache.contains_key(&folder), "the visible folder must survive");
+        assert!(!ui.dirs.cache.contains_key(&visits[0].0));
+        for (path, listing) in visits {
+            assert_eq!(listing.upgrade().is_some(), ui.dirs.cache.contains_key(&path),
+                "an evicted snapshot is still held by its sorted view");
+        }
+    });
 }
 
 // Use separate mouse down and up: a directory notification can land between
@@ -223,6 +244,8 @@ pub(super) fn check_partial_refresh(win:&mut Window,cx:&mut App,entity:&Entity<E
     draw(win,cx);
     for mode in ["ctrl-1","ctrl-2","ctrl-3"] {
         send_key(win,cx,mode);
+        assert_eq!(entity.read(cx).visible_directories().first(), Some(&folder),
+            "the watch budget must prioritize the current folder over its ancestors");
         for action in ["group","single","rename"] {
             let group = action=="group";
             let partial = browser::scan_directory(&folder,2).unwrap();

@@ -772,7 +772,7 @@ impl Explorer {
             quick_look: None,
             comparison: None,
             recent: workspaces.as_ref().and_then(|store| store.value(projects::RECENT).ok().flatten())
-                .map(|text| text.lines().map(PathBuf::from).collect()).unwrap_or_default(),
+                .map(|text| projects::recent_folders(text.lines().map(std::path::Path::new))).unwrap_or_default(),
             stays: jump::Stays::new(workspaces.as_ref().and_then(|store| store.value(projects::VISITS).ok().flatten())
                 .map(|text| filemanager_core::jump::Visits::parse(&text)).unwrap_or_default()),
             kinds: kind_filter::KindFilters::load(workspaces.as_ref().and_then(|store| store.value(kind_filter::CUSTOM_KEY).ok().flatten()).as_deref()),
@@ -2525,6 +2525,9 @@ impl Explorer {
                         this.unwatched_folders = unwatched;
                         cx.notify();
                     }
+                    if !changes.refresh_all && changes.paths.is_empty() && changes.directories.is_empty() {
+                        return true;
+                    }
                     if changes.refresh_all || !changes.paths.is_empty() { this.feed.dirty = true; }
                     if changes.refresh_all || this.selected.as_ref().is_some_and(|selected| {
                         changes.paths.iter().any(|path| selected == path || selected.starts_with(path))
@@ -2571,9 +2574,17 @@ impl Explorer {
     /// Only currently visible columns are requested. Directory enumeration
     /// runs on a background thread; re-rendering never re-reads the disk.
     fn visible_directories(&self) -> Vec<PathBuf> {
+        // Spend the bounded watch budget on each pane's current folder
+        // before distant ancestors in a deep column trail.
+        let groups = self.browser.leaves();
         let mut folders = Vec::new();
-        for id in self.browser.leaves() {
-            for folder in self.pane_columns(id) {
+        for &id in &groups {
+            let current = self.pane_path(id);
+            if !folders.contains(&current) { folders.push(current); }
+        }
+        for id in groups {
+            if !self.miller(id) { continue; }
+            for folder in self.pane_columns(id).into_iter().rev() {
                 if !folders.contains(&folder) { folders.push(folder); }
             }
         }
@@ -2581,6 +2592,11 @@ impl Explorer {
     }
 
     fn load_directory(&mut self, folder: PathBuf, force: bool, cx: &mut Context<Self>) {
+        // Render asks for cached rows every frame. Do not query the Windows
+        // drive type just to discover there is no read to schedule.
+        if !force && self.dirs.cache.contains_key(&folder) && !self.network.deferred_refresh.contains(&folder) {
+            return;
+        }
         let network = filemanager_core::path_utils::is_network_path(&folder);
         if network && self.network.listing_reads >= 3 && !self.dirs.is_loading(&folder) {
             if force { self.network.deferred_refresh.insert(folder); }
@@ -2611,7 +2627,7 @@ impl Explorer {
         let task = cx.background_spawn(async move {
             // A zip or 7z archive, or a folder in one, reads as a folder.
             match filemanager_core::archive::split(&task_path) {
-                Some((archive, inner)) => filemanager_core::archive::listing(&archive, &inner),
+                Some((archive, inner)) => filemanager_core::archive::listing(&archive, &inner).map(archives::for_display),
                 None => browser::scan_directory(&task_path, 100_000),
             }
         });
@@ -2662,14 +2678,16 @@ impl Explorer {
         let active = self.pane_path(self.active_side());
         let mut folders = self.visible_directories();
         folders.sort_by_key(|folder| folder != &active);
-        for folder in folders { self.load_directory(folder, false, cx); }
         // Forced invalidation on a hidden folder must not grow an unbounded
-        // backlog. Discard its old cached snapshot, then re-read on demand.
-        let visible: HashSet<_> = self.visible_directories().into_iter().collect();
-        let hidden: Vec<_> = self.network.deferred_refresh.iter().filter(|p| !visible.contains(*p)).cloned().collect();
-        for folder in hidden {
-            self.invalidate_hidden_directory(&folder,cx);
+        // backlog. Reuse this frame's paths only if there is work to retire.
+        if !self.network.deferred_refresh.is_empty() {
+            let visible: HashSet<_> = folders.iter().collect();
+            let hidden: Vec<_> = self.network.deferred_refresh.iter().filter(|p| !visible.contains(*p)).cloned().collect();
+            for folder in hidden {
+                self.invalidate_hidden_directory(&folder,cx);
+            }
         }
+        for folder in folders { self.load_directory(folder, false, cx); }
     }
 
     fn invalidate_hidden_directory(&mut self, folder: &std::path::Path, cx: &mut Context<Self>) {

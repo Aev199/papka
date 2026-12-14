@@ -685,7 +685,7 @@ impl Explorer {
 
     /// Keep visible rows stationary. A keyboard command supersedes a wheel
     /// or page glide even when its destination is already on screen.
-    fn glide_to_row(&self, side: GroupId, folder: &Path, handle: &gpui::UniformListScrollHandle, item: usize) -> bool {
+    fn glide_to_row(&mut self, side: GroupId, folder: &Path, handle: &gpui::UniformListScrollHandle, item: usize) -> bool {
         let key = format!("list-{}-{}", side.0, folder.display()).into();
         self.smooth.cancel(&key);
         if self.motion.rows.contains_key(&(side,folder.to_path_buf())) || self.motion.lists.contains_key(&(side,folder.to_path_buf())) { return false; }
@@ -696,6 +696,9 @@ impl Explorer {
         let offset = f32::from(base.offset().y);
         let (top, bottom) = (item as f32 * row, item as f32 * row + row);
         let target = if top < -offset { -top } else if bottom > -offset + view { -(bottom - view) } else { return true };
+        // GPUI will move the rows to reveal the new cursor. Moving the rail
+        // from the old row as well would make it jump backwards at the edge.
+        self.motion.cancel_plate();
         // Avoid traversing thousands of virtual rows on Home/End. GPUI
         // places the destination directly on the next layout pass.
         let distance = (target - offset).abs();
@@ -707,6 +710,10 @@ impl Explorer {
     /// Reconcile the active visit only. A late answer for a different
     /// directory must not select, clear or scroll anything.
     pub(crate) fn listing_replaced(&mut self, folder: &Path) {
+        // A sorted view pins its listing, indices and stack metadata. Release
+        // evicted folders in every pane, keeping the replaced folder's old
+        // view for selection reconciliation as long as it still has rows.
+        self.folder_views.retain(|(_, path), _| self.dirs.cache.contains_key(path));
         let rename = if self.motion.renamed.as_ref().is_some_and(|(from,_)| from.parent() == Some(folder)) {
             self.motion.renamed.take()
         } else { None };
@@ -887,7 +894,7 @@ impl Explorer {
             self.motion.tile_plate.cancel();
             match current.filter(|_| animate && !self.motion.rows.contains_key(&(side,folder.clone())) && !self.motion.lists.contains_key(&(side,folder.clone()))) {
                 Some(from) => self.motion.plate_moved(side, &folder, from, position),
-                None => self.motion.plate_moved(side, &folder, position, position),
+                None => self.motion.cancel_plate(),
             }
         }
         self.navigate_side(side, &folder, Some(path.clone()), cx);

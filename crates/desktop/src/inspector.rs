@@ -16,6 +16,7 @@ pub(crate) struct InspectorState {
     pub(crate) thumbnail_failed: bool,
     pub(crate) details_busy: bool,
     pub(crate) thumbnail_busy: bool,
+    thumbnail_owner: Arc<()>,
     pub(crate) history: Vec<Event>,
     /// Other files that are versions of the selected document, newest first.
     pub(crate) versions: Vec<filemanager_core::versions::Member>,
@@ -26,6 +27,10 @@ impl InspectorState {
     /// metadata worker must not invalidate another worker's current picture.
     pub(crate) fn refresh_selection(&mut self,selected:Option<PathBuf>)->bool {
         if self.path==selected && (!self.dirty || self.loading) {return false;}
+        // Cancel the old Shell helper, but keep the slot until it exits.
+        if Arc::weak_count(&self.thumbnail_owner) != 0 {
+            self.thumbnail_owner = Arc::new(());
+        }
         self.dirty=false;
         self.request=self.request.wrapping_add(1);
         self.path=selected;
@@ -48,6 +53,21 @@ impl InspectorState {
 #[cfg(test)]
 mod state_tests {
     use super::*;
+    #[test]
+    fn retiring_an_inspector_thumbnail_cancels_it_without_releasing_its_slot_early() {
+        let mut state = InspectorState::default();
+        let a = Some(PathBuf::from("a.pdf"));
+        state.refresh_selection(a.clone());
+        state.thumbnail_busy = true;
+        let worker = Arc::downgrade(&state.thumbnail_owner);
+        assert!(!state.refresh_selection(a.clone()));
+        assert_eq!(worker.strong_count(), 1);
+        state.refresh_selection(Some(PathBuf::from("b.txt")));
+        state.refresh_selection(a);
+        assert_eq!(worker.strong_count(), 0);
+        assert!(state.thumbnail_busy);
+    }
+
     #[test]
     fn retired_metadata_worker_keeps_current_thumbnail_and_generation(){
         let mut state=InspectorState::default();
@@ -88,10 +108,13 @@ impl Explorer {
         };
         let request = self.inspector.request;
         self.inspector.thumbnail_busy = true;
+        let worker = Arc::downgrade(&self.inspector.thumbnail_owner);
         let selected = path.clone();
         let task = cx.background_spawn(async move {
             std::env::current_exe().and_then(|exe| {
-                filemanager_core::preview_host::isolated_thumbnail(&exe, &path, 320)
+                filemanager_core::preview_host::isolated_thumbnail_while(
+                    &exe, &path, 320, || worker.strong_count() != 0,
+                )
             })
         });
         cx.spawn(async move |weak, cx| {

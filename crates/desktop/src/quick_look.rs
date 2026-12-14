@@ -3,7 +3,7 @@
 //! they are, drawings by the picture inside the DWG, text by its start,
 //! documents by the Windows thumbnail of their first page.
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use gpui::{AppContext, Context};
@@ -31,6 +31,9 @@ pub(crate) struct QuickLook {
     pub(crate) pdf: crate::pdf_view::PdfView,
     pub(crate) markdown_raw: bool,
     pub(crate) sheet_scroll: gpui::ScrollHandle,
+    /// Identity of the rendered body. A pending request changes the target
+    /// path, but must not reset the outgoing document's scroll position.
+    pub(crate) presentation: usize,
     /// Kept beneath the incoming body until its fade completes.
     pub(crate) previous: Option<QuickContent>,
     /// A picture or a page enlarged: 1 fits the window.
@@ -41,9 +44,9 @@ pub(crate) struct QuickLook {
     pub(crate) frame: gpui::Bounds<gpui::Pixels>,
     /// The pointer while the picture is dragged.
     pub(crate) grab: Option<gpui::Point<gpui::Pixels>>,
-    /// Unique across replaced previews so an older async load cannot win,
-    /// even when the same path is opened twice.
-    request_id: u64,
+    /// The only strong owner. Workers observe retirement on page change,
+    /// close, or drop; reopening the same path gets a different identity.
+    request: Arc<()>,
     transition: PreviewTransition,
     shell: crate::layout_motion::Tween,
     request_pending: bool,
@@ -53,7 +56,6 @@ pub(crate) struct QuickLook {
 }
 
 const PREVIEW_FADE: Duration = crate::motion_policy::PREVIEW_FADE;
-static NEXT_PREVIEW_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Clone, Copy)]
 enum PreviewTransition {
@@ -95,6 +97,7 @@ impl QuickLook {
     fn present(&mut self,content:QuickContent,now:Instant) {
         self.previous=if matches!(self.content,QuickContent::Loading){None}else{Some(self.content.clone())};
         self.previous_pose=(self.zoom,self.pan);
+        self.presentation = self.presentation.wrapping_add(1);
         if let QuickContent::Table(table) = &content {
             self.sheet_scroll.scroll_to_item(table.sheet);
         }
@@ -104,12 +107,12 @@ impl QuickLook {
         self.zoom=1.;self.pan=gpui::point(0.,0.);self.grab=None;
         self.transition=PreviewTransition::FadeIn(now);
     }
-    fn begin_load(&mut self) -> u64 {
+    fn begin_load(&mut self) {
         self.pdf.reset_page();
         self.selection.clear();
         self.request_pending = true;
         self.pending_content = None;
-        self.next_request()
+        self.next_request();
     }
 }
 
@@ -118,15 +121,18 @@ impl QuickLook {
         let loading = matches!(&content, QuickContent::Loading);
         let transition = if loading { PreviewTransition::Stable } else { PreviewTransition::FadeIn(Instant::now()) };
         Self { path, content, selection: Default::default(), pdf:Default::default(), markdown_raw: false, sheet_scroll:Default::default(), previous: None, zoom: 1., pan: gpui::point(0., 0.), frame: gpui::Bounds::default(), grab: None,
-            request_id: NEXT_PREVIEW_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed), transition,
+            request: Arc::new(()), transition,
             request_pending: loading, shell:crate::layout_motion::Tween::default(), pending_content:None, closing:false,
+            presentation: 0,
             previous_pose:(1.,gpui::point(0.,0.)) }
     }
 
-    fn next_request(&mut self) -> u64 {
-        let id = NEXT_PREVIEW_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.request_id = id;
-        id
+    fn next_request(&mut self) {
+        self.request = Arc::new(());
+    }
+
+    fn accepts(&self, request: &Weak<()>) -> bool {
+        !self.closing && request.ptr_eq(&Arc::downgrade(&self.request))
     }
 
     /// Enlarges by `factor` around `at` (window position); 1 fits again.
@@ -166,29 +172,24 @@ const TABLE_COLUMNS: usize = 30;
 const PDF_WIDTH: u32 = 1400;
 
 /// Page `page` of a PDF as a PNG file in the thumbnail cache.
-fn pdf_page(path: &Path, page: u32) -> QuickContent {
-    use std::hash::{Hash, Hasher};
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    path.hash(&mut hash);
-    std::fs::metadata(path).and_then(|meta| meta.modified()).ok().hash(&mut hash);
+fn pdf_page(path: &Path, page: u32, current: &dyn Fn() -> bool) -> QuickContent {
     match filemanager_core::pdf::render_page(path, page, PDF_WIDTH) {
+        _ if !current() => QuickContent::Loading, // retired during the native render
         Ok((pages, png)) => {
             let page = page.min(pages.saturating_sub(1));
-            let folder = filemanager_core::thumbnail::cache_dir();
-            let file = folder.join(format!("pdf-{:016x}-{page}.png", hash.finish()));
-            match std::fs::create_dir_all(&folder).and_then(|_| std::fs::write(&file, png)) {
-                Ok(()) => QuickContent::Pdf { image: file, page, pages },
+            match filemanager_core::thumbnail::cache_pdf_page(page, &png) {
+                Ok(image) => QuickContent::Pdf { image, page, pages },
                 Err(error) => QuickContent::Message(format!("Страницу не удалось сохранить: {error}")),
             }
         }
         // Without the Windows PDF engine: the first page from the thumbnail.
-        Err(_) => document_thumbnail(path),
+        Err(_) => document_thumbnail(path, current),
     }
 }
 
-fn document_thumbnail(path: &Path) -> QuickContent {
+fn document_thumbnail(path: &Path, current: &dyn Fn() -> bool) -> QuickContent {
     std::env::current_exe()
-        .and_then(|exe| filemanager_core::preview_host::isolated_thumbnail(&exe, path, filemanager_core::thumbnail::MAX_EDGE))
+        .and_then(|exe| filemanager_core::preview_host::isolated_thumbnail_while(&exe, path, filemanager_core::thumbnail::MAX_EDGE, current))
         .map(QuickContent::Image)
         .unwrap_or_else(|_| QuickContent::Message("Для этого файла Windows не дала картинку. «Подробный предпросмотр» откроет его целиком.".into()))
 }
@@ -226,7 +227,7 @@ fn read_text(path: &Path) -> Option<String> {
     (odd * 50 <= text.chars().count().max(1)).then_some(text)
 }
 
-fn load(path: &Path) -> QuickContent {
+fn load(path: &Path, current: &dyn Fn() -> bool) -> QuickContent {
     // This runs on the background executor. Do not pass an empty document
     // to a decoder or present an inaccessible folder as having zero items.
     let metadata = match std::fs::metadata(path) {
@@ -237,9 +238,13 @@ fn load(path: &Path) -> QuickContent {
             _ => "Не удалось прочитать сведения об объекте.",
         }.into()),
     };
+    if !current() { return QuickContent::Loading; }
     if metadata.is_dir() {
         let count = std::fs::read_dir(path).and_then(|mut rows|
-            rows.try_fold(0usize, |n, row| row.map(|_| n + 1)));
+            rows.try_fold(0usize, |n, row| {
+                if !current() { return Err(std::io::ErrorKind::Interrupted.into()); }
+                row.map(|_| n + 1)
+            }));
         return QuickContent::Message(match count {
             Ok(0) => "Папка пуста".into(),
             Ok(n) => format!("Элементов в папке — {n}"),
@@ -259,7 +264,7 @@ fn load(path: &Path) -> QuickContent {
         return table(path, 0);
     }
     if extension(path) == "pdf" {
-        return pdf_page(path, 0);
+        return pdf_page(path, 0, current);
     }
     if filemanager_core::word_text::supports(path) {
         return match filemanager_core::word_text::read(path) {
@@ -268,7 +273,7 @@ fn load(path: &Path) -> QuickContent {
         };
     }
     if is_document(path) || matches!(extension(path).as_str(), "tif" | "tiff" | "heic" | "psd" | "svg" | "mp4" | "mov" | "avi" | "mkv") {
-        return document_thumbnail(path);
+        return document_thumbnail(path, current);
     }
     match read_text(path) {
         Some(text) if crate::markdown_preview::supports(path) => {
@@ -304,15 +309,16 @@ impl Explorer {
         let QuickContent::Pdf{page,..}=look.content else{return};
         look.pdf.started=true;
         let path=look.path.clone();
-        let id=look.request_id;
+        let request=Arc::downgrade(&look.request);
+        let worker=request.clone();
         let task=cx.background_spawn(async move {
             let exe=std::env::current_exe().ok()?;
-            filemanager_core::preview_host::pdf_text(&exe,&path,page).map(Arc::new)
+            filemanager_core::preview_host::pdf_text_while(&exe,&path,page,|| worker.strong_count()!=0).map(Arc::new)
         });
         cx.spawn(async move |weak,cx|{
             let layer=task.await;
             let _=weak.update(cx,|ui,cx|{
-                if let Some(look)=ui.quick_look.as_mut().filter(|l|l.request_id==id && !l.closing) {
+                if let Some(look)=ui.quick_look.as_mut().filter(|l|l.accepts(&request)) {
                     look.pdf.page=layer;
                     look.pdf.finished=true;
                     cx.notify();
@@ -396,7 +402,7 @@ impl Explorer {
         let next = (page as i64 + delta).clamp(0, pages.saturating_sub(1) as i64) as u32;
         if next == page { return; }
         let path = look.path.clone();
-        self.reload_quick_look(path, move |path| pdf_page(path, next), cx);
+        self.reload_quick_look(path, move |path, current| pdf_page(path, next, current), cx);
     }
 
     /// A click on a sheet name under a table.
@@ -405,18 +411,23 @@ impl Explorer {
         let QuickContent::Table(book) = &look.content else { return; };
         if sheet == book.sheet || sheet >= book.sheets.len() { return; }
         let path = look.path.clone();
-        self.reload_quick_look(path, move |path| table(path, sheet), cx);
+        self.reload_quick_look(path, move |path, _| table(path, sheet), cx);
     }
 
     /// Loads other content for the shown file, keeping the old one meanwhile.
-    fn reload_quick_look(&mut self, path: PathBuf, load: impl FnOnce(&Path) -> QuickContent + Send + 'static, cx: &mut Context<Self>) {
-        let target = path.clone();
-        let request_id = self.quick_look.as_mut().expect("quick look exists").begin_load();
-        let task = cx.background_spawn(async move { load(&target) });
+    fn reload_quick_look(&mut self, path: PathBuf, load: impl FnOnce(&Path, &dyn Fn() -> bool) -> QuickContent + Send + 'static, cx: &mut Context<Self>) {
+        let Some(look) = self.quick_look.as_mut() else { return };
+        look.begin_load();
+        let request = Arc::downgrade(&look.request);
+        let worker = request.clone();
+        let task = cx.background_spawn(async move {
+            let current = || worker.strong_count() != 0;
+            current().then(|| load(&path, &current))
+        });
         cx.spawn(async move |this, cx| {
-            let content = task.await;
+            let Some(content) = task.await else { return };
             let _ = this.update(cx, |this, cx| {
-                if let Some(look) = this.quick_look.as_mut().filter(|look| look.path == path && look.request_id == request_id) {
+                if let Some(look) = this.quick_look.as_mut().filter(|look| look.accepts(&request)) {
                     look.stage(content);
                     cx.notify();
                 }
@@ -425,31 +436,21 @@ impl Explorer {
     }
 
     fn show_quick_look(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let request_id = if let Some(look) = self.quick_look.as_mut() {
+        // Keep the visible pose and crossfade until the replacement is ready.
+        if let Some(look) = self.quick_look.as_mut() {
             if extension(&path)!="pdf" { look.pdf.expanded=false; }
             look.path = path.clone();
             look.closing = false;
-            // Neither pose nor the visible crossfade changes until replacement is ready.
-            look.begin_load()
         } else {
             self.quick_look = Some(QuickLook::new(path.clone(), QuickContent::Loading));
-            self.quick_look.as_ref().unwrap().request_id
-        };
-        if is_picture(&path) {
-            self.quick_look.as_mut().unwrap().stage(QuickContent::Image(path));
-            cx.notify();return;
         }
-        let target = path.clone();
-        let task = cx.background_spawn(async move { load(&target) });
-        cx.spawn(async move |this, cx| {
-            let content = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some(look) = this.quick_look.as_mut().filter(|look| look.path == path && look.request_id == request_id) {
-                    look.stage(content);
-                    cx.notify();
-                }
-            });
-        }).detach();
+        if is_picture(&path) {
+            let look = self.quick_look.as_mut().unwrap();
+            look.begin_load();
+            look.stage(QuickContent::Image(path));
+        } else {
+            self.reload_quick_look(path, load, cx);
+        }
         cx.notify();
     }
 }
@@ -481,9 +482,30 @@ impl Explorer {
         assert_eq!(look.sample(mid,true).1,before);assert!(look.previous.is_some());
         look.closing=false;assert!(!look.sample(mid,true).4);
     }
+    #[test]
+    fn switching_a_b_a_retires_old_workers_even_for_the_same_path() {
+        let mut look = QuickLook::new("a.pdf".into(), QuickContent::Loading);
+        let first = Arc::downgrade(&look.request);
+        assert!(look.accepts(&first));
+        look.path = "b.txt".into();
+        look.begin_load();
+        let middle = Arc::downgrade(&look.request);
+        look.path = "a.pdf".into();
+        look.begin_load();
+        let latest = Arc::downgrade(&look.request);
+        assert!(!look.accepts(&first) && !look.accepts(&middle));
+        assert_eq!((first.strong_count(), middle.strong_count()), (0, 0));
+        assert!(look.accepts(&latest));
+        look.next_request(); // close
+        assert_eq!(latest.strong_count(), 0);
+        let last = Arc::downgrade(&look.request);
+        drop(look);
+        assert_eq!(last.strong_count(), 0);
+    }
+
     #[test]fn previous_content_survives_incoming_fade_and_request_ids_are_unique(){
         let mut a=QuickLook::new(PathBuf::from("a.txt"),QuickContent::Text("a".into()));
-        let b=QuickLook::new(PathBuf::from("a.txt"),QuickContent::Loading);assert_ne!(a.next_request(),b.request_id);
+        let b=QuickLook::new(PathBuf::from("a.txt"),QuickContent::Loading);assert!(!a.accepts(&Arc::downgrade(&b.request)));
         let now=Instant::now();a.previous=Some(QuickContent::Text("old".into()));a.transition=PreviewTransition::FadeIn(now);
         assert_eq!(a.sample(now,true).1,0.);assert!(a.previous.is_some());
         assert_eq!(a.sample(now+PREVIEW_FADE,true).1,1.);assert!(a.previous.is_none());

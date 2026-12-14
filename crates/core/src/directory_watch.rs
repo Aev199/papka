@@ -61,6 +61,8 @@ pub struct WatchChanges {
 #[derive(Clone, Default)]
 struct Configuration {
     directories: Vec<PathBuf>,
+    /// Visible columns outside the watch budget. Never submitted to the OS.
+    omitted: Arc<[PathBuf]>,
     journal: Option<Arc<Journal>>,
     generation: u64,
 }
@@ -100,16 +102,30 @@ impl DirectoryWatch {
             .iter()
             .map(|p| normalize_extended_path(p))
             .collect();
+        // The UI puts each pane's current directory before its ancestors.
+        // Keep those priorities when choosing the set, not when comparing it.
+        let mut omitted = Vec::new();
+        if directories.len() > MAX_DIRECTORIES {
+            let mut seen = HashSet::new();
+            directories.retain(|path| seen.insert(path.clone()));
+            if directories.len() > MAX_DIRECTORIES {
+                omitted = directories.split_off(MAX_DIRECTORIES);
+            }
+        }
         directories.sort();
         directories.dedup();
-        if directories.len() > MAX_DIRECTORIES {
-            directories.truncate(MAX_DIRECTORIES);
-            report_error(
-                &self.state,
-                "Too many visible directories to watch (maximum 32)".into(),
-            );
-        }
         let mut config = crate::guard::lock(&self.state.configuration);
+        // This runs on every render. The limit is not a lost notification:
+        // report it once without triggering a full rescan and another render.
+        if config.omitted.is_empty() && !omitted.is_empty() {
+            let mut changes = crate::guard::lock(&self.state.changes);
+            changes.error.get_or_insert_with(|| {
+                "Too many visible directories to watch (maximum 32)".into()
+            });
+        }
+        if config.omitted.as_ref() != omitted.as_slice() {
+            config.omitted = omitted.into();
+        }
         let same_journal = match (&config.journal, &journal) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
@@ -124,7 +140,9 @@ impl DirectoryWatch {
 
     /// Visible folders without notifications, for a quiet note in the UI.
     pub fn unwatched(&self) -> HashSet<PathBuf> {
-        crate::guard::lock(&self.state.unwatched).clone()
+        let mut paths = crate::guard::lock(&self.state.unwatched).clone();
+        paths.extend(crate::guard::lock(&self.state.configuration).omitted.iter().cloned());
+        paths
     }
 
     /// Takes pending dirty flags atomically; subsequent events accumulate in
@@ -339,8 +357,17 @@ fn poll(state: &State, config: &Configuration, polled: &mut HashMap<PathBuf, Opt
         if state.stop.load(Ordering::Acquire) {
             return;
         }
-        // An offline or locked share is simply tried again next time.
-        let Some(snapshot) = poll_snapshot(&root) else { continue };
+        // Keep the last baseline through an outage so edits made meanwhile
+        // still reach the journal. Invalidate once, not on every failed poll.
+        let Some(snapshot) = poll_snapshot(&root) else {
+            if crate::guard::lock(&state.unwatched).insert(root.clone()) && polled[&root].is_some() {
+                let mut changes = crate::guard::lock(&state.changes);
+                changes.ready.remove(&root);
+                changes.directories.insert(root);
+            }
+            continue;
+        };
+        let restored = crate::guard::lock(&state.unwatched).remove(&root);
         let previous = polled.insert(root.clone(), Some(snapshot)).flatten();
         let Some(previous) = previous else {
             // The registration is usable only after a successful baseline.
@@ -351,7 +378,9 @@ fn poll(state: &State, config: &Configuration, polled: &mut HashMap<PathBuf, Opt
             continue;
         };
         let changed = poll_changes(&previous, polled[&root].as_ref().unwrap());
-        if changed.is_empty() {
+        // An offline F5 can remove the displayed rows even when no metadata
+        // changed. Re-read exactly once when the share becomes available.
+        if changed.is_empty() && !restored {
             continue;
         }
         let mut observed = 0;
@@ -365,6 +394,7 @@ fn poll(state: &State, config: &Configuration, polled: &mut HashMap<PathBuf, Opt
         }
         let mut changes = crate::guard::lock(&state.changes);
         changes.history_revision = changes.history_revision.wrapping_add(observed);
+        if restored { changes.ready.insert(root.clone()); }
         changes.directories.insert(root.clone());
         for path in paths {
             if changes.paths.len() < MAX_PATHS {
@@ -378,6 +408,65 @@ fn poll(state: &State, config: &Configuration, polled: &mut HashMap<PathBuf, Opt
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deep_columns_do_not_keep_scheduling_full_rescans_on_render() {
+        // The desktop reconfigures on every render. Do not involve the OS:
+        // one refresh here would itself trigger another render.
+        let watch = DirectoryWatch { state: Arc::default() };
+        let mut trail: Vec<_> = (0..MAX_DIRECTORIES + 3)
+            .map(|n| PathBuf::from(format!("folder-{n:02}"))).collect();
+        trail.reverse(); // current folders before distant ancestors
+        watch.configure(trail.clone(), None);
+        watch.drain();
+        for _ in 0..3 {
+            watch.configure(trail.clone(), None);
+            let change = watch.drain();
+            assert!(!change.refresh_all && change.error.is_none());
+        }
+        let active = &trail[0];
+        let watched = crate::guard::lock(&watch.state.configuration).directories.clone();
+        assert_eq!(watched.len(), MAX_DIRECTORIES);
+        assert!(watched.contains(active));
+        assert_eq!(watch.unwatched(), trail[MAX_DIRECTORIES..].iter().cloned().collect());
+        watch.configure(vec![active.clone()], None);
+        assert!(watch.unwatched().is_empty());
+    }
+
+    #[test]
+    fn reconnect_refreshes_even_an_unchanged_listing_and_keeps_the_baseline() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("share");
+        let parked = temp.path().join("parked");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("original"), b"old").unwrap();
+        let watch = DirectoryWatch { state: Arc::default() };
+        let config = Configuration::default();
+        let mut polled = HashMap::from([(root.clone(), None)]);
+        poll(&watch.state, &config, &mut polled);
+        watch.drain();
+
+        for changed in [false, true] {
+            fs::rename(&root, &parked).unwrap();
+            poll(&watch.state, &config, &mut polled);
+            let offline = watch.unwatched().contains(&root);
+            let invalidated = watch.drain().directories.contains(&root);
+            poll(&watch.state, &config, &mut polled);
+            assert!(watch.drain().directories.is_empty(), "do not retry on every failed poll");
+            if changed { fs::write(parked.join("new"), b"new").unwrap(); }
+            fs::rename(&parked, &root).unwrap();
+            poll(&watch.state, &config, &mut polled);
+            let changes = watch.drain();
+            assert!(changes.directories.contains(&root), "a failed F5 may have removed the listing");
+            assert!(changes.ready.contains(&root));
+            assert!(offline && invalidated);
+            assert_eq!(changes.paths.contains(&root.join("new")), changed);
+            assert!(!changes.paths.contains(&root.join("original")));
+            assert!(!watch.unwatched().contains(&root));
+            poll(&watch.state, &config, &mut polled);
+            assert!(watch.drain().directories.is_empty());
+        }
+    }
+
     #[test]
     fn unavailable_share_becomes_ready_only_after_a_successful_baseline() {
         let temp = tempfile::tempdir().unwrap();

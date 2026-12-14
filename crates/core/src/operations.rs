@@ -64,7 +64,10 @@ impl CopyControl {
         self.set_total_bytes(total_bytes);
     }
     fn begin_batch(&self, total: usize) {
-        *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = TransferProgress { total, ..Default::default() };
+        let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        self.item_start.store(self.bytes_copied(), Ordering::Relaxed);
+        self.set_total_bytes(0);
+        *progress = TransferProgress { total, ..Default::default() };
     }
     fn begin_item(&self, plan: &Plan) {
         let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
@@ -77,7 +80,8 @@ impl CopyControl {
     /// How much of the batch is done, 0..=1: finished items plus the bytes
     /// of the current one. None before the batch starts.
     pub fn fraction(&self) -> Option<f64> {
-        let progress = self.progress();
+        // Read the item boundary and its byte counters together, without cloning paths.
+        let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         if progress.total == 0 { return None; }
         let total = self.total_bytes();
         let current = if total == 0 { 0.0 } else {
@@ -86,7 +90,10 @@ impl CopyControl {
         Some(((progress.processed as f64 + current) / progress.total as f64).min(1.0))
     }
     fn finish_item(&self) {
-        self.progress.lock().unwrap_or_else(|e| e.into_inner()).processed += 1;
+        let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        // Its bytes are now represented by the finished item, not the next one.
+        self.item_start.store(self.bytes_copied(), Ordering::Relaxed);
+        progress.processed += 1;
     }
     pub fn phase(&self) -> TransferPhase {
         match self.phase.load(Ordering::Relaxed) {
@@ -305,21 +312,26 @@ fn is_cross_volume_error(error: &io::Error) -> bool {
     cfg!(windows) && error.raw_os_error() == Some(17)
 }
 
-/// MoveFileW refuses to overwrite an existing file on Windows.
+/// Neither replace nor implicitly copy across drives. Unlike MoveFileW,
+/// MoveFileExW without COPY_ALLOWED leaves cross-volume files to our
+/// verified, cancellable transfer path.
 #[cfg(windows)]
 pub(crate) fn safe_rename(source: &Path, destination: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileW(source: *const u16, destination: *const u16) -> i32;
-    }
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let from = source.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>();
     let to = destination.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>();
-    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
         Err(io::Error::last_os_error())
     } else { Ok(()) }
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub(crate) fn safe_rename(source: &Path, destination: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    // If the filesystem lacks this primitive, fail rather than racing rename().
+    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE).map_err(Into::into)
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn safe_rename(_source: &Path, _destination: &Path) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "No-overwrite moves are implemented for Windows only"))
 }
@@ -476,6 +488,14 @@ impl Plan {
 
     pub(crate) fn execute_with_checkpoint(&self, control: &CopyControl,
         checkpoint: &dyn Fn(&str) -> io::Result<()>) -> io::Result<Receipt> {
+        self.execute_with_copy_check(control, checkpoint, &|_| Ok(()))
+    }
+
+    /// A replacement can verify the staged file before it takes the final
+    /// name. A failed check leaves only private staging data to discard.
+    pub(crate) fn execute_with_copy_check(&self, control: &CopyControl,
+        checkpoint: &dyn Fn(&str) -> io::Result<()>,
+        check_copy: &dyn Fn(&Path) -> io::Result<()>) -> io::Result<Receipt> {
         if let Some(guard) = &self.replacement {
             return crate::replacement::execute(self, guard, control, checkpoint);
         }
@@ -551,6 +571,7 @@ impl Plan {
                         return Err(io::Error::other("Source changed while copying; destination was not published"));
                     }
                     control.check()?;
+                    check_copy(&payload)?;
                     created_snapshot = crate::undo_snapshot::Snapshot::capture(&payload).ok();
                     control.check()?;
                     safe_rename(&payload, dest)?;
@@ -582,6 +603,7 @@ impl Plan {
                 staging.as_file_mut().sync_all()?;
                 staging.as_file().set_permissions(opened_meta.permissions())?;
                 control.check()?;
+                check_copy(staging.path())?;
                 created_snapshot = crate::undo_snapshot::Snapshot::capture(staging.path()).ok();
                 control.check()?;
                 staging.persist_noclobber(dest).map_err(|e| e.error)?;
@@ -592,7 +614,7 @@ impl Plan {
                 let dest = destination.as_ref().unwrap();
                 let own_name = self.action == Action::Rename && same_entry(&self.source, dest);
                 if occupied(dest)? && !own_name { return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Destination already exists")); }
-                // MoveFileW never replaces occupied destinations and rejects cross-volume moves.
+                // A no-replace rename cannot silently turn into copy and delete.
                 if let Err(error) = safe_rename(&self.source, dest) {
                     if self.action == Action::Move && is_cross_volume_error(&error) {
                         return self.execute_cross_volume(control, checkpoint);
@@ -890,9 +912,8 @@ impl DropZone {
         self.transfer_with_optional_journal(Action::Copy, target, control, Some(journal), true)
     }
 
-    /// Move staged items within one volume through the same durable audit
-    /// boundary as Copy. Windows MoveFileW refuses cross-volume moves and
-    /// occupied targets; never silently fall back to copy-then-delete.
+    /// Move staged items through the same audit boundary as Copy.
+    /// Only Windows ERROR_NOT_SAME_DEVICE triggers a verified transfer.
     pub fn move_to_audited(
         &mut self,
         target: &Path,
@@ -1147,6 +1168,34 @@ mod tests {
     }
 
     #[test]
+    fn finishing_an_item_never_counts_its_bytes_twice() {
+        let control = CopyControl::default();
+        control.begin_batch(2);
+        control.set_total_bytes(100);
+        control.add_copied_bytes(100);
+        assert_eq!(control.fraction(), Some(0.5));
+        control.finish_item();
+        assert_eq!(control.fraction(), Some(0.5));
+        control.begin_batch(2);
+        assert_eq!(control.fraction(), Some(0.0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "set PAPKA_TEST_OTHER_VOLUME to a temporary folder on a second drive"]
+    fn cross_drive_file_requires_verified_transfer() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir_in(std::env::var_os("PAPKA_TEST_OTHER_VOLUME").unwrap()).unwrap();
+        let source = first.path().join("source.txt");
+        let dest = second.path().join("dest.txt");
+        fs::write(&source, b"original").unwrap();
+        let error = safe_rename(&source, &dest).unwrap_err();
+        assert!(is_cross_volume_error(&error), "{error}");
+        assert_eq!(fs::read(source).unwrap(), b"original");
+        assert!(!dest.exists());
+    }
+
+    #[test]
     fn cross_volume_fallback_requires_windows_error_17() {
         assert_eq!(super::is_cross_volume_error(&io::Error::from_raw_os_error(17)), cfg!(windows));
         for code in [5, 18, 32, 80, 183] {
@@ -1188,7 +1237,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn copied_folder_undo_refuses_new_children() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
@@ -1363,7 +1412,7 @@ mod tests {
         assert_eq!(fs::read(&b).unwrap(), b"existing");
     }
     #[test]
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn move_and_undo() {
         let tmp = tempfile::tempdir().unwrap();
         let a = tmp.path().join("a");
@@ -1443,7 +1492,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn undo_refuses_target_modified_after_rename() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("first.txt");
@@ -1459,7 +1508,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn audited_undo_records_reversal_without_replaying_or_overwriting() {
         let temp = tempfile::tempdir().unwrap();
         let src = temp.path().join("old.txt");
@@ -1645,8 +1694,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
-    fn windows_move_never_replaces_destination_created_after_preflight() {
+    #[cfg(any(windows, target_os = "linux"))]
+    fn move_never_replaces_destination_created_after_preflight() {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("a.txt");
         let dst = tmp.path().join("b.txt");
@@ -1661,7 +1710,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn drop_zone_move_is_audited_and_one_item_can_be_undone() {
         let tmp = tempfile::tempdir().unwrap();
         let source_dir = tmp.path().join("source");

@@ -7,6 +7,7 @@ use crate::{
 use filemanager_core::interface::{CommandId, CommandSpec, Preferences, commands};
 use gpui::{ AnyElement, Context, Entity, Focusable, Window, div, prelude::*, px};
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::{ElementExt, InteractiveElementExt};
 use gpui_component::input::{Input, InputState};
 
 pub(crate) struct Palette {
@@ -67,6 +68,10 @@ fn toggle_flag(s: &mut Settings, index: usize) {
 
 pub(crate) struct Settings {
     pub page: usize,
+    scroll: [gpui::ScrollHandle; 3],
+    // The groups include variable-height notes and are not direct children
+    // of the viewport. Measure flags in content coordinates, not row counts.
+    flag_bounds: std::rc::Rc<[std::cell::Cell<(gpui::Pixels, gpui::Pixels)>; SETTING_FLAGS.len()]>,
     filters: Vec<(Entity<InputState>, Entity<InputState>)>,
     pub focus: gpui::FocusHandle,
     pub selected: usize,
@@ -89,6 +94,39 @@ pub(crate) struct Settings {
     pub animations: usize,
     pub saving: bool,
     pub error: Option<String>,
+}
+
+impl Settings {
+    fn reveal_flag(&self) {
+        let scroll = &self.scroll[0];
+        let (top, bottom) = self.flag_bounds[self.selected].get();
+        let height = scroll.bounds().size.height;
+        let y = (-scroll.offset().y).min(top).max(bottom - height);
+        scroll.set_offset(gpui::point(px(0.), -y.clamp(px(0.), scroll.max_offset().y)));
+    }
+}
+
+enum HelpScroll { Line(f32), Page(f32), Home, End }
+
+/// Only the read-only shortcuts page takes these commands. In the Filters
+/// page, Home, End and the arrows still belong to the text input.
+fn scroll_help<A>(scroll: &gpui::ScrollHandle, step: HelpScroll)
+    -> impl Fn(&A, &mut Window, &mut gpui::App) + use<A>
+{
+    let scroll = scroll.clone();
+    move |_, window, _| {
+        let line = px(ui::SETTINGS_ROW_HEIGHT);
+        let page = (scroll.bounds().size.height - line).max(line);
+        let limit = scroll.max_offset().y;
+        let y = match step {
+            HelpScroll::Line(d) => -scroll.offset().y + line * d,
+            HelpScroll::Page(d) => -scroll.offset().y + page * d,
+            HelpScroll::Home => px(0.),
+            HelpScroll::End => limit,
+        };
+        scroll.set_offset(gpui::point(px(0.), -y.clamp(px(0.), limit)));
+        window.refresh();
+    }
 }
 
 /// Move among available commands without wrapping or activating a disabled one.
@@ -119,6 +157,7 @@ mod palette_cursor_tests {
 impl Explorer {
     pub(crate) fn interface_modal(&self) -> bool {
         self.palette.is_some() || self.settings.is_some() || self.close_error.is_some() || self.confirm_recycle.is_some() || self.transfers.pending.is_some() || self.creating_folder || self.saving_workspace || self.project_to_delete.is_some() || self.tour.is_some() || self.comparison.is_some()
+            || self.about_open || self.updates.dialog || self.bulk_rename.is_some() || !self.bulk_rename_errors.is_empty()
     }
     fn can_open_interface(&self) -> bool {
         self.renaming.is_none()
@@ -127,6 +166,7 @@ impl Explorer {
             && self.project_to_delete.is_none()
             && self.confirm_recycle.is_none()
             && self.transfers.pending.is_none()
+            && !self.updates.dialog
             && self.bulk_rename.is_none()
             && self.bulk_rename_errors.is_empty()
     }
@@ -137,6 +177,7 @@ impl Explorer {
         if !self.can_open_interface() || self.settings.is_some() {
             return;
         }
+        self.about_open = false;
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         cx.subscribe_in(
             &input,
@@ -349,6 +390,7 @@ impl Explorer {
         if !self.can_open_interface() || self.palette.is_some() || self.settings.is_some() {
             return;
         }
+        self.about_open = false;
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let filters = (0..crate::kind_filter::GROUP_COUNT).map(|index| {
@@ -362,6 +404,8 @@ impl Explorer {
         self.settings = Some(Settings {
             filters,
             page: 0,
+            scroll: Default::default(),
+            flag_bounds: Default::default(),
             focus,
             selected: 0,
             draft: Preferences {
@@ -395,7 +439,8 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.interface_modal() {
+        // Other modal windows have their own dismissal and focus restoration.
+        if self.settings.is_none() && self.palette.is_none() {
             return false;
         }
         if self.settings.as_ref().is_some_and(|s| s.saving) {
@@ -419,11 +464,13 @@ impl Explorer {
         if let Some(s) = self.settings.as_mut().filter(|s| !s.saving && s.page == 0) {
             let at = SETTING_ORDER.iter().position(|&index| index == s.selected).unwrap_or(0);
             s.selected = SETTING_ORDER[at.saturating_add_signed(delta).min(SETTING_ORDER.len() - 1)];
+            s.reveal_flag();
             cx.notify();
         }
     }
     pub(crate) fn settings_toggle(&mut self, cx: &mut Context<Self>) {
         if let Some(s) = self.settings.as_mut().filter(|s| !s.saving && s.page == 0) {
+            s.reveal_flag();
             let index = s.selected;
             toggle_flag(s, index);
             cx.notify();
@@ -612,8 +659,16 @@ impl Explorer {
             // A check box row; arrows walk them, Space toggles.
             let check = |index: usize, cx: &mut Context<Self>| {
                 let on = flag_value(settings, index);
-                div().id(("preference", index)).relative().h(px(ui::SETTINGS_ROW_HEIGHT)).px_2().rounded(px(ui::CONTROL_RADIUS)).cursor_pointer()
-                    .flex().items_center().gap_2()
+                let bounds = settings.flag_bounds.clone();
+                let scroll = settings.scroll[0].clone();
+                let row = div().id(("preference", index)).relative().h(px(ui::SETTINGS_ROW_HEIGHT)).px_2().rounded(px(ui::CONTROL_RADIUS)).cursor_pointer()
+                    .flex().items_center().gap_2();
+                #[cfg(all(test, target_os = "linux"))]
+                let row = row.when(index == settings.selected, |row| row.child(crate::layout_smoke::probe("setting-focus")));
+                row.on_prepaint(move |rect, _, _| {
+                    let origin = scroll.bounds().top() + scroll.offset().y;
+                    bounds[index].set((rect.top() - origin, rect.bottom() - origin));
+                })
                     .when(index == settings.selected, |row| row.bg(rgb(ACCENT_SOFT)).child(crate::view::focus_mark()))
                     .when(index != settings.selected, |row| row.hover(|row| row.bg(rgb(HOVER))))
                     .child(div().size(px(ui::CHECKBOX_SIZE)).flex_none().rounded_sm().flex().items_center().justify_center()
@@ -770,6 +825,7 @@ impl Explorer {
                     body = body.child(row(command.label, command.shortcut));
                 }
             }
+            let scroll = &settings.scroll[settings.page];
             let tabs = ["Общие", "Фильтры", "Клавиши"].into_iter().enumerate().map(|(page, title)| {
                 crate::view::choice_chip(("settings-tab", page), title, settings.page == page)
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -784,11 +840,15 @@ impl Explorer {
                 .child(div().flex().items_center().gap_2().flex_none()
                     .child(div().flex_1().text_size(px(ui::DIALOG_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).child("Настройки"))
                     .children(tabs))
-                .child(div().flex_1().min_h_0().overflow_y_scrollbar().id(("settings-options", settings.page)).pr(px(12.)).child(body.flex_none()))
+                .child(div().id(("settings-options", settings.page)).relative().flex_1().min_h_0()
+                    .child(div().id("settings-viewport").size_full().flex().flex_col()
+                        .overflow_y_scroll().track_scroll(scroll).lock_scroll_axis()
+                        .pr(px(12.)).child(body.flex_none()))
+                    .vertical_scrollbar(scroll))
                 .when_some(settings.error.clone(), |body, error| body.child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER)).child(error)))
                 .child(div().flex().flex_none().items_center().gap_2()
                     .child(div().flex_1().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
-                        .child(match settings.page { 1 => "Фильтры применяются после сохранения", 2 => "Esc — закрыть без сохранения", _ => "↑ ↓ выбор · Пробел переключить" }))
+                        .child(match settings.page { 1 => "Фильтры применяются после сохранения", 2 => "↑ ↓ · PgUp/PgDn · Home/End · Esc закрыть", _ => "↑ ↓ выбор · Пробел переключить" }))
                     .child(crate::view::text_button("cancel-settings", "Отмена", crate::view::ButtonKind::Ghost)
                         .on_click(cx.listener(|this, _, window, cx| { this.dismiss_interface(window, cx); })))
                     .child(crate::view::text_button("apply-settings", if settings.saving { "Сохранение…" } else { "Сохранить" },
@@ -798,19 +858,24 @@ impl Explorer {
             return None;
         };
         Some(
-            div()
-                .id("interface-overlay").occlude()
-                .on_mouse_move(|_, _, cx| cx.stop_propagation())
+            crate::popup_motion::backdrop("interface-overlay")
                 .key_context(if palette.is_some() {
                     "CommandPalette"
                 } else {
                     "SettingsOverlay"
                 })
                 .when_some(settings, |overlay, s| {
-                    overlay.track_focus(&s.focus)
+                    overlay.track_focus(&s.focus).when(s.page == 2 && !s.saving, |overlay| {
+                        use crate::keys::*;
+                        let scroll = &s.scroll[2];
+                        overlay.on_action(scroll_help::<SelectPrev>(scroll, HelpScroll::Line(-1.)))
+                            .on_action(scroll_help::<SelectNext>(scroll, HelpScroll::Line(1.)))
+                            .on_action(scroll_help::<SelectPageUp>(scroll, HelpScroll::Page(-1.)))
+                            .on_action(scroll_help::<SelectPageDown>(scroll, HelpScroll::Page(1.)))
+                            .on_action(scroll_help::<SelectFirst>(scroll, HelpScroll::Home))
+                            .on_action(scroll_help::<SelectLast>(scroll, HelpScroll::End))
+                    })
                 })
-                .absolute()
-                .inset_0()
                 .flex()
                 .items_start()
                 .justify_center()

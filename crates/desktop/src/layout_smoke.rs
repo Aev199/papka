@@ -30,7 +30,7 @@ pub(crate) fn button_probe(button: gpui::Stateful<gpui::Div>, id: &gpui::Element
     if let gpui::ElementId::Name(name) = id {
         for key in ["empty-action","dialog-cancel","dialog-confirm","card-add","card-cancel","card-save","transfer-copy-errors","transfer-retry","conflict-keep","conflict-replace","conflict-cancel","comparison-left","comparison-right",
                     "comparison-cancel","comparison-overwrite","comparison-close","comparison-again","bulk-apply","bulk-cancel",
-                    "group-stage","group-recycle","group-rename"] {
+                    "group-stage","group-recycle","group-rename","cancel-settings"] {
             if name.as_ref() == key { return button.child(probe(key)); }
         }
     }
@@ -131,6 +131,24 @@ fn check_short_filter(win:&mut Window, cx:&mut App, entity:&Entity<Explorer>, li
 fn check_status(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, width: usize, light: bool) {
     draw(win,cx);
     assert_eq!(rect("status-bar").size.width, px(width as f32));
+    // With the name already in the inspector, a compact bar lends its
+    // single-selection slot to the notice. Closing the inspector restores
+    // the name without shifting any filter, transfer or command controls.
+    if width < 850 {
+        let ui = entity.read(cx);
+        assert!(ui.show_inspector && !ui.operation_review && !ui.status.is_empty());
+        assert_eq!(ui.selection().len(),1);
+        assert!(!RECTS.with_borrow(|r|r.contains_key("status-selection")));
+        let notice = rect("status-message");
+        assert!(notice.size.width > px(0.));
+        let pinned = ["quick-filter-chip","kind-filter","kind-filter-clear","label-filter-clear",
+            "status-count","transfer-status","pause-copy","cancel-copy","bar-new-folder","bar-manual-order"];
+        let with_inspector = pinned.map(rect);
+        entity.update(cx,|ui,cx| { ui.show_inspector=false; cx.notify(); });
+        draw(win,cx);
+        assert_eq!(pinned.map(rect),with_inspector);
+        assert_eq!(rect("status-selection").left(),notice.left());
+    }
     let controls = ["quick-filter-chip", "kind-filter", "kind-filter-clear", "label-filter-clear",
         "status-count", "status-selection", "transfer-status", "pause-copy", "cancel-copy",
         "bar-new-folder", "bar-manual-order"];
@@ -171,7 +189,12 @@ fn check_status(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, width
     assert!(before.last().unwrap().right() <= rect("status-bar").right());
     println!("D {width} light={light} quick={:?} count={:?} selected={:?} cancel={:?}",
         before[0].size.width, before[4].size.width, before[5].size.width, before[8].origin.x);
-    entity.update(cx, |ui,cx| { ui.status.clear(); ui.transfers.fraction = Some(1.); cx.notify(); });
+    entity.update(cx, |ui,cx| {
+        ui.status.clear();
+        ui.show_inspector = true;
+        ui.transfers.fraction = Some(1.);
+        cx.notify();
+    });
     draw(win,cx);
     assert_eq!(before, controls.map(rect), "a notification moved a control");
     visual::check_status_divider(width);
@@ -476,6 +499,22 @@ fn send_key(win: &mut Window, cx: &mut App, key: &str) {
     draw(win,cx);
 }
 
+fn drag_preview_text(win: &mut Window, cx: &mut App, from: gpui::Point<Pixels>, to: gpui::Point<Pixels>) {
+    let button = MouseButton::Left;
+    win.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+        button, position:from, click_count:1, ..Default::default()
+    }),cx);
+    draw(win,cx);
+    win.dispatch_event(PlatformInput::MouseMove(gpui::MouseMoveEvent {
+        pressed_button:Some(button),position:to,..Default::default()
+    }),cx);
+    draw(win,cx);
+    win.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+        button,position:to,click_count:1,..Default::default()
+    }),cx);
+    draw(win,cx);
+}
+
 fn check_search_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>) {
     // Fixed stream snapshot, real window and dispatch. The folder underneath
     // has six entries and uses a tile grid, not the search results' row size.
@@ -532,8 +571,87 @@ fn check_search_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>) 
     assert!(end.top() < last.top() && end.bottom() <= win.viewport_size().height);
     wheel(win,cx);
     assert_eq!(rect("shortcut-row"), end);
+    send_key(win,cx,"home");
+    assert_eq!(rect("shortcut-row"), last);
+    send_key(win,cx,"down");
+    let line = rect("shortcut-row");
+    assert!(line.top() < last.top());
+    send_key(win,cx,"up");
+    assert_eq!(rect("shortcut-row"), last);
+    send_key(win,cx,"pagedown");
+    assert!(rect("shortcut-row").top() < line.top() && rect("shortcut-row").top() > end.top());
+    send_key(win,cx,"pageup");
+    assert_eq!(rect("shortcut-row"), last);
+    send_key(win,cx,"end");
+    assert_eq!(rect("shortcut-row"), end);
+
+    send_key(win,cx,"ctrl-tab");
+    let first = rect("setting-focus");
+    entity.update(cx, |ui,cx| ui.open_version_rules(win,cx));
+    draw(win,cx);
+    wheel(win,cx);
+    assert_eq!(rect("setting-focus"), first, "nested dialog scrolled the settings behind it");
     send_key(win,cx,"escape");
+    assert!(entity.read(cx).settings.as_ref().unwrap().focus.is_focused(win));
+    for expected in [8,1,2,3,4,5,6,9,7] {
+        send_key(win,cx,"down");
+        assert_eq!(entity.read(cx).settings.as_ref().unwrap().selected, expected);
+        assert!(rect("setting-focus").bottom() < rect("cancel-settings").top(), "hidden flag {expected}");
+    }
+    send_key(win,cx,"ctrl-shift-tab");
+    assert_eq!(rect("shortcut-row"), end, "tab lost its scroll position");
+    send_key(win,cx,"escape");
+    assert!(entity.read(cx).focus_handle.is_focused(win));
     check(cx,"close shortcut help",1);
+    for overlay in ["dialog", "about", "update", "bulk"] {
+        entity.update(cx, |ui,cx| {
+            match overlay {
+                "dialog" => ui.close_error = Some("test".into()),
+                "about" => ui.about_open = true,
+                "update" => {
+                    ui.updates.dialog = true;
+                    ui.updates.phase = crate::updates::Phase::Failed("test".into());
+                }
+                "bulk" => ui.bulk_rename_errors = Arc::new(vec!["test".into()]),
+                _ => unreachable!(),
+            }
+            cx.notify();
+        });
+        draw(win,cx);
+        wheel(win,cx);
+        send_key(win,cx,"down");
+        check(cx,overlay,1);
+        send_key(win,cx,"escape");
+        assert!(!entity.read(cx).interface_modal(), "Esc did not dismiss {overlay}");
+    }
+    // A second document of the same kind must not inherit the first one's
+    // scroll position. Read the visible text with a real selection gesture.
+    let text = || crate::quick_look::QuickContent::Text("FIRST\n".repeat(12)+&"LAST\n".repeat(100));
+    entity.update(cx,|ui,cx| {
+        ui.quick_look = Some(crate::quick_look::QuickLook::new(ui.search.hits[1].path.clone(), text()));
+        cx.notify();
+    });
+    draw(win,cx);
+    let select_line = |win:&mut Window,cx:&mut App| {
+        let start = rect("selectable-text").origin + gpui::point(px(14.),px(25.));
+        drag_preview_text(win,cx,start,start+gpui::point(px(100.),px(0.)));
+        entity.read(cx).quick_look.as_ref().unwrap().selection.selected()
+    };
+    assert_eq!(select_line(win,cx).as_deref(), Some("FIRST"));
+    wheel(win,cx);
+    assert_eq!(select_line(win,cx).as_deref(), Some("LAST"));
+    entity.update(cx,|ui,cx| {
+        ui.search.select_row(2);
+        let look = ui.quick_look.as_mut().unwrap();
+        look.path = ui.search.hits[2].path.clone();
+        look.stage(text());
+        cx.notify();
+    });
+    draw(win,cx);
+    assert_eq!(select_line(win,cx).as_deref(), Some("FIRST"));
+    send_key(win,cx,"escape");
+    send_key(win,cx,"up");
+    check(cx,"return from preview",1);
     // Select backwards across formatted blocks, including multi-byte characters.
     let raw = "# Начало\n\n**Конец**";
     entity.update(cx, |ui,cx| {
@@ -548,18 +666,7 @@ fn check_search_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>) 
     let start = area.origin + gpui::point(px(6.),px(26.));
     let end = area.origin + gpui::point(px(200.),px(80.));
     let button = MouseButton::Left;
-    win.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
-        button, position:end, click_count:1, ..Default::default()
-    }),cx);
-    draw(win,cx);
-    win.dispatch_event(PlatformInput::MouseMove(gpui::MouseMoveEvent {
-        pressed_button:Some(button),position:start,..Default::default()
-    }),cx);
-    draw(win,cx);
-    win.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
-        button,position:start,click_count:1,..Default::default()
-    }),cx);
-    draw(win,cx);
+    drag_preview_text(win,cx,end,start);
     let selected = |cx:&App| entity.read(cx).quick_look.as_ref().unwrap().selection.selected();
     assert_eq!(selected(cx).as_deref(),Some("Начало\nКонец"));
     send_key(win,cx,"ctrl-c");
@@ -602,11 +709,16 @@ fn check_search_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>) 
     send_key(win,cx,"escape");
     check(cx,"close only the preview",1);
     assert!(entity.read(cx).quick_look.is_none());
-    send_key(win,cx,"space");
-    assert!(entity.read(cx).quick_look.is_some());
-    send_key(win,cx,"space");
-    assert!(entity.read(cx).quick_look.is_none());
-    check(cx,"space toggle",1);
+    for open in [true,false] {
+        send_key(win,cx,"space");
+        assert_eq!(entity.read(cx).quick_look.is_some(), open);
+        win.dispatch_event(PlatformInput::KeyDown(gpui::KeyDownEvent {
+            keystroke:gpui::Keystroke::parse("space").unwrap(), is_held:true, prefer_character_input:false,
+        }),cx);
+        draw(win,cx);
+        assert_eq!(entity.read(cx).quick_look.is_some(), open, "auto-repeat toggled preview");
+        check(cx,"space toggle",1);
+    }
     for key in ["shift-home","shift-end","shift-pagedown","shift-pageup"] {
         send_key(win,cx,key);
         check(cx,key,1);
@@ -924,6 +1036,27 @@ fn check_selection_rail(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,roo
         check_rail_density(win,cx,entity);
     }
     layout::set_density(layout::DENSITIES.iter().position(|&h|h==initial).unwrap());
+
+    // A list scrolling by one row must not pull the rail backwards and
+    // then make it chase the new target on screen.
+    let many = root.join("rail-scroll");
+    std::fs::create_dir(&many).unwrap();
+    for n in 0..80 { std::fs::write(many.join(format!("{n:02}.txt")), "fixture").unwrap(); }
+    entity.update(cx, |ui,cx| {
+        ui.dirs.cache.insert(many.clone(), Arc::new(browser::scan_directory(&many, 100).unwrap()));
+        ui.navigate_side(ui.active_side(), &many, Some(many.join("40.txt")), cx);
+        ui.motion.plate_elapsed = Some(std::time::Duration::ZERO);
+    });
+    draw(win,cx);
+    let pinned = rect("selection-rail");
+    theme::set_animations(true);
+    for n in 41..=44 {
+        send_key(win,cx,"down");
+        assert_eq!(entity.read(cx).selected, Some(many.join(format!("{n:02}.txt"))));
+        assert_eq!(rect("selection-rail"), pinned, "scrolled to row {n}");
+    }
+    theme::set_animations(false);
+    entity.update(cx,|ui,_|ui.motion.plate_elapsed=None);
 }
 
 fn check_rail_density(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
@@ -956,6 +1089,32 @@ fn check_rail_density(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
         }
         assert_eq!(previous,if mouse {original.top()+h} else {original.top()});
     }
+    // A range is actionable on the very first frame, even mid-slide.
+    entity.update(cx,|ui,_|ui.motion.plate_elapsed=Some(std::time::Duration::from_millis(50)));
+    for (key,count,offset) in [("shift-down",2,2_f32),("ctrl-a",6,-2_f32)] {
+        theme::set_animations(true);
+        send_key(win,cx,"down");
+        assert_eq!(RECTS.with_borrow(|r| r["selection-rail"].len()), 2);
+        send_key(win,cx,key);
+        assert_eq!(entity.read(cx).selection().len(), count);
+        let rails = RECTS.with_borrow(|r| r["selection-rail"].clone());
+        assert_eq!(rails.len(), 1, "{key}: stale single-row transition");
+        assert_eq!(rails[0].top(), original.top() + h * offset);
+        assert_eq!(rails[0].size, original.size);
+        theme::set_animations(false);
+        for reset in ["home","down","down"] { send_key(win,cx,reset); }
+        assert_eq!(rect("selection-rail"), original);
+    }
+    // A cursor restored without a key step must not reuse the old row index.
+    let selected = entity.read(cx).selected.clone();
+    theme::set_animations(true);
+    send_key(win,cx,"down");
+    entity.update(cx,|ui,cx| {
+        let side = ui.active_side();
+        ui.navigate_side(side, &ui.pane_path(side), selected, cx);
+    });
+    draw(win,cx);
+    assert_eq!(rect("selection-rail"), original);
     theme::set_animations(false);
     entity.update(cx,|ui,_|ui.motion.plate_elapsed=None);
 }

@@ -189,6 +189,20 @@ fn tab_identity(tab: &filemanager_core::panes::Tab) -> (gpui::ElementId, SharedS
     (gpui::ElementId::NamedInteger(path.clone(), tab.id()), path)
 }
 
+// Breadcrumbs can also change folders in place. The leaf edits the path;
+// after descending into a child the same segment becomes a navigation link.
+fn crumb_identity(folder: &Path, leaf: bool) -> (ElementId, SharedString) {
+    let path: SharedString = folder.display().to_string().into();
+    (ElementId::NamedInteger(path.clone(), u64::from(leaf)), path)
+}
+
+// Disk and archive snapshots both start with naturally ordered directories.
+// No need to walk files, allocate lowercase keys or re-sort on every frame.
+fn crumb_folders(entries: &[Entry], show_hidden: bool) -> impl Iterator<Item = &Entry> {
+    entries.iter().take_while(|entry| entry.is_directory)
+        .filter(move |entry| show_hidden || !entry.hidden)
+}
+
 #[cfg(test)]
 mod atlas_scroll_tests {
     use super::*;
@@ -207,6 +221,34 @@ mod atlas_scroll_tests {
         assert_ne!(tab_identity(&duplicate).0, remaining.0);
         tabs[0].pane.path = "Other".into();
         assert_ne!(tab_identity(&tabs[0]).0, remaining.0);
+    }
+
+    #[test]
+    fn breadcrumb_tooltip_tracks_the_full_path_and_the_click_action() {
+        let leaf = crumb_identity(Path::new("Омск/РД"), true);
+        assert_ne!(leaf.0, crumb_identity(Path::new("Иркутск/РД"), true).0);
+        assert_ne!(leaf.0, crumb_identity(Path::new("Омск/РД"), false).0);
+        assert_eq!(leaf, crumb_identity(Path::new("Омск/РД"), true));
+    }
+
+    #[test]
+    fn breadcrumb_folders_use_natural_order_even_if_the_pane_sorts_descending() {
+        let entry = |name: &str, is_directory, hidden| Entry {
+            path: name.into(), name: name.into(), is_directory, hidden,
+            is_symlink: false, origin: None, size: 0, modified: None,
+        };
+        let listing = crate::archives::for_display(browser::Listing {
+            entries: vec![entry("A.txt", false, false), entry("Папка1", true, true),
+                entry("Папка10", true, false), entry("Папка2", true, false)],
+            truncated: false,
+        });
+        let entries = &listing.entries;
+        let descending = filemanager_core::sort::SortSpec::default().toggled(SortKey::Name);
+        let pane = filemanager_core::sort::sorted_indices(entries, descending);
+        assert_eq!(entries[pane[0]].name, "Папка10");
+        let names = |hidden| crumb_folders(entries, hidden).map(|e| e.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names(false), ["Папка2", "Папка10"]);
+        assert_eq!(names(true), ["Папка1", "Папка2", "Папка10"]);
     }
 
     #[test]
@@ -926,7 +968,7 @@ impl Explorer {
                     .child("Открыть снова: «?» вверху справа или Ctrl+K"))
                 .child(text_button("tour-next", "Понятно", ButtonKind::Primary)
                     .on_click(cx.listener(|this,_,_,cx| this.close_tour(cx)))));
-        div().id("tour-backdrop").occlude().absolute().inset_0().flex().items_center().justify_center()
+        crate::popup_motion::backdrop("tour-backdrop").flex().items_center().justify_center()
             .bg(rgba(0x0000008C))
             .child(card.mt(px(6.*(1.-phase.alpha))))
             .opacity(phase.alpha).when(phase.closing,|view|view.child(crate::popup_motion::shield()))
@@ -1020,7 +1062,7 @@ impl Explorer {
                 .child(div().w(px(170.)).flex_none().child("Слева")).child(div().w(px(170.)).flex_none().child("Справа")))
             .child(body)
             .child(footer);
-        div().id("comparison-backdrop").absolute().inset_0().flex().items_center().justify_center()
+        crate::popup_motion::backdrop("comparison-backdrop").flex().items_center().justify_center()
             .bg(rgba(0x0000008C))
             .child(card.mt(px(6.*(1.-phase.alpha))))
             .opacity(phase.alpha).when(phase.closing,|view|view.child(crate::popup_motion::shield()))
@@ -1095,7 +1137,7 @@ impl Explorer {
             let rendered: AnyElement = match content {
             QuickContent::Loading => div().text_color(rgb(TEXT_DIM)).child("Загрузка…").into_any_element(),
             QuickContent::Image(file) => zoomed(file,pose,false),
-            QuickContent::Markdown(doc) => div().id(SharedString::from(format!("markdown-{}-{}", path.display(), look.markdown_raw)))
+            QuickContent::Markdown(doc) => div().id(("quick-look-markdown", look.markdown_raw as usize))
                 .size_full().overflow_y_scroll().p_4().child(doc.render(look.markdown_raw, &frame)).into_any_element(),
             QuickContent::Text(text) => div().id("quick-look-text").size_full().overflow_y_scroll().p_3()
                 .font_family("Consolas").text_size(px(ui::SECONDARY_TEXT)).line_height(px(18.)).text_color(rgb(TEXT))
@@ -1113,9 +1155,16 @@ impl Explorer {
                 frame.wrap(rendered).into_any_element()
             } else { rendered }
         };
-        let body=div().relative().size_full()
-            .when_some(look.previous.as_ref(),|body,previous|body.child(div().absolute().inset_0().opacity(1.-content_alpha).child(render_body(previous,look.previous_pose))))
-            .child(div().absolute().inset_0().opacity(content_alpha).child(render_body(&look.content,(look.zoom,look.pan))));
+        // Preserve the outgoing layer's offset through its fade. The new
+        // document starts at the top and exclusively owns pointer input.
+        let layer = |id| div().id(("quick-look-body", id)).absolute().inset_0();
+        let body = div().relative().size_full()
+            .when_some(look.previous.as_ref(), |body, previous| {
+                body.child(layer(look.presentation.wrapping_sub(1)).opacity(1. - content_alpha)
+                    .child(render_body(previous, look.previous_pose)))
+            })
+            .child(layer(look.presentation).occlude().opacity(content_alpha)
+                .child(render_body(&look.content, (look.zoom, look.pan))));
         // Under a PDF: pages; under a workbook: its sheets.
         let footer: AnyElement = match &look.content {
             QuickContent::Markdown(doc) => div().child(if doc.truncated { "Markdown · показано начало" } else { "Markdown" }).into_any_element(),
@@ -1237,8 +1286,7 @@ impl Explorer {
                     .child(chrome_control(hint_id).relative().flex_none().child(hint)
                         .when(partial,|label|label.text_color(rgb(TEXT_MUTED)).font_weight(gpui::FontWeight::SEMIBOLD))
                         .when(compact_pdf||sheets,|tip|tip.tooltip(move |win,cx|Tooltip::new(full_hint).build(win,cx))))));
-        div().id("quick-look-backdrop").occlude().absolute().inset_0().flex().items_center().justify_center()
-            .on_mouse_move(|_, _, cx| cx.stop_propagation())
+        crate::popup_motion::backdrop("quick-look-backdrop").flex().items_center().justify_center()
             .bg(rgba(0x00000080))
             .on_mouse_down(MouseButton::Left, cx.listener(|this,_,_,cx| {this.close_quick_look(cx);}))
             // Like Quick Look on a Mac: the window rises a little as it fades in.
@@ -1285,7 +1333,7 @@ impl Explorer {
     /// a click elsewhere or Esc closes it.
     fn about_panel(&self, phase:crate::popup_motion::Phase, cx: &mut Context<Self>) -> AnyElement {
         let data = filemanager_core::path_utils::app_data_dir().display().to_string();
-        div().id("about-backdrop").absolute().inset_0()
+        crate::popup_motion::backdrop("about-backdrop")
             .on_mouse_down(MouseButton::Left, cx.listener(|this,_,_,cx| {this.about_open=false;cx.notify();}))
             .child(div().id("about-panel").absolute().top(px(36.)).right(px(12.)).w(px(340.)).p_4()
                 .flex().flex_col().gap_2().rounded(px(ui::CONTROL_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG))
@@ -1423,7 +1471,8 @@ impl Explorer {
             // A short drive or РД can yield space. A longer segment needs
             // at least a readable prefix, not just a second ellipsis.
             let prefix = if label.chars().nth(2).is_some() { 44. } else { 28. };
-            let crumb = div().id(("crumb", index)).relative().overflow_hidden();
+            let (id, full) = crumb_identity(folder, last);
+            let crumb = div().id(id).relative().overflow_hidden();
             #[cfg(all(test, target_os = "linux"))]
             let crumb = crumb.when(side == self.active_side(), |c| c.child(
                 crate::layout_smoke::probe(if last { "path-leaf" } else { "path-ancestor" })));
@@ -1442,8 +1491,10 @@ impl Explorer {
                     .text_color(rgb(if last { TEXT } else { TEXT_MUTED }))
                     .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
                     .child(label)
-                    .tooltip({ let full = folder.display().to_string();
-                        move |window, cx| Tooltip::new(full.clone()).build(window, cx) })
+                    .tooltip(move |window, cx| {
+                        let tip = if last { format!("{full} · Изменить путь (Ctrl+L)").into() } else { full.clone() };
+                        Tooltip::new(tip).build(window, cx)
+                    })
                     // A plain click on the leaf bubbles to the address editor.
                     .on_click(cx.listener({ let path = target.clone(); move |this, event: &ClickEvent, window, cx| {
                         if last && !event.modifiers().control { return; }
@@ -1524,14 +1575,12 @@ impl Explorer {
             };
             return list.child(div().h(px(28.)).px_2().flex().items_center().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM)).child(text));
         };
-        let mut folders: Vec<&Entry> = listing.entries.iter()
-            .filter(|entry| entry.is_directory && (self.show_hidden || !entry.hidden)).collect();
-        folders.sort_by_cached_key(|entry| entry.name.to_lowercase());
-        if folders.is_empty() {
+        let mut folders = crumb_folders(&listing.entries, self.show_hidden).peekable();
+        if folders.peek().is_none() {
             return list.child(div().h(px(28.)).px_2().flex().items_center().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM)).child("Вложенных папок нет"));
         }
         let next_name = next.and_then(crate::keys::listing_name);
-        for (index, entry) in folders.into_iter().enumerate() {
+        for (index, entry) in folders.enumerate() {
             let here = next_name.as_deref() == Some(entry.name.as_str());
             let path = entry.path.clone();
             list = list.child(div().id(("crumb-child", index)).h(px(28.)).flex_none().px_2().flex().items_center().gap_2().rounded(px(ui::CONTROL_RADIUS))
@@ -1567,7 +1616,7 @@ impl Explorer {
                 .when(can_forward, |button| button.on_click(cx.listener(move |this, _, window, cx| {
                     this.focus_group(side,cx); this.go_back(true,cx); window.focus(&this.focus_handle,cx);
                 }))))
-            .child(icon_button("up", "fm/arrow-up.svg", "Вверх (Backspace)", false, can_up)
+            .child(icon_button("up", "fm/arrow-up.svg", "Вверх (Alt+↑ или Backspace)", false, can_up)
                 .when(can_up, |button| button.on_click(cx.listener(move |this, _, window, cx| {
                     this.focus_group(side,cx); this.go_up(cx); window.focus(&this.focus_handle,cx);
                 }))))
@@ -1581,10 +1630,25 @@ impl Explorer {
 
     // ------------------------------------------------------------- sidebar
 
+    /// Folder links use the same gestures as the path bar. Return keyboard
+    /// focus to the file list even when a text input had it before the click.
+    fn sidebar_folder(row: Stateful<Div>, path: PathBuf, cx: &mut Context<Self>) -> Stateful<Div> {
+        let middle = path.clone();
+        row.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            if event.modifiers().control { this.open_in_new_tab(&path, cx); }
+            else { this.navigate_side(this.active_side(), &path, None, cx); }
+            window.focus(&this.focus_handle, cx);
+        }))
+        .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.open_in_new_tab(&middle, cx);
+            window.focus(&this.focus_handle, cx);
+        }))
+    }
+
     /// Free-space updates must not resize the row or introduce a second hit area.
     fn place_row(&self, id: &'static str, place: &Place, active: bool, ancestor: bool, paired: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let path = place.path.clone();
-        let middle=path.clone();
         let spring=path.clone();
         let fill = self.spring_fill(&crate::spring::SpringTarget::Folder(self.active_side(), path.clone()));
         let drive = matches!(place.kind, PlaceKind::Drive | PlaceKind::NetworkDrive | PlaceKind::RemovableDrive);
@@ -1618,18 +1682,12 @@ impl Explorer {
                         .child(div().h_full().rounded_full().bg(rgb(color)).w(gpui::relative(used))))
             })
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                let side = this.active_side();
-                this.navigate_side(side, &path, None, cx);
-            }))
+            .map(|row| Self::sidebar_folder(row, path, cx))
             .on_mouse_move(cx.listener(move |this, _, _, cx| {
                 // Released here, files are put aside in «Файлы для переноса».
                 this.drag_over(crate::DropAt::Stage, cx);
                 let side = this.active_side();
                 this.spring_hover(crate::spring::SpringTarget::Folder(side, spring.clone()), cx);
-            }))
-            .on_mouse_down(MouseButton::Middle,cx.listener(move |this,_,window,cx| {
-                this.open_in_new_tab(&middle,cx);window.focus(&this.focus_handle,cx);
             }))
             .on_drop(cx.listener(|this, data: &FileDragInfo, _, cx| this.stage_paths(&data.paths, cx)))
     }
@@ -1691,14 +1749,14 @@ impl Explorer {
         let mut body = div().flex_none().flex().flex_col();
         // A changing recent list must never relabel pinned destinations.
         for (index,(path,name)) in self.favorites.iter().zip(tab_titles(&self.favorites)).enumerate() {
-            let target=path.clone();let tip=path.display().to_string();let drag_name=name.clone();
+            let tip=path.display().to_string();let drag_name=name.clone();
             let active = path == &current;
             body=body.child(sidebar_row_style(div().id(SharedString::from(format!("favorite-{}", path.display())))
                 .mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(), active)
                 .child(icon("fm/sidebar-folder.svg", if active { ACCENT } else { FOLDER }))
                 .child(sidebar_destination(path,name))
                 .tooltip(move |window,cx|Tooltip::new(tip.clone()).build(window,cx))
-                .on_click(cx.listener(move |this,_,_,cx|this.navigate_side(this.active_side(),&target,None,cx)))
+                .map(|row| Self::sidebar_folder(row, path.clone(), cx))
                 .on_mouse_down(MouseButton::Right,cx.listener(move |this,event: &MouseDownEvent,_,cx|this.open_menu(event.position,MenuTarget::Favorite(index),cx)))
                 .on_drag(FavoriteDrag {index},move |_: &FavoriteDrag,position,_,cx|cx.new(|_|FileDragPreview::new(drag_name.clone(),position,None)))
                 .drag_over::<FavoriteDrag>(|style,_,_,_|style.border_t_1().border_color(rgb(ACCENT)))
@@ -1799,14 +1857,14 @@ impl Explorer {
             let mut body = div().flex_none().flex().flex_col();
             let titles = tab_titles(&recent);
             for (path,title) in recent.into_iter().zip(titles) {
-                let target = path.clone(); let tip = path.display().to_string(); let menu_path = path.clone();
+                let tip = path.display().to_string(); let menu_path = path.clone();
                 let active = path == current;
                 body = body.child(sidebar_row_style(div().id(SharedString::from(format!("recent-{}", path.display())))
                     .mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(), active)
                     .child(icon("fm/sidebar-history.svg", if active { ACCENT } else { TEXT_MUTED }))
                     .child(sidebar_destination(&path,title))
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| this.navigate_side(this.active_side(), &target, None, cx)))
+                    .map(|row| Self::sidebar_folder(row, path, cx))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx|
                         this.open_menu(event.position, MenuTarget::Recent(menu_path.clone()), cx))));
             }
@@ -2360,6 +2418,14 @@ impl Explorer {
                 || !crate::theme::animations() || self.renaming.is_some() || self.marquee.is_some() || self.dragging_files(cx) {
                 self.motion.lists.remove(&motion_key);
             }
+            // Validate once per list, not once per virtual row. A refresh or
+            // a filter can change which file the target index refers to.
+            if let Some((_, to)) = self.motion.plate_at(side, &folder)
+                && (side != self.active_side() || self.motion.rows.contains_key(&motion_key)
+                    || self.motion.lists.contains_key(&motion_key)
+                    || indices.get(to).is_none_or(|&i| self.selected.as_ref() != Some(&listing.entries[i].path))) {
+                self.motion.cancel_plate();
+            }
             if indices.is_empty() {
                 if folder==self.pane_path(side){self.motion.spatial.remove(&side);}
                 let current = folder == self.pane_path(side);
@@ -2772,7 +2838,7 @@ impl Explorer {
         // The selection sliding to this row: the part of it over each row
         // it passes is drawn under the row's text; the row it goes to shows
         // its own colour only once it is there.
-        let plate = self.motion.plate_at(side, folder).filter(|_| focused_pane && !self.motion.rows.contains_key(&(side,folder.to_path_buf())) && !self.motion.lists.contains_key(&(side,folder.to_path_buf())));
+        let plate = self.motion.plate_at(side, folder);
         // Paint the stationary and moving rail through the same in-bounds
         // layer. A negative inset behind the row border clips the entire rail.
         let rail = if let Some((at,_)) = plate {
@@ -4758,7 +4824,7 @@ impl Explorer {
             let mut rows = div().id("bulk-rename-errors").min_h_0().flex_1().max_h(px(320.)).overflow_y_scrollbar()
                 .flex().flex_col().gap_2().text_size(px(ui::SECONDARY_TEXT));
             for error in state.errors.iter() { rows = rows.child(error.clone()); }
-            return div().id("bulk-rename-result").absolute().inset_0().flex().items_center().justify_center()
+            return crate::popup_motion::backdrop("bulk-rename-result").flex().items_center().justify_center()
                 .bg(rgba(0x0000008C)).opacity(phase.alpha)
                 .child(div().w(px(card_width)).max_h(px(card_height)).min_h_0().p_4().flex().flex_col().gap_3().rounded(px(ui::CONTROL_RADIUS)).bg(rgb(RAISED))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -4811,7 +4877,7 @@ impl Explorer {
             buttons = buttons.child(chrome_control(key).flex().items_center().text_size(px(ui::SECONDARY_TEXT))
                 .text_color(rgb(TEXT_MUTED)).child(caption));
         }
-        div().id("bulk-rename-backdrop").absolute().inset_0().flex().items_center().justify_center()
+        crate::popup_motion::backdrop("bulk-rename-backdrop").flex().items_center().justify_center()
             .bg(rgba(0x0000008C)).opacity(phase.alpha)
             .child(div().w(px(card_width)).max_h(px(card_height)).min_h_0().p_4().flex().flex_col().gap_3().rounded(px(ui::PANEL_RADIUS))
                 .bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG))
@@ -4878,7 +4944,7 @@ impl Explorer {
                 .child(text_button("conflict-cancel","Отмена",ButtonKind::Ghost).on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::Cancel,cx))))
                 .child(text_button("conflict-skip","Пропустить",ButtonKind::Ghost).on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::Skip,cx))))
                 .child(text_button("conflict-keep","Сохранить оба",ButtonKind::Primary).on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::KeepBoth,cx)))));
-        div().id("conflict-backdrop").absolute().inset_0().flex().items_center().justify_center()
+        crate::popup_motion::backdrop("conflict-backdrop").flex().items_center().justify_center()
             .bg(rgba(0x0000008C)).opacity(phase.alpha).child(dialog)
             .when(phase.closing,|view|view.child(crate::popup_motion::shield())).into_any_element()
     }
@@ -4979,7 +5045,7 @@ impl Explorer {
                             _ => {}
                         }
                     })))));
-        div().id("dialog-backdrop").absolute().inset_0().flex().items_center().justify_center()
+        crate::popup_motion::backdrop("dialog-backdrop").flex().items_center().justify_center()
             .bg(rgba(0x0000008C)).opacity(phase.alpha)
             .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,cx|this.key_dismiss(&keys::DismissOverlay,window,cx)))
             .child(dialog).when(phase.closing,|surface|surface.child(crate::popup_motion::shield())).into_any_element()
@@ -5046,6 +5112,9 @@ impl Render for Explorer {
         let resizing=self.motion.layout.drag.is_some();
         let window_changed=self.motion.layout.window_changed(viewport);
         let instant=!crate::theme::animations() || window_changed || resizing || self.file_drag || self.renaming.is_some() || self.marquee.is_some();
+        // An actionable range must show every mark on the first frame, even
+        // when Shift or Ctrl+A interrupted a single-selection transition.
+        if instant || !self.marked.is_empty() { self.motion.cancel_plate(); }
         let (sidebar_width,sidebar_moving)=self.motion.layout.sidebar.bounded(if self.show_sidebar {SIDEBAR_WIDTH}else{0.},SIDEBAR_WIDTH,
             instant || !self.motion.layout.sidebar_initialized,std::time::Instant::now(),180);
         self.motion.layout.sidebar_initialized=true;
@@ -5404,7 +5473,8 @@ impl Render for Explorer {
                     return;
                 }
                 if event.keystroke.key == "space" && !modifiers.shift {
-                    this.toggle_quick_look(cx);
+                    // Toggle once per press, not once per OS repeat.
+                    if !event.is_held { this.toggle_quick_look(cx); }
                     cx.stop_propagation();
                     return;
                 }

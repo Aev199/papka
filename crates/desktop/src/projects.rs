@@ -22,6 +22,14 @@ pub(crate) const VISITS: &str = "folder_visits";
 const RECENT_KEPT: usize = 30;
 pub(crate) const RECENT_SHOWN: usize = 8;
 
+/// The same folder can be visible in several panes, or repeated in an
+/// older profile. Keep its first position and count only distinct paths.
+pub(crate) fn recent_folders<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    paths.into_iter().filter(|path| !path.as_os_str().is_empty() && seen.insert(*path))
+        .take(RECENT_KEPT).map(Path::to_path_buf).collect()
+}
+
 /// The standard places in the saved order; places missing from the saved
 /// list are hidden. Without a saved list every place shows.
 pub(crate) fn arrange_places(all: &[filemanager_core::places::Place], layout: Option<&str>) -> Vec<filemanager_core::places::Place> {
@@ -280,7 +288,7 @@ impl Explorer {
     /// Folders every pane shows now become the most recent ones. Called on
     /// the autosave tick, so folders only passed through are not kept.
     fn remember_recent(&mut self,cx: &mut Context<Self>) {
-        let mut current: Vec<PathBuf> = self.browser.leaves().into_iter().map(|id|self.pane_path(id)).collect();
+        let current: Vec<PathBuf> = self.browser.leaves().into_iter().map(|id|self.pane_path(id)).collect();
         // The active pane's folder is the most recent.
         let active=self.pane_path(self.active_side());
         // A folder stayed in (active on two ticks running, 2 s and more)
@@ -288,10 +296,8 @@ impl Explorer {
         if self.stays.tick(&active,crate::now_ms()) {
             if let Some(store)=&self.workspaces { let _=store.set_value(VISITS,&self.stays.visits.to_text()); }
         }
-        current.retain(|p|p!=&active); current.insert(0,active);
-        let mut next=current.clone();
-        next.extend(self.recent.iter().filter(|p|!current.contains(p)).cloned());
-        next.truncate(RECENT_KEPT);
+        let next = recent_folders(std::iter::once(active.as_path())
+            .chain(current.iter().chain(&self.recent).map(PathBuf::as_path)));
         if next==self.recent {return;}
         self.recent=next;
         if let Some(store)=&self.workspaces {
@@ -321,5 +327,24 @@ impl Explorer {
             let _=store.set_value(COLLAPSED,&keys.into_iter().cloned().collect::<Vec<_>>().join("\n"));
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_panes_and_legacy_visits_keep_one_row_per_path() {
+        let paths = ["active", "A/РД", "A/РД", "active", "B/РД", "", "B/РД", "older"];
+        assert_eq!(recent_folders(paths.map(Path::new)),
+            ["active", "A/РД", "B/РД", "older"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn only_distinct_visits_count_against_the_limit() {
+        let saved = (0..=RECENT_KEPT).map(|i| format!("{i}\n{i}\n")).collect::<String>();
+        let expected: Vec<_> = (0..RECENT_KEPT).map(|i| PathBuf::from(i.to_string())).collect();
+        assert_eq!(recent_folders(saved.lines().map(Path::new)), expected);
     }
 }

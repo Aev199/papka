@@ -71,6 +71,14 @@ impl Surfaces {
         if palette.is_some(){self.palette=palette;}if settings.is_some(){self.settings=settings;}
     }
 }
+/// A full-window popup owns its pointer hit tests, even where the card is
+/// transparent. Never pass unconsumed wheel input to the pane underneath.
+pub(crate) fn backdrop(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    use gpui::{div, prelude::*};
+    div().id(id).absolute().inset_0().occlude()
+        .on_mouse_move(|_, _, cx| cx.stop_propagation())
+}
+
 pub(crate) fn shield()->gpui::Stateful<gpui::Div> {
     use gpui::{prelude::*,div,MouseButton};
     div().id("popup-closing-shield").absolute().inset_0().occlude()

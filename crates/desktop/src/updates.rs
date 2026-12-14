@@ -492,7 +492,7 @@ impl Explorer {
             }
             Phase::Idle | Phase::Checking => return div().into_any_element(),
         }
-        let backdrop = div().id("update-backdrop").absolute().inset_0().flex().items_start().justify_center().pt(px(80.))
+        let backdrop = crate::popup_motion::backdrop("update-backdrop").flex().items_start().justify_center().pt(px(80.))
             .bg(gpui::rgba(0x00000066))
             .opacity(popup.alpha)
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {

@@ -117,15 +117,24 @@ pub(crate) struct Motion {
     pub(crate) late_frame: Rc<std::cell::Cell<bool>>,
     /// Keyboard selection in the thumbnail grid.
     pub(crate) tile_plate: crate::tile_selection::Selection,
-    /// The selection sliding from row to row: pane, folder, from, to, start.
-    plate: Option<(GroupId, PathBuf, f32, usize, Instant)>,
-    // Sample once before layout, including for rows built lazily by uniform_list.
-    plate_frame: f32,
+    plate: Option<RowSlide>,
     #[cfg(all(test,target_os="linux"))]
     pub(crate) plate_elapsed: Option<Duration>,
 }
 
 pub(crate) const LIST_APPEAR: Duration = Duration::from_millis(140);
+
+// One pose for all rows, including those built lazily by uniform_list.
+struct RowSlide {
+    group: GroupId,
+    folder: PathBuf,
+    from: f32,
+    to: usize,
+    started: Instant,
+    drawn: Instant,
+    at: f32,
+    following: bool,
+}
 
 struct Entrance {
     folder: PathBuf,
@@ -333,13 +342,28 @@ impl Motion {
         self.pictures.borrow().get(key).map_or(1., |arrived| ease_out(arrived.elapsed(), crate::motion_policy::diagnostic_span(PICTURE_IN)))
     }
 
-    /// The selection moved by keys from row `from` to row `to` of `folder`.
+    /// Retarget a short mouse or keyboard move from the last painted position.
     pub(crate) fn plate_moved(&mut self, group: GroupId, folder: &Path, from: usize, to: usize) {
-        if !crate::theme::animations() || from == to || from.abs_diff(to) > 3 { self.plate = None; return; }
-        // Repeated/reversed keys continue from the position actually drawn.
-        let shown = self.plate_at(group, folder).map_or(from as f32, |(at, _)| at);
-        self.plate_frame = shown;
-        self.plate = Some((group, folder.to_path_buf(), shown, to, Instant::now()));
+        self.plate_moved_at(group, folder, from, to, Instant::now());
+    }
+
+    fn plate_moved_at(&mut self, group: GroupId, folder: &Path, from: usize, to: usize, now: Instant) {
+        if !crate::theme::animations() || from.abs_diff(to) > 3 { self.plate = None; return; }
+        let previous = self.plate.take().filter(|p| p.group == group && p.folder == folder && p.to == from);
+        // Auto-repeat at the end of a list should finish, not snap or restart.
+        if from == to { self.plate = previous; return; }
+        let at = previous.as_ref().map_or(from as f32, |p| p.at);
+        let distance = (to as f32 - at).abs();
+        if distance == 0. || distance > 3. { return; }
+        // Restarting smoothstep at zero speed on each repeat leaves the rail
+        // many files behind. Keep the elapsed frame even if the next key
+        // arrived just before paint. Isolated steps and reversals stay soft.
+        let follow = previous.filter(|_| from.abs_diff(to) == 1 && distance > 1.);
+        let started = follow.as_ref().map_or(now, |p| {
+            now - now.saturating_duration_since(p.drawn).min(Duration::from_millis(33))
+        });
+        self.plate = Some(RowSlide { group, folder: folder.to_owned(), from: at, to,
+            started, drawn: started, at, following: follow.is_some() });
     }
 
     pub(crate) fn reset_pane(&mut self, group: GroupId) {
@@ -357,7 +381,7 @@ impl Motion {
         if self.close_slot.is_some_and(|(id,..)| id == group) { self.close_slot = None; }
         if self.opened_tab.is_some_and(|(id,..)| id == group) { self.opened_tab = None; }
         if self.closed_tab.is_some_and(|(id,..)| id == group) { self.closed_tab = None; }
-        if self.plate.as_ref().is_some_and(|(id,..)| *id == group) { self.plate = None; }
+        if self.plate.as_ref().is_some_and(|p| p.group == group) { self.plate = None; }
         self.tile_plate.cancel_group(group.0);
     }
 
@@ -374,7 +398,7 @@ impl Motion {
             self.column_reveals.remove(&group);
             self.column_presence.remove(&group);
             if self.modes.get(&group).is_some_and(|mode| mode.tab_id != tab) { self.modes.remove(&group); }
-            if self.plate.as_ref().is_some_and(|(id,..)| *id == group) { self.plate = None; }
+            if self.plate.as_ref().is_some_and(|p| p.group == group) { self.plate = None; }
             self.tile_plate.cancel_group(group.0);
         }
         changed
@@ -405,21 +429,23 @@ impl Motion {
     /// the row it goes to; None once it is there.
     pub(crate) fn plate_at(&self, group: GroupId, folder: &Path) -> Option<(f32, usize)> {
         if !crate::theme::animations() {return None;}
-        let (g, f, _, to, _) = self.plate.as_ref()?;
-        (*g == group && f == folder).then_some((self.plate_frame, *to))
+        let p = self.plate.as_ref()?;
+        (p.group == group && p.folder == folder).then_some((p.at, p.to))
     }
 
     fn sample_plate(&mut self, now: Instant) {
-        let Some((_, _, from, to, start)) = self.plate.as_ref() else { return };
+        let Some(p) = self.plate.as_mut() else { return };
         let span = crate::motion_policy::diagnostic_span(PLATE);
-        let elapsed = now.saturating_duration_since(*start);
+        let elapsed = now.saturating_duration_since(p.started);
         #[cfg(all(test,target_os="linux"))]
         let elapsed = self.plate_elapsed.unwrap_or(elapsed);
         if elapsed >= span {
             self.plate = None;
         } else {
             let t = elapsed.as_secs_f32() / span.as_secs_f32();
-            self.plate_frame = *from + (*to as f32 - *from) * smoothstep(t);
+            let progress = if p.following { ease_out_fraction(t) } else { smoothstep(t) };
+            p.at = p.from + (p.to as f32 - p.from) * progress;
+            p.drawn = now;
         }
     }
 
@@ -588,7 +614,7 @@ mod tests {
             let group = GroupId(1);
             let folder = Path::new("/w");
             motion.plate_moved(group,folder,from,to);
-            let start = motion.plate.as_ref().unwrap().4;
+            let start = motion.plate.as_ref().unwrap().started;
             let mut last = from as f32;
             for frame in 1..=5 {
                 motion.sample_plate(start + Duration::from_secs_f64(frame as f64 / 30.));
@@ -599,6 +625,49 @@ mod tests {
             }
             assert_eq!(last,to as f32);
         }
+    }
+
+    #[test]
+    fn held_arrow_does_not_leave_the_rail_several_files_behind() {
+        let folder = Path::new("/w");
+        let group = GroupId(1);
+        let tick = Duration::from_millis(33);
+        // Cover a paint just before each key and a key just before each paint.
+        for direction in [-1_i32, 1] {
+            for delay in [tick, Duration::ZERO] {
+                let mut motion = Motion::default();
+                let mut now = Instant::now();
+                let mut last = 30.;
+                for step in 0..24 {
+                    let from = (30 + direction * step) as usize;
+                    let to = (30 + direction * (step + 1)) as usize;
+                    motion.plate_moved_at(group, folder, from, to, now);
+                    assert_eq!(motion.plate_at(group, folder).unwrap().0, last);
+                    motion.sample_plate(now + delay);
+                    let at = motion.plate_at(group, folder).unwrap().0;
+                    assert!((at - last) * direction as f32 >= 0.);
+                    let lag = (to as f32 - at) * direction as f32;
+                    assert!((0.0..=1.0).contains(&lag), "step {step}, lag: {lag} rows");
+                    last = at;
+                    now += tick;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pressing_again_at_a_list_edge_does_not_snap_to_the_target() {
+        let folder = Path::new("/w");
+        let group = GroupId(1);
+        let mut motion = Motion::default();
+        let start = Instant::now();
+        motion.plate_moved_at(group, folder, 1, 0, start);
+        motion.sample_plate(start + PLATE / 3);
+        let shown = motion.plate_at(group, folder).unwrap();
+        motion.plate_moved_at(group, folder, 0, 0, start + PLATE / 2);
+        assert_eq!(motion.plate_at(group, folder), Some(shown));
+        motion.sample_plate(start + PLATE);
+        assert!(motion.plate_at(group, folder).is_none());
     }
 
     #[test]
@@ -668,11 +737,11 @@ mod tests {
         }
         let mut motion = Motion::default(); let g = GroupId(1); let f = Path::new("/a");
         motion.plate_moved(g, f, 2, 3);
-        motion.plate.as_mut().unwrap().4 = Instant::now() - PLATE / 3;
+        motion.plate.as_mut().unwrap().started = Instant::now() - PLATE / 3;
         motion.sample_plate(Instant::now());
         let shown = motion.plate_at(g, f).unwrap().0;
         assert!(shown > 2. && shown < 3.);
-        motion.plate.as_mut().unwrap().4 = Instant::now() - PLATE * 2;
+        motion.plate.as_mut().unwrap().started = Instant::now() - PLATE * 2;
         assert_eq!(motion.plate_at(g, f).unwrap().0, shown);
         motion.plate_moved(g, f, 3, 2);
         let reversed = motion.plate_at(g, f).unwrap().0;

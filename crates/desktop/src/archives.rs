@@ -19,6 +19,16 @@ pub(crate) const READ_ONLY: &str = "Архив открыт только для 
 /// later at start (see `main`).
 pub(crate) const TEMP_PREFIX: &str = "papka-archive-";
 
+/// Match scan_directory's natural folder prefix once on the listing worker.
+/// Leave files in place relative to one another; views sort their own indices.
+pub(crate) fn for_display(mut listing: browser::Listing) -> browser::Listing {
+    listing.entries.sort_by(|a, b| {
+        if a.is_directory && b.is_directory { filemanager_core::sort::natural_cmp(&a.name, &b.name) }
+        else { b.is_directory.cmp(&a.is_directory) }
+    });
+    listing
+}
+
 /// The archive and inner paths of `paths`, when all are in one archive.
 pub(super) fn one_archive(paths: &[PathBuf]) -> Option<(PathBuf, Vec<String>)> {
     let mut found: Option<PathBuf> = None;

@@ -132,15 +132,22 @@ impl PreviewProcess {
             child.try_wait().map(|status| status.is_some())
         })
     }
-    fn wait_until(&mut self, timeout: Duration) -> io::Result<()> {
+    fn wait_until(&mut self, timeout: Duration, current: impl Fn() -> bool) -> io::Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
+            if !current() {
+                self.stop_nonblocking();
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
             if let Some(status) = self
                 .child
                 .as_mut()
                 .ok_or_else(|| io::Error::other("Preview already stopped"))?
                 .try_wait()?
             {
+                // try_wait already reaped it. Drop must not start another
+                // reaper thread for every successfully decoded picture.
+                self.child = None;
                 return if status.success() {
                     Ok(())
                 } else {
@@ -223,6 +230,12 @@ fn resume_child(child: &Child) -> io::Result<()> {
 
 /// Background only; the helper owns all Shell/decoder work.
 pub fn isolated_thumbnail(exe: &Path, path: &Path, edge: u32) -> io::Result<PathBuf> {
+    isolated_thumbnail_while(exe, path, edge, || true)
+}
+
+/// Quick Look can retire a request even while the Shell helper is running.
+pub fn isolated_thumbnail_while(exe: &Path, path: &Path, edge: u32, current: impl Fn() -> bool) -> io::Result<PathBuf> {
+    if !current() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
     crate::thumbnail::validate_bitmap(1, 1, edge)?;
     crate::folder_copy::reject_link(path)?;
     let target = crate::thumbnail::cache_path(&crate::thumbnail::cache_dir(), path, edge)?;
@@ -230,20 +243,26 @@ pub fn isolated_thumbnail(exe: &Path, path: &Path, edge: u32) -> io::Result<Path
         crate::thumbnail::prune_cache(&crate::thumbnail::cache_dir(), &target)?;
         return Ok(target);
     }
+    if !current() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
     let mut child = PreviewProcess::spawn(
         Command::new(exe)
             .arg("--preview-thumbnail")
             .arg(path)
             .arg(edge.to_string()),
     )?;
-    child.wait_until(Duration::from_secs(5))?;
+    child.wait_until(Duration::from_secs(5), current)?;
     crate::thumbnail::validate_cached(&target, edge)?;
     Ok(target)
 }
 
 /// Pipe text to the parent without leaving a copy of the document on disk.
 pub fn pdf_text(exe: &Path, path: &Path, index: u32) -> Option<crate::pdf_text::Page> {
+    pdf_text_while(exe, path, index, || true)
+}
+
+pub fn pdf_text_while(exe: &Path, path: &Path, index: u32, current: impl Fn() -> bool) -> Option<crate::pdf_text::Page> {
     use std::io::Read;
+    if !current() { return None; }
     let mut child = PreviewProcess::spawn_output(
         Command::new(exe).arg("--preview-pdf-text").arg(path).arg(index.to_string()),
         Stdio::piped(),
@@ -254,7 +273,7 @@ pub fn pdf_text(exe: &Path, path: &Path, index: u32) -> Option<crate::pdf_text::
         pipe.take(4 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
         Some(bytes)
     }).ok()?;
-    child.wait_until(Duration::from_secs(5)).ok()?;
+    child.wait_until(Duration::from_secs(5), current).ok()?;
     serde_json::from_slice(&reader.join().ok()??).ok()
 }
 
@@ -301,13 +320,34 @@ pub fn helper_main(args: &[OsString]) -> Option<i32> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[test]
+    fn retiring_a_page_stops_its_text_helper_before_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("slow-helper");
+        let marker = dir.path().join("started");
+        std::fs::write(&exe, "#!/bin/sh\necho $$ > \"$2\"\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let start = Instant::now();
+        assert!(pdf_text_while(&exe, &marker, 0, || !marker.exists()).is_none());
+        assert!(marker.exists(), "exercise an already running helper");
+        assert!(start.elapsed() < Duration::from_secs(3), "cancelled request occupied the worker until timeout");
+    }
+
+    #[test]
+    fn a_completed_helper_has_already_been_reaped() {
+        let mut child = PreviewProcess::spawn(&mut Command::new("true")).unwrap();
+        child.wait_until(Duration::from_secs(5), || true).unwrap();
+        assert!(child.child.is_none());
+    }
+
     #[cfg(unix)]
     #[test]
     fn hung_child_is_killed_and_reaped_at_deadline() {
         let mut child = PreviewProcess::spawn(Command::new("/bin/sleep").arg("30")).unwrap();
         assert_eq!(
             child
-                .wait_until(Duration::from_millis(50))
+                .wait_until(Duration::from_millis(50), || true)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::TimedOut

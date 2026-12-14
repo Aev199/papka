@@ -494,10 +494,35 @@ fn check_sidebar_homonyms(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) 
     assert!(contexts.iter().all(|r|r.left()==px(40.) && r.size.width>px(20.)));
     assert!(contexts[0].size.width<contexts[1].size.width);
     assert!(contexts[2].size.width<contexts[3].size.width);
+    // The disambiguating project label belongs to the entire row. Both
+    // quick-open gestures must leave the original visit intact and focused
+    // for keyboard navigation as soon as the new tab is closed.
+    let tabs = entity.read(cx).browser.tab_count();
+    for (index, folder) in [(1, &pinned[1]), (3, &visits[1])] {
+        let position = contexts[index].center();
+        for button in [MouseButton::Middle, MouseButton::Left] {
+            let modifiers = gpui::Modifiers { control:button==MouseButton::Left, ..Default::default() };
+            win.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                button, position, modifiers, click_count:1, ..Default::default()
+            }), cx);
+            win.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                button, position, modifiers, click_count:1
+            }), cx);
+            draw(win,cx);
+            let ui = entity.read(cx);
+            assert_eq!(ui.browser.tab_count(),tabs+1,"{button:?} on {folder:?}");
+            assert_eq!(ui.pane_path(side),*folder);
+            assert!(ui.focus_handle.is_focused(win));
+            send_key(win,cx,"ctrl-w");
+            assert_eq!(entity.read(cx).browser.tab_count(),tabs);
+            assert_eq!(entity.read(cx).pane_path(side),initial);
+        }
+    }
     press_at(win,cx,MouseButton::Left,contexts[1].center());
     assert_eq!(entity.read(cx).pane_path(side),pinned[1]);
     click("sidebar-context",win,cx);
     assert_eq!(entity.read(cx).pane_path(side),visits[1]);
+    assert_eq!(entity.read(cx).browser.tab_count(),tabs);
     entity.update(cx,|ui,cx| {
         assert_eq!(ui.favorites,pinned);
         ui.navigate_side(side,&initial,None,cx);
