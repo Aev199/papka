@@ -63,3 +63,36 @@ fn destination_collision_refuses_to_overwrite() {
     assert_eq!(fs::read(&src).unwrap(), b"source");
     assert_eq!(fs::read(&dst).unwrap(), b"existing");
 }
+
+#[test]
+fn extra_arguments_never_change_files_or_start_an_audit_job() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
+    let src = root.join("source file.txt");
+    let short = root.join("short");
+    fs::write(&src, b"keep").unwrap();
+    let source = src.to_str().unwrap();
+    let destination = short.to_str().unwrap();
+    for args in [
+        ["move", source, destination, "name.txt"],
+        ["copy", source, destination, "name.txt"],
+        ["rename", source, destination, "name.txt"],
+        ["mkdir", root.to_str().unwrap(), "short", "name"],
+        ["trash", source, "--confirm", "another.txt"],
+    ] {
+        let result = fmctl(root, &args);
+        assert!(!result.status.success(), "{args:?} incorrectly succeeded");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("Unexpected argument"), "{args:?}");
+        assert_eq!(fs::read(&src).unwrap(), b"keep");
+        assert!(!short.exists());
+        assert!(!root.join("Papka").exists());
+    }
+
+    // A quoted path arrives as one argument, including the spaces.
+    let full = root.join("short name.txt");
+    let result = fmctl(root, &["move", source, full.to_str().unwrap()]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(fs::read(full).unwrap(), b"keep");
+    assert!(!src.exists());
+    assert!(!short.exists());
+}

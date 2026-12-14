@@ -301,6 +301,25 @@ pub(super) fn check_key_scope(win: &mut Window, cx: &mut App, entity: &Entity<Ex
     check(cx,"copy");
     send_key(win,cx,"escape");
     assert!(entity.read(cx).quick_look.is_none());
+
+    // Headless GPUI discards text clipboard writes. Check the real text
+    // source and separately ensure Ctrl+C cannot reach files during the fade.
+    send_key(win,cx,"space");
+    entity.update(cx,|ui,_| ui.quick_look.as_mut().unwrap()
+        .stage(crate::quick_look::QuickContent::Text("preview B".into())));
+    draw(win,cx);
+    send_key(win,cx,"ctrl-a");
+    assert_eq!(entity.read(cx).selected_text_for_copy().as_deref(),Some("preview B"));
+    clipboard::write_files(std::slice::from_ref(&c),false).unwrap();
+    theme::set_animations(true);
+    send_key(win,cx,"escape");
+    assert!(entity.read(cx).quick_look.is_some());
+    assert!(entity.read(cx).selected_text_for_copy().is_none());
+    send_key(win,cx,"ctrl-c");
+    assert_eq!(clipboard::read_files().unwrap().unwrap().paths,[c.clone()]);
+    theme::set_animations(false);
+    draw(win,cx);
+    assert!(entity.read(cx).quick_look.is_none());
     send_key(win,cx,"ctrl-c");
     assert_eq!(clipboard::read_files().unwrap().unwrap().paths, [a.clone(),b.clone()]);
     send_key(win,cx,"ctrl-a");

@@ -18,6 +18,16 @@ fn path(values: &mut impl Iterator<Item = String>, name: &str) -> io::Result<Pat
     Ok(PathBuf::from(argument(values, name)?))
 }
 
+// A path split at a space must not turn a move into a successful move
+// to a different name. Check before preparing a plan or opening the journal.
+fn require_end(mut args: impl Iterator<Item = String>) -> io::Result<()> {
+    if args.next().is_some() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "Unexpected argument. Enclose paths containing spaces in quotes."));
+    }
+    Ok(())
+}
+
 /// Use exactly the same SQLite journal and cross-process lock as GPUI.
 fn execute_audited(plan: Plan) -> io::Result<filemanager_core::operations::Receipt> {
     let journal = OperationJournal::open(OperationJournal::default_path())?;
@@ -121,6 +131,7 @@ fn run() -> io::Result<()> {
         "copy" | "move" | "rename" => {
             let source = path(&mut args, "source")?;
             let destination = path(&mut args, "destination")?;
+            require_end(args)?;
             let action = match command.as_str() {
                 "copy" => Action::Copy,
                 "move" => Action::Move,
@@ -134,6 +145,7 @@ fn run() -> io::Result<()> {
         "mkdir" => {
             let parent = path(&mut args, "parent folder")?;
             let name = argument(&mut args, "new folder name")?;
+            require_end(args)?;
             filemanager_core::operations::validate_leaf_name(&name)?;
             let destination = parent.join(&name);
             let plan = Plan::prepare(Action::CreateFolder, &parent, Some(&destination))?;
@@ -145,6 +157,7 @@ fn run() -> io::Result<()> {
             if argument(&mut args, "--confirm")? != "--confirm" {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "Use --confirm to recycle"));
             }
+            require_end(args)?;
             let plan = Plan::prepare(Action::Recycle, &source, None)?;
             execute_audited(plan)?;
             println!("Moved to the system Recycle Bin.");

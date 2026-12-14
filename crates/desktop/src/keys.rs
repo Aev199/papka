@@ -1766,13 +1766,19 @@ impl Explorer {
         cx.notify();
     }
 
-    pub(crate) fn key_clipboard_copy(&mut self, _: &ClipboardCopy, _: &mut Window, cx: &mut Context<Self>) {
-        let text = if let Some(look) = &self.quick_look {
+    pub(super) fn selected_text_for_copy(&self) -> Option<String> {
+        if let Some(look) = &self.quick_look {
+            // The closing preview is still painted but no longer owns a
+            // copy target. Apply the same guard as file and path copies.
+            self.current_preview_path()?;
             if look.pdf.expanded { look.pdf.selected() } else { look.selection.selected() }
         } else if self.show_inspector && self.selected == self.inspector.path {
             self.inspector.selection.selected()
-        } else { None };
-        if let Some(text) = text {
+        } else { None }
+    }
+
+    pub(crate) fn key_clipboard_copy(&mut self, _: &ClipboardCopy, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text_for_copy() {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
             return;
         }
