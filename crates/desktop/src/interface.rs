@@ -65,6 +65,8 @@ fn toggle_flag(s: &mut Settings, index: usize) {
 }
 
 pub(crate) struct Settings {
+    pub page: usize,
+    filters: Vec<(Entity<InputState>, Entity<InputState>)>,
     pub focus: gpui::FocusHandle,
     pub selected: usize,
     pub draft: Preferences,
@@ -348,7 +350,17 @@ impl Explorer {
         }
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let filters = (0..crate::kind_filter::GROUP_COUNT).map(|index| {
+            let group = self.kinds.custom.get(index).cloned().unwrap_or_default();
+            let name = cx.new(|cx| InputState::new(window, cx).placeholder("Название"));
+            let values = cx.new(|cx| InputState::new(window, cx).placeholder("Расширения"));
+            name.update(cx, |input, cx| input.set_value(group.name, window, cx));
+            values.update(cx, |input, cx| input.set_value(group.extensions.join(", "), window, cx));
+            (name, values)
+        }).collect();
         self.settings = Some(Settings {
+            filters,
+            page: 0,
             focus,
             selected: 0,
             draft: Preferences {
@@ -395,14 +407,14 @@ impl Explorer {
         true
     }
     pub(crate) fn settings_move(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if let Some(s) = self.settings.as_mut().filter(|s| !s.saving) {
+        if let Some(s) = self.settings.as_mut().filter(|s| !s.saving && s.page == 0) {
             let at = SETTING_ORDER.iter().position(|&index| index == s.selected).unwrap_or(0);
             s.selected = SETTING_ORDER[at.saturating_add_signed(delta).min(SETTING_ORDER.len() - 1)];
             cx.notify();
         }
     }
     pub(crate) fn settings_toggle(&mut self, cx: &mut Context<Self>) {
-        if let Some(s) = self.settings.as_mut().filter(|s| !s.saving) {
+        if let Some(s) = self.settings.as_mut().filter(|s| !s.saving && s.page == 0) {
             let index = s.selected;
             toggle_flag(s, index);
             cx.notify();
@@ -415,6 +427,28 @@ impl Explorer {
         if settings.saving {
             return;
         }
+        let mut groups = Vec::<crate::kind_filter::ExtensionGroup>::new();
+        for (index, (name, values)) in settings.filters.iter().enumerate() {
+            let parsed = crate::kind_filter::ExtensionGroup::parse(
+                name.read(cx).value().as_ref(), values.read(cx).value().as_ref());
+            let result = parsed.and_then(|group| {
+                if !group.name.is_empty() && (groups.iter().any(|g| g.name.to_lowercase() == group.name.to_lowercase())
+                    || filemanager_core::kinds::Kind::ALL.iter().any(|k| k.name().to_lowercase() == group.name.to_lowercase())) {
+                    return Err("Название уже используется");
+                }
+                Ok(group)
+            });
+            match result {
+                Ok(group) => groups.push(group),
+                Err(message) => {
+                    settings.page = 1;
+                    settings.error = Some(format!("Группа {} — {message}", index + 1));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        let encoded = crate::kind_filter::KindFilters::encode(&groups);
         settings.saving = true;
         settings.error = None;
         let prefs = settings.draft;
@@ -437,6 +471,7 @@ impl Explorer {
                     store.set_value(theme::ACCENT_DARK_KEY, theme::ACCENT_SCHEMES[accent_dark].key)?;
                     store.set_value(theme::ACCENT_LIGHT_KEY, theme::ACCENT_SCHEMES[accent_light].key)?;
                     store.set_history_recording_enabled(history_recording)?;
+                    store.set_value(crate::kind_filter::CUSTOM_KEY, &encoded)?;
                     // Wait for any old observation off the UI thread. Merely
                     // detaching the watcher would leave inspector jobs writing.
                     *filemanager_core::guard::lock(&recording) = history_recording;
@@ -450,6 +485,7 @@ impl Explorer {
                         settings.error = Some(format!("Не удалось сохранить настройки: {error}"));
                     }
                 } else {
+                    this.kinds.update_groups(groups);
                     this.set_update_preferences(update_auto, update_channel);
                     this.set_system_icons(system_icons);
                     this.set_stack_versions(stack_versions);
@@ -663,16 +699,77 @@ impl Explorer {
                     .child(div().px_2().pb_1().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
                         .child("Если программе закрыт интернет, обновление берётся из файла Papka.exe, скачанного браузером в «Загрузки».")));
             }
-            if let Some(error) = settings.error.as_ref() {
-                body = body.child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER)).child(error.clone()));
+            if settings.page == 1 {
+                body = section("ГРУППЫ РАСШИРЕНИЙ")
+                    .child(div().px_2().py_2().text_color(rgb(TEXT_MUTED))
+                        .child("Задайте имя и расширения через запятую. Например, «Расчёты» и «p3d, p2dx, mgt». Очистите оба поля, чтобы удалить группу."))
+                    .children(settings.filters.iter().enumerate().map(|(index, (name, values))| {
+                        div().flex().items_center().gap_2().py_1().flex_none()
+                            .child(div().text_color(rgb(TEXT_DIM)).child((index + 1).to_string()))
+                            .child(div().w(px(155.)).flex_none().child(Input::new(name)))
+                            .child(div().flex_1().min_w_0().child(Input::new(values)))
+                    }))
+                    .child(div().px_2().pt_2().text_color(rgb(TEXT_MUTED))
+                        .child("Выбор группы — кнопка фильтра внизу окна. Папки остаются видимыми. Изменённый фильтр нужно выбрать заново."));
+            } else if settings.page == 2 {
+                let row = |label: &'static str, keys: &'static str| {
+                    div().flex().flex_none().items_center().gap_2().px_2().py_1()
+                        .child(div().flex_1().min_w_0().child(label))
+                        .child(div().flex_none().px_2().rounded_sm().bg(rgb(HOVER)).child(keys))
+                };
+                body = section("СПИСОК И БЫСТРЫЙ ПРОСМОТР");
+                for (label, keys) in [
+                    ("Команды и поиск по сочетанию", "Ctrl+K / Ctrl+Shift+P"),
+                    ("Фильтр текущей папки", "Начните вводить имя"),
+                    ("Искать введённое во вложенных папках", "Shift+Enter"),
+                    ("На уровень выше из списка", "Backspace"),
+                    ("Открыть выбранное", "Enter"),
+                    ("Просмотр, в том числе Markdown", "Пробел"),
+                    ("Соседний файл в просмотре", "↑ / ↓"),
+                    ("Выйти из просмотра или меню", "Esc"),
+                    ("Выделить всё", "Ctrl+A"),
+                    ("Расширить выделение", "Shift + стрелки"),
+                    ("До начала или конца списка", "Shift+Home / End"),
+                    ("Выделить страницу", "Shift+PgUp / PgDn"),
+                    ("Копировать, вырезать, вставить", "Ctrl+C / X / V"),
+                    ("Копировать путь", "Ctrl+Shift+C"),
+                    ("Отложить для переноса", "Ctrl+Shift+D"),
+                    ("Удалить с подтверждением", "Delete"),
+                    ("Отменить последнюю операцию", "Ctrl+Z"),
+                    ("Предыдущая или следующая вкладка", "Ctrl+PgUp / PgDn"),
+                    ("Показать скрытые файлы", "Ctrl+."),
+                ] {
+                    body = body.child(row(label, keys));
+                }
+                let mut group = "";
+                for command in commands("").into_iter().filter(|command| !command.shortcut.is_empty()) {
+                    if group != command.group {
+                        group = command.group;
+                        body = body.child(div().pt_3().px_2().text_color(rgb(TEXT_DIM))
+                            .text_size(px(ui::CAPTION_TEXT)).child(group.to_uppercase()));
+                    }
+                    body = body.child(row(command.label, command.shortcut));
+                }
             }
-            // Only the options scroll; the title and the buttons stay put.
+            let tabs = ["Общие", "Фильтры", "Клавиши"].into_iter().enumerate().map(|(page, title)| {
+                crate::view::choice_chip(("settings-tab", page), title, settings.page == page)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(s) = this.settings.as_mut().filter(|s| !s.saving) {
+                            s.page = page;
+                            window.focus(&s.focus, cx);
+                            cx.notify();
+                        }
+                    }))
+            }).collect::<Vec<_>>();
             div().flex().flex_col().gap_3().min_h_0().text_size(px(ui::BODY_TEXT))
-                .child(div().text_size(px(ui::DIALOG_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).child("Настройки"))
-                .child(div().id("settings-options").flex_1().min_h_0().overflow_y_scroll().child(body))
+                .child(div().flex().items_center().gap_2().flex_none()
+                    .child(div().flex_1().text_size(px(ui::DIALOG_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).child("Настройки"))
+                    .children(tabs))
+                .child(div().id(("settings-options",settings.page)).flex_1().min_h_0().overflow_y_scroll().child(body))
+                .when_some(settings.error.clone(), |body, error| body.child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER)).child(error)))
                 .child(div().flex().items_center().gap_2()
                     .child(div().flex_1().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
-                        .child("↑ ↓ выбор · Пробел переключить · Enter сохранить"))
+                        .child(match settings.page { 1 => "Фильтры применяются после сохранения", 2 => "Esc — закрыть без сохранения", _ => "↑ ↓ выбор · Пробел переключить" }))
                     .child(crate::view::text_button("cancel-settings", "Отмена", crate::view::ButtonKind::Ghost)
                         .on_click(cx.listener(|this, _, window, cx| { this.dismiss_interface(window, cx); })))
                     .child(crate::view::text_button("apply-settings", if settings.saving { "Сохранение…" } else { "Сохранить" },
@@ -708,10 +805,10 @@ impl Explorer {
                     cx.listener(|_, _, _, cx| cx.stop_propagation()),
                 )
                 .child(
-                    body.id("interface-body").w(px(if palette.is_some() { 560. } else { 520. }))
+                    body.id("interface-body").w(px(if palette.is_some() { 560. } else { 570. }))
                         .max_w_full()
                         // The settings scroll on a small screen.
-                        .when(palette.is_none(), |body| body.p_4().max_h(px(available)).flex().flex_col())
+                        .when(palette.is_none(), |body| body.p_4().h(px(available.min(620.))).flex().flex_col())
                         .when(palette.is_some(), |body| body.max_h(px(available)).overflow_hidden())
                         .rounded(px(ui::PANEL_RADIUS))
                         .bg(rgb(RAISED))

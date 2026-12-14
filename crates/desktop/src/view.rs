@@ -1080,6 +1080,8 @@ impl Explorer {
         let render_body = |content:&QuickContent,pose:(f32,gpui::Point<f32>)| -> AnyElement { match content {
             QuickContent::Loading => div().text_color(rgb(TEXT_DIM)).child("Загрузка…").into_any_element(),
             QuickContent::Image(file) => zoomed(file,pose),
+            QuickContent::Markdown(doc) => div().id(SharedString::from(format!("markdown-{}-{}", path.display(), look.markdown_raw)))
+                .size_full().overflow_y_scroll().p_4().child(doc.render(look.markdown_raw)).into_any_element(),
             QuickContent::Text(text) => div().id("quick-look-text").size_full().overflow_y_scroll().p_3()
                 .font_family("Consolas").text_size(px(ui::SECONDARY_TEXT)).line_height(px(18.)).text_color(rgb(TEXT))
                 .child(text.clone()).into_any_element(),
@@ -1098,6 +1100,7 @@ impl Explorer {
             .child(div().absolute().inset_0().opacity(content_alpha).child(render_body(&look.content,(look.zoom,look.pan))));
         // Under a PDF: pages; under a workbook: its sheets.
         let footer: AnyElement = match &look.content {
+            QuickContent::Markdown(doc) => div().child(if doc.truncated { "Markdown · показано начало" } else { "Markdown" }).into_any_element(),
             QuickContent::Word(preview) => div().child(if preview.truncated {
                 "Начало документа · без исходного оформления"
             } else { "Текст документа · без исходного оформления" }).into_any_element(),
@@ -1185,6 +1188,14 @@ impl Explorer {
             .on_mouse_down(MouseButton::Left, |_,_,cx| cx.stop_propagation())
             .child(div().h(px(40.)).flex_none().px_3().flex().items_center().gap_2().border_b_1().border_color(rgb(BORDER))
                 .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(name))
+                .when(matches!(look.content, QuickContent::Markdown(_)), |bar| bar.child(
+                    text_button("markdown-mode", if look.markdown_raw { "С оформлением" } else { "Исходный текст" }, ButtonKind::Ghost)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(look) = this.quick_look.as_mut() {
+                                look.markdown_raw = !look.markdown_raw;
+                                cx.notify();
+                            }
+                        }))))
                 .when(document, |bar| bar.child(text_button("quick-look-preview", "Подробный предпросмотр", ButtonKind::Ghost)
                     .on_click(cx.listener(move |this,_,_,cx| {
                         if this.take_current_preview(&preview,cx) { this.open_document_preview(preview.clone(),cx); }
@@ -1344,7 +1355,12 @@ impl Explorer {
         let path = self.pane_path(side);
         let chain = browser::ancestors_from_root(&path);
         // Four fixed navigation buttons, row padding, spacer, gaps and crumb padding.
-        let available = self.pane_width_for(side) - 4. * ui::TOOLBAR_BUTTON_SIZE - 56.;
+        let width = self.pane_width_for(side);
+        let available = if width < 300. {
+            width - 3. * ui::TOOLBAR_BUTTON_SIZE - 40.
+        } else {
+            width - 4. * ui::TOOLBAR_BUTTON_SIZE - 56.
+        };
         let (start, ancestor_width, current_width) = crate::layout::breadcrumb_layout(available, chain.len());
         let mut crumbs = div().id("breadcrumbs").flex_1().min_w_0().h(px(30.)).px_1()
             .flex().items_center().gap_0p5().overflow_hidden().rounded(px(ui::CONTROL_RADIUS))
@@ -1530,12 +1546,12 @@ impl Explorer {
                 .when(can_up, |button| button.on_click(cx.listener(move |this, _, window, cx| {
                     this.focus_group(side,cx); this.go_up(cx); window.focus(&this.focus_handle,cx);
                 }))))
-            .child(div().w_2())
+            .when(self.pane_width_for(side) >= 300., |bar| bar.child(div().w_2()))
             .child(self.breadcrumbs(side,cx))
-            .child(icon_button("favorite-current","fm/star.svg",
+            .when(self.pane_width_for(side) >= 300., |bar| bar.child(icon_button("favorite-current","fm/star.svg",
                 if self.favorites.contains(&pane.path) {"Убрать из избранного"} else {"Добавить в избранное"},
                 self.favorites.contains(&pane.path),true)
-                .on_click(cx.listener(move |this,_,_,cx| {let path=this.pane_path(side);this.toggle_favorite(&path,cx);})))
+                .on_click(cx.listener(move |this,_,_,cx| {let path=this.pane_path(side);this.toggle_favorite(&path,cx);}))))
     }
 
     // ------------------------------------------------------------- sidebar
@@ -2337,7 +2353,7 @@ impl Explorer {
                 } else if filtered {
                     let mut terms = Vec::new();
                     if quick { terms.push(format!("Имя содержит «{}»", self.filter)); }
-                    if let Some(kind) = self.kinds.get(side) { terms.push(format!("Тип: {}", kind.name())); }
+                    if let Some(kind) = self.kinds.get(side) { terms.push(format!("Тип: {}", self.kinds.title(kind))); }
                     if let Some(label) = self.label_filter(side) { terms.push(format!("Метка: {}", label.name())); }
                     (icon("fm/filter.svg", TEXT_MUTED), "Нет совпадений", Some(terms.join(" · ")))
                 } else {
@@ -3354,7 +3370,7 @@ impl Explorer {
         // Text is only a bounded snippet, not an editor. Give it its own
         // scroll identity so another selected file opens at the start.
         let expected_text=entry.extension().is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(),
-            "txt"|"md"|"csv"|"log"|"ini"|"json"|"xml"|"yaml"|"yml"|"toml"|"rs"|"py"|"js"|"ts"|"html"|"css"));
+            "txt"|"md"|"markdown"|"mkd"|"mdown"|"csv"|"log"|"ini"|"json"|"xml"|"yaml"|"yml"|"toml"|"rs"|"py"|"js"|"ts"|"html"|"css"));
         let text=self.inspector.preview.as_ref().filter(|(kind,_)|kind=="text");
         if text.is_some() || (expected_text && self.inspector.loading) {
             let mut frame=div().relative().h(px(ui::INSPECTOR_TEXT_HEIGHT)).min_w_0().flex_none()
@@ -3372,7 +3388,7 @@ impl Explorer {
                     .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child("Загрузка текста…"));
             }
             return div().flex().flex_col().gap_1()
-                .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child("Начало файла"))
+                .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child(if crate::markdown_preview::supports(&entry.path) { "Markdown · Пробел для просмотра" } else { "Начало файла" }))
                 .child(frame).into_any_element();
         }
         if let Some((kind,description))=&self.inspector.preview {
@@ -3584,11 +3600,11 @@ impl Explorer {
                     this.open_menu(gpui::point(event.position.x, event.position.y - px(8.)), MenuTarget::Kinds, cx);
                 }))
             }))
-            .when_some(self.kinds.get(self.browser.active).filter(|_| !card), |this, kind| this.child(
+            .when_some(self.kinds.get(self.browser.active).filter(|_| !card).map(|kind| self.kinds.title(kind)), |this, title| this.child(
                 chrome_control("kind-filter-chip").flex_none().h(px(ui::STATUS_BUTTON_SIZE)).flex().items_center()
                     .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(HOVER)).text_color(rgb(TEXT))
-                    .when(kind_caption > 0., |chip| chip.child(div().pl_1().max_w(px(kind_caption)).truncate().child(kind.name())))
-                    .tooltip(move |window,cx| Tooltip::new(format!("Тип: {} · Показать файлы всех типов", kind.name())).build(window,cx))
+                    .when(kind_caption > 0., |chip| chip.child(div().pl_1().max_w(px(kind_caption)).truncate().child(title.clone())))
+                    .tooltip(move |window,cx| Tooltip::new(format!("Тип: {} · Показать файлы всех типов", title)).build(window,cx))
                     .child(chrome_control("kind-filter-clear").flex_none().size(px(ui::STATUS_BUTTON_SIZE)).rounded(px(ui::CONTROL_RADIUS)).flex().items_center().justify_center()
                         .cursor_pointer().hover(|style| style.bg(rgb(PRESSED)))
                         .child(small_icon("fm/x.svg", TEXT_MUTED))
@@ -4286,7 +4302,7 @@ impl Explorer {
                 let here = self.kinds_here();
                 if here.is_empty() && chosen.is_none() {
                     list = list.child(div().h(px(28.)).px_2().flex().items_center().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM))
-                        .child("Здесь нет чертежей, PDF, документов, таблиц, изображений и архивов"));
+                        .child("Нет файлов известных типов"));
                 }
                 for (index, (kind, count)) in here.into_iter().enumerate() {
                     let current = chosen == Some(kind);
@@ -4294,7 +4310,7 @@ impl Explorer {
                         .text_size(px(ui::BODY_TEXT)).text_color(rgb(TEXT)).cursor_pointer().hover(|style| style.bg(rgb(HOVER)))
                         .when(current, |row| row.bg(rgb(ACCENT_SOFT)))
                         .child(small_icon(if current { "fm/check.svg" } else { "fm/filter.svg" }, if current { ACCENT } else { TEXT_MUTED }))
-                        .child(div().flex_1().min_w_0().truncate().child(kind.name()))
+                        .child(div().flex_1().min_w_0().truncate().child(self.kinds.title(kind)))
                         .child(div().flex_none().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM)).child(count.to_string()))
                         .menu_action(menu, format!("kind-{index}"), true, None, cx, move |this, _, _, cx| this.set_kind_filter((!current).then_some(kind), cx)));
                 }
@@ -4302,6 +4318,13 @@ impl Explorer {
                     list = list.child(Self::separator()).child(Self::menu_item("kind-all", "fm/x.svg", "Все типы", "", false, true)
                         .menu_action(menu, "kind-all", true, None, cx, |this, _, _, cx| this.set_kind_filter(None, cx)));
                 }
+                list = list.child(Self::separator()).child(
+                    Self::menu_item("kind-settings", "fm/settings.svg", "Настроить фильтры…", "", false, true)
+                        .menu_action(menu, "kind-settings", true, None, cx, |this, _, window, cx| {
+                            this.context_menu = None;
+                            this.open_settings(window, cx);
+                            if let Some(settings) = &mut this.settings { settings.page = 1; }
+                        }));
             }
             MenuTarget::Recent(path) => {
                 let (open, tab, forget, star) = (path.clone(), path.clone(), path.clone(), path.clone());
@@ -5447,13 +5470,13 @@ const TOUR: &[(&str, &[(&str, &str)])] = &[
     ("ФАЙЛЫ", &[
         ("Перетаскивание", "на том же диске — перенос, на другом — копия"),
         ("+Ctrl  +Shift", "при перетаскивании: копия, перенос"),
-        ("F2", "переименовать"),
-        ("Del  Ctrl+Z", "в Корзину, отменить"),
+        ("F2  Пробел", "переименовать, быстрый просмотр"),
+        ("Del  Ctrl+Z", "удалить с подтверждением, отменить"),
     ]),
     ("ПОИСК И СВЕДЕНИЯ", &[
         ("Набор букв", "фильтр по имени в этой папке"),
         ("Ctrl+F", "поиск во вложенных папках"),
-        ("Ctrl+K", "все команды и их клавиши"),
+        ("Ctrl+K", "команды · Ctrl+, → Клавиши — справка"),
         ("Ctrl+I", "сведения о файле и лента изменений папки"),
     ]),
 ];

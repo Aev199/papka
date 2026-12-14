@@ -156,18 +156,18 @@ pub struct Plan {
 /// a user has queued an operation. Identity-by-open-handle comes later.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SourceStamp {
+    origin: crate::browser::EntryOrigin,
     is_dir: bool,
     size: u64,
     modified: Option<SystemTime>,
-    created: Option<SystemTime>,
 }
 impl SourceStamp {
     fn read(meta: &fs::Metadata) -> Self {
         Self {
+            origin: crate::browser::EntryOrigin::read(meta),
             is_dir: meta.is_dir(),
             size: meta.len(),
             modified: meta.modified().ok(),
-            created: meta.created().ok(),
         }
     }
 }
@@ -384,7 +384,9 @@ impl Plan {
     fn matches_listed(&self, entry: &crate::browser::Entry) -> bool {
         let stamp = &self.stamp;
         !entry.is_symlink && entry.is_directory == stamp.is_dir
-            && (stamp.is_dir || (entry.size == stamp.size && entry.modified == stamp.modified))
+            && entry.origin == Some(stamp.origin)
+            && entry.modified.is_some() && entry.modified == stamp.modified
+            && (stamp.is_dir || entry.size == stamp.size)
     }
 
     pub fn prepare_new_document(parent: &Path, destination: &Path, data: Arc<[u8]>) -> io::Result<Self> {
@@ -1539,6 +1541,18 @@ mod tests {
         assert!(queue.run_all_audited(&CopyControl::default(), &journal)[0].1.is_ok());
         assert_eq!(fs::read(&dest).unwrap(), b"recorded bytes");
         assert_eq!(journal.mark_interrupted().unwrap(), 0);
+    }
+
+    #[test]
+    fn changed_directory_cannot_be_approved_from_an_old_row() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("РД");
+        fs::create_dir(&path).unwrap();
+        let mut listed = crate::browser::scan_directory(root.path(), 8).unwrap().entries.remove(0);
+        assert!(Plan::prepare_listed_removal(&listed).unwrap().is_some());
+        listed.modified = Some(std::time::UNIX_EPOCH);
+        assert!(Plan::prepare_listed_removal(&listed).unwrap().is_none());
+        assert!(Plan::prepare_listed_rename(&listed, &root.path().join("new")).unwrap().is_none());
     }
 
     #[test]

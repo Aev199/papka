@@ -16,7 +16,7 @@ pub fn file_icon(extension: Option<&str>) -> (&'static str, u32) {
         "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "svg" | "ico"
         | "heic" => ("fm/image.svg", KIND_IMAGE),
         "pdf" => ("fm/file-text.svg", KIND_PDF),
-        "doc" | "docx" | "rtf" | "odt" | "txt" | "md" => ("fm/file-text.svg", KIND_DOCUMENT),
+        "doc" | "docx" | "rtf" | "odt" | "txt" | "md" | "markdown" | "mdown" | "mkd" => ("fm/file-text.svg", KIND_DOCUMENT),
         "xls" | "xlsx" | "xlsm" | "csv" | "ods" => ("fm/kind-sheet.svg", KIND_SHEET),
         "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" => ("fm/archive.svg", KIND_ARCHIVE),
         "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" => ("fm/film.svg", KIND_MEDIA),

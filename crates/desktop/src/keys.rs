@@ -196,7 +196,7 @@ impl Explorer {
             indices.retain(|&row| listing.entries[row].is_directory || self.label_of(&listing.entries[row].path) == Some(label));
         }
         if let Some(kind) = kind_filter {
-            indices.retain(|&row| listing.entries[row].is_directory || filemanager_core::kinds::Kind::of(&listing.entries[row].path) == Some(kind));
+            indices.retain(|&row| listing.entries[row].is_directory || self.kinds.matches(kind, &listing.entries[row].path));
         }
         if manual { self.manual_orders.apply(folder, &listing.entries, &mut indices); }
         // Versions of one document fold into its newest file unless manual order is enabled.

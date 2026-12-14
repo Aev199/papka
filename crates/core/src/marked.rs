@@ -224,7 +224,7 @@ fn selected_bytes_follow_marks_and_snapshot_without_guessing_folder_sizes() {
         entries: [("a", size, false), ("b", 3, false), ("dir", 0, true)].into_iter()
             .map(|(name, size, is_directory)| crate::browser::Entry {
                 path: name.into(), name: name.into(), size, is_directory,
-                is_symlink: false, hidden: false, modified: None,
+                is_symlink: false, origin: None, hidden: false, modified: None,
             }).collect(),
     });
     let first = snapshot(2);

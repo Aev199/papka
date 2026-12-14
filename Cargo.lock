@@ -1900,6 +1900,7 @@ dependencies = [
  "gpui_ce_components",
  "gpui_ce_components_assets",
  "gpui_ce_platform",
+ "markdown",
  "open",
  "raw-window-handle",
  "winresource",

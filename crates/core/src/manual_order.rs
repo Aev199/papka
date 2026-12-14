@@ -97,7 +97,7 @@ mod tests {
 
     fn entry(path: &Path, directory: bool) -> Entry {
         Entry { name: path.file_name().unwrap().to_string_lossy().into_owned(),
-            path: path.to_path_buf(), is_directory: directory, is_symlink: false,
+            path: path.to_path_buf(), is_directory: directory, is_symlink: false, origin: None,
             hidden: false, size: 0, modified: None }
     }
 

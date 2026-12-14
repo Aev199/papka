@@ -63,6 +63,11 @@ impl Explorer {
             cx.notify();
             return;
         };
+        if sources.iter().any(|entry| entry.origin.is_none()) {
+            self.status = archives::READ_ONLY.into();
+            cx.notify();
+            return;
+        }
         self.context_menu = None;
         self.bulk_rename_errors = Arc::default();
         self.renaming = None;

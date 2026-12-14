@@ -51,6 +51,7 @@ mod feed;
 mod labels;
 mod jump;
 mod archives;
+mod markdown_preview;
 mod version_rules;
 mod thumbs;
 mod appearance;
@@ -770,7 +771,7 @@ impl Explorer {
                 .map(|text| text.lines().map(PathBuf::from).collect()).unwrap_or_default(),
             stays: jump::Stays::new(workspaces.as_ref().and_then(|store| store.value(projects::VISITS).ok().flatten())
                 .map(|text| filemanager_core::jump::Visits::parse(&text)).unwrap_or_default()),
-            kinds: Default::default(),
+            kinds: kind_filter::KindFilters::load(workspaces.as_ref().and_then(|store| store.value(kind_filter::CUSTOM_KEY).ok().flatten()).as_deref()),
             drives: places::drives(),
             network: Default::default(),
             drive_space: HashMap::new(),
@@ -1907,11 +1908,6 @@ impl Explorer {
             cx.notify();
             return;
         }
-        if Self::any_in_archive(&self.selection()) {
-            self.status = archives::READ_ONLY.into();
-            cx.notify();
-            return;
-        }
         if self.selection().len() > 1 { self.begin_bulk_rename(window, cx); return; }
         self.context_menu = None;
         let Some(path) = &self.selected else {
@@ -1927,6 +1923,11 @@ impl Explorer {
             cx.notify();
             return;
         };
+        if source.origin.is_none() {
+            self.status = archives::READ_ONLY.into();
+            cx.notify();
+            return;
+        }
         let stem = current.rfind('.').filter(|dot| !source.is_directory && *dot > 0);
         self.rename_input.update(cx, |input, cx| {
             input.set_value(current.clone(), window, cx);
@@ -2275,11 +2276,6 @@ impl Explorer {
         // Request and approval are separate commands. Repeated Delete,
         // including keyboard auto-repeat, must never approve its own prompt.
         if self.confirm_recycle.is_some() { return; }
-        if Self::any_in_archive(&self.selection()) {
-            self.status = archives::READ_ONLY.into();
-            cx.notify();
-            return;
-        }
         if self.transfers.busy {
             self.status = "Дождитесь завершения текущей операции".into();
             cx.notify();
@@ -2304,6 +2300,11 @@ impl Explorer {
             cx.notify();
             return;
         };
+        if sources.iter().any(|entry| entry.origin.is_none()) {
+            self.status = archives::READ_ONLY.into();
+            cx.notify();
+            return;
+        }
         let tab = self.browser.active_tab().id();
         let request = Arc::new(());
         let identity = Arc::downgrade(&request);

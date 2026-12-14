@@ -148,7 +148,7 @@ pub fn commands(query: &str) -> Vec<CommandSpec> {
     .filter(|cmd| {
         let label = cmd.label.to_lowercase();
         // A word typed in the wrong keyboard layout ("dbl" for "вид") also matches.
-        words.iter().all(|w| label.contains(w.as_str()) || label.contains(&to_russian_layout(w)))
+        words.iter().all(|w| label.contains(w.as_str()) || label.contains(&to_russian_layout(w)) || cmd.shortcut.to_lowercase() == *w)
     })
     .collect()
 }

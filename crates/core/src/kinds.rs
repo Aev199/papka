@@ -11,6 +11,7 @@ pub enum Kind {
     Sheets,
     Images,
     Archives,
+    Custom(usize),
 }
 
 impl Kind {
@@ -24,6 +25,7 @@ impl Kind {
             Kind::Sheets => "Таблицы",
             Kind::Images => "Изображения",
             Kind::Archives => "Архивы",
+            Kind::Custom(_) => "Свой фильтр",
         }
     }
 
@@ -31,9 +33,10 @@ impl Kind {
         match self {
             Kind::Drawings => &["dwg", "dxf", "dwf", "dwfx", "dws", "dwt", "dgn", "rvt", "rfa", "rte", "ifc", "nwd", "nwc", "nwf", "pln", "pla", "skp", "step", "stp", "sat"],
             Kind::Pdf => &["pdf"],
-            Kind::Documents => &["doc", "docx", "docm", "rtf", "odt", "txt", "md", "ppt", "pptx", "odp"],
+            Kind::Documents => &["doc", "docx", "docm", "rtf", "odt", "txt", "md", "markdown", "mdown", "mkd", "ppt", "pptx", "odp"],
             Kind::Sheets => &["xls", "xlsx", "xlsm", "xlsb", "csv", "ods"],
             Kind::Images => &["png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp", "heic", "svg"],
+            Kind::Custom(_) => &[],
             Kind::Archives => &["zip", "7z", "rar", "tar", "gz", "bz2", "xz"],
         }
     }

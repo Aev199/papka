@@ -227,7 +227,7 @@ mod tests {
     fn inspector_distinguishes_empty_files_from_uncounted_folders() {
         use filemanager_core::browser::{Entry,Listing};
         let entry = |name:&str,is_directory:bool,size:u64| Entry {
-            name:name.into(),path:path(name),is_directory,is_symlink:false,size,modified:None,hidden:false,
+            name:name.into(),path:path(name),is_directory,is_symlink: false, origin: None,size,modified:None,hidden:false,
         };
         let listing = Listing { entries:vec![
             entry("A",true,0), entry("B",true,0), entry("plan.dwg",false,7),

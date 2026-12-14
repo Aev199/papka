@@ -269,6 +269,25 @@ fn canonical_directory(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryOrigin {
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64),
+}
+
+impl EntryOrigin {
+    pub(crate) fn read(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            created: meta.created().ok(),
+            #[cfg(unix)]
+            inode: (meta.dev(), meta.ino()),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub path: PathBuf,
@@ -276,6 +295,8 @@ pub struct Entry {
     /// For links and junctions this describes the target.
     pub is_directory: bool,
     pub is_symlink: bool,
+    /// None for virtual archive entries. No extra file opens during enumeration.
+    pub origin: Option<EntryOrigin>,
     /// Windows "hidden" attribute, or a dot-prefixed name elsewhere.
     pub hidden: bool,
     pub size: u64,
@@ -306,6 +327,7 @@ impl Entry {
             hidden: is_hidden(&name, metadata),
             size: if is_directory { 0 } else { effective.len() },
             modified: effective.modified().ok(),
+            origin: Some(EntryOrigin::read(effective)),
             name,
             path,
             is_directory,
@@ -447,7 +469,7 @@ mod tests {
             entries: (0..10_000).map(|i| {
                 let name = format!("{i:05}.txt");
                 Entry { path: folder.join(&name), name, is_directory: false, size: 0,
-                    modified: None, is_symlink: false, hidden: false }
+                    modified: None, is_symlink: false, origin: None, hidden: false }
             }).collect(),
         };
         let order: Vec<_> = (0..listing.entries.len()).collect();

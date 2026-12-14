@@ -15,6 +15,7 @@ pub(crate) enum QuickContent {
     Loading,
     Image(PathBuf),
     Text(String),
+    Markdown(Arc<crate::markdown_preview::Document>),
     Word(Arc<filemanager_core::word_text::Preview>),
     Message(String),
     /// A CSV file or a sheet of a workbook.
@@ -26,6 +27,7 @@ pub(crate) enum QuickContent {
 pub(crate) struct QuickLook {
     pub(crate) path: PathBuf,
     pub(crate) content: QuickContent,
+    pub(crate) markdown_raw: bool,
     pub(crate) sheet_scroll: gpui::ScrollHandle,
     /// Kept beneath the incoming body until its fade completes.
     pub(crate) previous: Option<QuickContent>,
@@ -108,7 +110,7 @@ impl QuickLook {
     pub(super) fn new(path: PathBuf, content: QuickContent) -> Self {
         let loading = matches!(&content, QuickContent::Loading);
         let transition = if loading { PreviewTransition::Stable } else { PreviewTransition::FadeIn(Instant::now()) };
-        Self { path, content, sheet_scroll:Default::default(), previous: None, zoom: 1., pan: gpui::point(0., 0.), frame: gpui::Bounds::default(), grab: None,
+        Self { path, content, markdown_raw: false, sheet_scroll:Default::default(), previous: None, zoom: 1., pan: gpui::point(0., 0.), frame: gpui::Bounds::default(), grab: None,
             request_id: NEXT_PREVIEW_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed), transition,
             request_pending: loading, shell:crate::layout_motion::Tween::default(), pending_content:None, closing:false,
             previous_pose:(1.,gpui::point(0.,0.)) }
@@ -262,6 +264,10 @@ fn load(path: &Path) -> QuickContent {
         return document_thumbnail(path);
     }
     match read_text(path) {
+        Some(text) if crate::markdown_preview::supports(path) => {
+            QuickContent::Markdown(Arc::new(crate::markdown_preview::Document::parse(
+                text, metadata.len() > TEXT_LIMIT as u64)))
+        }
         Some(text) => QuickContent::Text(text),
         None => QuickContent::Message("Быстрый просмотр для этого типа файлов недоступен.".into()),
     }

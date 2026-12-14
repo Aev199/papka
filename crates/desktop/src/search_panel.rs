@@ -388,7 +388,7 @@ impl Explorer {
         }
         // Keep matching filters and never change the global hidden-files preference.
         let kind = !entry.is_directory && self.kinds.get(side)
-            .is_some_and(|k| filemanager_core::kinds::Kind::of(&path) != Some(k));
+            .is_some_and(|k| !self.kinds.matches(k, &path));
         let label = !entry.is_directory && self.label_filter(side).is_some_and(|l| self.label_of(&path) != Some(l));
         if kind { self.set_kind_filter(None,cx); }
         if label { self.set_label_filter(None,cx); }

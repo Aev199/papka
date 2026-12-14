@@ -126,7 +126,7 @@ mod tests {
             name: name.into(),
             path: PathBuf::from(name),
             is_directory: dir,
-            is_symlink: false,
+            is_symlink: false, origin: None,
             hidden: false,
             size,
             modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(age)),

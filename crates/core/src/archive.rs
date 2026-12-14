@@ -155,7 +155,7 @@ pub fn listing(archive: &Path, inner: &str) -> io::Result<Listing> {
         let is_dir = deeper || item.is_dir;
         let path = inner_path(archive, &format!("{prefix}{name}"));
         let entry = children.entry(name.to_owned()).or_insert_with(|| Entry {
-            path, name: name.to_owned(), is_directory: is_dir, is_symlink: false, hidden: false,
+            path, name: name.to_owned(), is_directory: is_dir, is_symlink: false, origin: None, hidden: false,
             size: 0, modified: None,
         });
         if deeper {

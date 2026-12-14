@@ -217,7 +217,7 @@ pub fn wildcard(pattern: &str, text: &str) -> bool {
 }
 
 const TEXT_EXTENSIONS: &[&str] = &[
-    "txt", "md", "csv", "tsv", "log", "xml", "json", "ini", "cfg", "conf", "html", "htm", "css", "js", "ts",
+    "txt", "md", "markdown", "mdown", "mkd", "csv", "tsv", "log", "xml", "json", "ini", "cfg", "conf", "html", "htm", "css", "js", "ts",
     "rs", "py", "c", "cpp", "h", "hpp", "cs", "java", "sql", "yaml", "yml", "toml", "bat", "cmd", "ps1", "sh",
     "tex", "rtf", "lsp", "scr", "dxf", "svg", "vbs", "bas", "lisp", "dcl", "pat", "lin", "mif", "inp", "dat",
 ];

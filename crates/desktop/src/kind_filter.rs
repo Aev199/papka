@@ -11,6 +11,7 @@ use crate::Explorer;
 
 #[derive(Default)]
 pub(crate) struct KindFilters {
+    pub(crate) custom: Vec<ExtensionGroup>,
     by_pane: HashMap<GroupId, Kind>,
 }
 
@@ -43,8 +44,99 @@ impl Explorer {
     /// Kinds of the files in the active pane's folder, with counts.
     pub(crate) fn kinds_here(&self) -> Vec<(Kind, usize)> {
         let folder = self.pane_path(self.active_side());
-        self.dirs.cache.get(&folder).map(|listing| filemanager_core::kinds::count(
-            listing.entries.iter().filter(|entry| !entry.is_directory && (self.show_hidden || !entry.hidden)).map(|entry| entry.path.as_path())
-        )).unwrap_or_default()
+        let Some(listing) = self.dirs.cache.get(&folder) else { return Vec::new() };
+        let files = listing.entries.iter()
+            .filter(|entry| !entry.is_directory && (self.show_hidden || !entry.hidden))
+            .map(|entry| entry.path.as_path());
+        let mut counts = filemanager_core::kinds::count(files.clone());
+        for (index, group) in self.kinds.custom.iter().enumerate() {
+            if group.name.is_empty() { continue; }
+            let count = files.clone().filter(|path| group.matches(path)).count();
+            counts.push((Kind::Custom(index), count));
+        }
+        counts
     }
+}
+
+pub(crate) const CUSTOM_KEY: &str = "custom_extensions_v1";
+pub(crate) const GROUP_COUNT: usize = 6;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExtensionGroup {
+    pub name: String,
+    pub extensions: Vec<String>,
+}
+
+impl ExtensionGroup {
+    pub fn parse(name: &str, values: &str) -> Result<Self, &'static str> {
+        let name = name.trim();
+        if name.is_empty() && values.trim().is_empty() { return Ok(Self::default()); }
+        if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
+            return Err("Введите название длиной до 40 знаков");
+        }
+        let mut extensions = Vec::new();
+        for token in values.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|s| !s.is_empty()) {
+            let ext = token.strip_prefix("*.").or_else(|| token.strip_prefix('.')).unwrap_or(token).to_lowercase();
+            if ext.is_empty() || ext.len() > 64 || !ext.chars().all(|c| c.is_alphanumeric() || "-_+".contains(c)) {
+                return Err("Укажите расширения через запятую, например p3d, p2dx, mgt");
+            }
+            if !extensions.contains(&ext) { extensions.push(ext); }
+            if extensions.len() > 64 { return Err("Допускается до 64 расширений на группу"); }
+        }
+        if extensions.is_empty() { return Err("Укажите хотя бы одно расширение"); }
+        Ok(Self { name: name.to_owned(), extensions })
+    }
+
+    fn matches(&self, path: &std::path::Path) -> bool {
+        path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| self.extensions.contains(&ext.to_lowercase()))
+    }
+}
+
+impl KindFilters {
+    pub fn load(raw: Option<&str>) -> Self {
+        let custom = raw.unwrap_or_default().split('\n').take(GROUP_COUNT)
+            .map(|line| line.split_once('\t').and_then(|(name, values)| ExtensionGroup::parse(name, values).ok()).unwrap_or_default())
+            .collect();
+        Self { custom, ..Self::default() }
+    }
+
+    pub fn encode(groups: &[ExtensionGroup]) -> String {
+        groups.iter().map(|g| format!("{}\t{}", g.name, g.extensions.join(","))).collect::<Vec<_>>().join("\n")
+    }
+
+    pub fn title(&self, kind: Kind) -> String {
+        if let Kind::Custom(index) = kind {
+            if let Some(group) = self.custom.get(index) { return group.name.clone(); }
+        }
+        kind.name().to_owned()
+    }
+
+    pub fn matches(&self, kind: Kind, path: &std::path::Path) -> bool {
+        match kind {
+            Kind::Custom(index) => self.custom.get(index).is_some_and(|group| group.matches(path)),
+            _ => Kind::of(path) == Some(kind),
+        }
+    }
+
+    pub fn update_groups(&mut self, groups: Vec<ExtensionGroup>) {
+        self.by_pane.retain(|_, kind| match *kind {
+            Kind::Custom(index) => self.custom.get(index) == groups.get(index),
+            _ => true,
+        });
+        self.custom = groups;
+    }
+}
+
+#[test]
+fn extension_groups_round_trip_and_match_independently() {
+    use std::path::Path;
+    let group = ExtensionGroup::parse("Модели", "*.P3D, .p3d; mgt DWG").unwrap();
+    assert_eq!(group.extensions.len(), 3);
+    let raw = KindFilters::encode(&[ExtensionGroup::default(), group]);
+    let filters = KindFilters::load(Some(&raw));
+    assert!(filters.matches(Kind::Custom(1), Path::new("Расчёт.MGT")));
+    assert!(filters.matches(Kind::Custom(1), Path::new("план.dwg")));
+    assert!(filters.matches(Kind::Drawings, Path::new("план.dwg")));
+    assert!(!filters.matches(Kind::Custom(1), Path::new("план.dwg.bak")));
+    assert!(ExtensionGroup::parse("Ошибка", "*.*").is_err());
 }

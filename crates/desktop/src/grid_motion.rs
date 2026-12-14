@@ -47,7 +47,7 @@ impl GridMotion{
     }
     #[test]fn refresh_does_not_restart_and_navigation_settles(){
         let now=Instant::now();let mut g=GridMotion::default();
-        let listing=Listing{entries:(0..6).map(|i|filemanager_core::browser::Entry{path:PathBuf::from(format!("/a/{i}")),name:i.to_string(),is_directory:false,is_symlink:false,hidden:false,size:0,modified:None}).collect(),truncated:false};
+        let listing=Listing{entries:(0..6).map(|i|filemanager_core::browser::Entry{path:PathBuf::from(format!("/a/{i}")),name:i.to_string(),is_directory:false,is_symlink: false, origin: None,hidden:false,size:0,modified:None}).collect(),truncated:false};
         let order=Arc::new((0..6).collect::<Vec<usize>>());let folder=Path::new("/a");
         assert!(!g.prepare(folder,&listing,order.clone(),3,(100.,100.),false,now));
         assert!(g.prepare(folder,&listing,order.clone(),2,(100.,100.),false,now));

@@ -87,7 +87,7 @@ impl ListMotion {
     fn files(names: &[&str]) -> Arc<Listing> {
         Arc::new(Listing { truncated: false, entries: names.iter().map(|&name| filemanager_core::browser::Entry {
             name: name.into(), path: name.into(), size: 1, hidden: false, is_directory: false,
-            is_symlink: false, modified: None,
+            is_symlink: false, origin: None, modified: None,
         }).collect() })
     }
     #[test]
