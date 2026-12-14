@@ -900,7 +900,7 @@ impl Explorer {
         if let Some(store)=&self.workspaces { let _=store.set_flag(crate::TOUR_SEEN); }
         cx.notify();
     }
-    /// One page of the main moves, keys on the left: read at a glance,
+    /// One page of workflows, topics on the left,
     /// closed with one button or Esc.
     fn tour_view(&self, _step: usize, phase:crate::popup_motion::Phase, window:&Window, cx: &mut Context<Self>) -> AnyElement {
         let (card_width,card_height)=ui::dialog_geometry(window.viewport_size().width/px(1.),window.viewport_size().height/px(1.),520.,f32::MAX);
@@ -926,7 +926,7 @@ impl Explorer {
                     .child("Открыть снова: «?» вверху справа или Ctrl+K"))
                 .child(text_button("tour-next", "Понятно", ButtonKind::Primary)
                     .on_click(cx.listener(|this,_,_,cx| this.close_tour(cx)))));
-        div().id("tour-backdrop").absolute().inset_0().flex().items_center().justify_center()
+        div().id("tour-backdrop").occlude().absolute().inset_0().flex().items_center().justify_center()
             .bg(rgba(0x0000008C))
             .child(card.mt(px(6.*(1.-phase.alpha))))
             .opacity(phase.alpha).when(phase.closing,|view|view.child(crate::popup_motion::shield()))
@@ -1213,7 +1213,8 @@ impl Explorer {
                     .child(chrome_control(hint_id).relative().flex_none().child(hint)
                         .when(partial,|label|label.text_color(rgb(TEXT_MUTED)).font_weight(gpui::FontWeight::SEMIBOLD))
                         .when(compact_pdf||sheets,|tip|tip.tooltip(move |win,cx|Tooltip::new(full_hint).build(win,cx))))));
-        div().id("quick-look-backdrop").absolute().inset_0().flex().items_center().justify_center()
+        div().id("quick-look-backdrop").occlude().absolute().inset_0().flex().items_center().justify_center()
+            .on_mouse_move(|_, _, cx| cx.stop_propagation())
             .bg(rgba(0x00000080))
             .on_mouse_down(MouseButton::Left, cx.listener(|this,_,_,cx| {this.close_quick_look(cx);}))
             // Like Quick Look on a Mac: the window rises a little as it fades in.
@@ -1566,9 +1567,11 @@ impl Explorer {
         let space = self.drive_space.get(&path).copied().filter(|&(_, total)| drive && total > 0);
         let root = path.display().to_string();
         let short = root.trim_end_matches('\\');
+        let name = self.drive_names.get(&path).filter(|_| drive);
+        let caption = name.map(|n| format!("{short} {n}")).unwrap_or_else(|| place.label.clone());
         let tip = match space {
-            Some((free, total)) => format!("{} · свободно {} из {}", place.label, format_size(free), format_size(total)),
-            None if drive => place.label.clone(),
+            Some((free, total)) => format!("{} · свободно {} из {}", caption, format_size(free), format_size(total)),
+            None if drive => caption.clone(),
             None => root.clone(),
         };
         sidebar_row_style(div().id(SharedString::from(format!("{id}-{root}")))
@@ -1576,16 +1579,17 @@ impl Explorer {
             .when_else(paired, |row| row.px_1().gap_1(), |row| row.mx_2().px_2().gap_2()), active)
             .children(item_overlays(None, fill))
             .child(icon(place_icon(place.kind), if active || ancestor { ACCENT } else { TEXT_MUTED }))
-            // Do not truncate away the only distinguishing character of
-            // «Локальный диск (C:)» when the free amount appears.
+            // In the paired layout keep the name and usage bar. Exact sizes
+            // remain in the tooltip when a name takes the available width.
+            .when(drive && short.ends_with(':'), |row| row.child(div().flex_none().child(short.to_owned())))
             .child(div().flex_1().min_w_0().truncate().child(if drive && short.ends_with(':') {
-                short.to_owned()
+                name.cloned().unwrap_or_default()
             } else { place.label.clone() }))
             .when_some(space, |row, (free, total)| {
                 let (used, warning) = ui::drive_usage(free, total);
                 let color = if warning { DANGER } else if active { ACCENT } else { TEXT_DIM };
-                row.child(div().flex_none().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(color))
-                    .child(if paired { format_size(free) } else { format!("свободно {}", format_size(free)) }))
+                row.when(!paired || name.is_none(), |row| row.child(div().flex_none().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(color))
+                    .child(format_size(free))))
                     .child(div().absolute().left(px(if paired { 4. } else { 32. })).right(px(if paired { 4. } else { 8. })).bottom(px(1.)).h(px(3.)).rounded_full().bg(rgb(BORDER))
                         .child(div().h_full().rounded_full().bg(rgb(color)).w(gpui::relative(used))))
             })
@@ -5465,31 +5469,19 @@ fn outside_window(position: Point<Pixels>, window: &Window) -> bool {
     position.x < px(0.) || position.y < px(0.) || position.x >= size.width || position.y >= size.height
 }
 
-/// The main moves, by group: keys and what they do. Shown once at first start and again
-/// from «О программе» or the command palette.
+/// First-run workflows. F1 owns the shortcut reference.
 const TOUR: &[(&str, &[(&str, &str)])] = &[
-    ("ПАПКИ", &[
-        ("→  ←", "в колонках: войти в папку и выйти из неё"),
-        ("Ctrl+1  Ctrl+2  Ctrl+3", "список, колонки или миниатюры"),
-        ("Alt+←  Alt+→", "назад и вперёд, или боковые кнопки мыши"),
-        ("Ctrl+L", "ввести путь"),
+    ("НАВИГАЦИЯ", &[
+        ("Колонки", "Выберите папку, чтобы увидеть её содержимое справа. Соседние колонки сохраняют путь к ней."),
+        ("Панели", "Откройте источник и назначение рядом. Перед операцией проверьте, какая панель активна."),
     ]),
-    ("ПАНЕЛИ И ВКЛАДКИ", &[
-        ("Ctrl+Shift+S", "разделить окно вправо"),
-        ("Ctrl+Alt+S", "разделить окно вниз"),
-        ("Tab", "перейти в другую панель"),
-        ("Ctrl+T  Ctrl+W", "новая вкладка, закрыть вкладку"),
+    ("ПЕРЕНОС ФАЙЛОВ", &[
+        ("Перетаскивание", "На одном диске файлы перемещаются, между дисками — копируются."),
+        ("Правая кнопка", "Перетащите файлы правой кнопкой, чтобы выбрать действие после отпускания."),
     ]),
-    ("ФАЙЛЫ", &[
-        ("Перетаскивание", "на том же диске — перенос, на другом — копия"),
-        ("+Ctrl  +Shift", "при перетаскивании: копия, перенос"),
-        ("F2  Пробел", "переименовать, быстрый просмотр"),
-        ("Del  Ctrl+Z", "удалить с подтверждением, отменить"),
+    ("ПОИСК", &[
+        ("В папке", "Начните вводить часть имени. Если файла нет в списке, продолжите поиск во вложенных папках."),
+        ("Типы файлов", "Внизу окна выберите группу. Верните «Все типы», чтобы снять ограничение."),
     ]),
-    ("ПОИСК И СВЕДЕНИЯ", &[
-        ("Набор букв", "фильтр по имени в этой папке"),
-        ("Ctrl+F", "поиск во вложенных папках"),
-        ("Ctrl+K", "команды · F1 — список клавиш"),
-        ("Ctrl+I", "сведения о файле и лента изменений папки"),
-    ]),
+    ("СПРАВКА", &[("F1", "Открывает полный список сочетаний в настройках.")]),
 ];

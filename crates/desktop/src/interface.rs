@@ -6,6 +6,7 @@ use crate::{
 };
 use filemanager_core::interface::{CommandId, CommandSpec, Preferences, commands};
 use gpui::{ AnyElement, Context, Entity, Focusable, Window, div, prelude::*, px};
+use gpui_component::scroll::ScrollableElement;
 use gpui_component::input::{Input, InputState};
 
 pub(crate) struct Palette {
@@ -722,8 +723,10 @@ impl Explorer {
                         .child("Выбор группы — кнопка фильтра внизу окна. Папки остаются видимыми. Изменённый фильтр нужно выбрать заново."));
             } else if settings.page == 2 {
                 let row = |label: &'static str, keys: &'static str| {
-                    div().flex().flex_none().items_center().gap_2().px_2().py_1()
-                        .child(div().flex_1().min_w_0().child(label))
+                    let line = div().flex().flex_none().items_center().gap_2().px_2().py_1();
+                    #[cfg(all(test, target_os = "linux"))]
+                    let line = line.relative().child(crate::layout_smoke::probe("shortcut-row"));
+                    line.child(div().flex_1().min_w_0().child(label))
                         .child(div().flex_none().px_2().rounded_sm().bg(rgb(HOVER)).child(keys))
                 };
                 body = section("СПИСОК И БЫСТРЫЙ ПРОСМОТР");
@@ -781,9 +784,9 @@ impl Explorer {
                 .child(div().flex().items_center().gap_2().flex_none()
                     .child(div().flex_1().text_size(px(ui::DIALOG_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).child("Настройки"))
                     .children(tabs))
-                .child(div().id(("settings-options",settings.page)).flex_1().min_h_0().overflow_y_scroll().child(body))
+                .child(div().flex_1().min_h_0().overflow_y_scrollbar().id(("settings-options", settings.page)).pr(px(12.)).child(body.flex_none()))
                 .when_some(settings.error.clone(), |body, error| body.child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER)).child(error)))
-                .child(div().flex().items_center().gap_2()
+                .child(div().flex().flex_none().items_center().gap_2()
                     .child(div().flex_1().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
                         .child(match settings.page { 1 => "Фильтры применяются после сохранения", 2 => "Esc — закрыть без сохранения", _ => "↑ ↓ выбор · Пробел переключить" }))
                     .child(crate::view::text_button("cancel-settings", "Отмена", crate::view::ButtonKind::Ghost)
@@ -796,7 +799,8 @@ impl Explorer {
         };
         Some(
             div()
-                .id("interface-overlay")
+                .id("interface-overlay").occlude()
+                .on_mouse_move(|_, _, cx| cx.stop_propagation())
                 .key_context(if palette.is_some() {
                     "CommandPalette"
                 } else {

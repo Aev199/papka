@@ -135,7 +135,7 @@ pub fn commands(query: &str) -> Vec<CommandSpec> {
         (Columns, "Вид колонки", "Ctrl+2", VIEW),
         (Thumbnails, "Вид миниатюры", "Ctrl+3", VIEW),
         (Settings, "Настройки", "Ctrl+,", VIEW),
-        (Tour, "Основные приёмы и клавиши", "", VIEW),
+        (Tour, "Основные приёмы", "", VIEW),
     ]
     .into_iter()
     .chain(labels)

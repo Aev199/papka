@@ -7,6 +7,9 @@ trap 'rm -rf -- "$box"' EXIT
 mkdir "$box/files" "$box/profile" "$box/other"
 export USERPROFILE="$box/files" LOCALAPPDATA="$box/profile"
 export PAPKA_TEST_BUILD=1 PAPKA_UI_TRACE=1 PAPKA_LAYOUT_TEST="$box"
+mkdir -p "$box/overlay/files" "$box/overlay/profile"
+USERPROFILE="$box/overlay/files" LOCALAPPDATA="$box/overlay/profile" PAPKA_LAYOUT_TEST="$box/overlay" \
+    cargo test --locked -p filemanager-desktop layout_smoke::overlay_scroll -- --exact --ignored --nocapture
 python3 tools/ui-smoke/preview-workbook.py "$box/Ведомость.xlsx" --layout
 cargo test --locked -p filemanager-desktop layout_smoke::status_and_sidebar -- --exact --ignored --nocapture
 # Read only the bounded, anonymous Papka-Test trace.

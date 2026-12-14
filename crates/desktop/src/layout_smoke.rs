@@ -512,6 +512,28 @@ fn check_search_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>) 
         assert_eq!(ui.search.selected, Some(index), "{key}");
     };
     check(cx, "entry", 1);
+    // Dispatch over real scrollable search results. A modal must own the wheel
+    // even when its content has reached the end or cannot scroll at all.
+    let hits = entity.read(cx).search.scroll.0.borrow().base_handle.clone();
+    let original = hits.offset();
+    let wheel = |win: &mut Window, cx: &mut App| {
+        win.dispatch_event(PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
+            position: hits.bounds().center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.),px(-5000.))),
+            ..Default::default()
+        }),cx);
+        draw(win,cx);
+        assert_eq!(hits.offset(), original, "wheel reached search behind overlay");
+    };
+    send_key(win,cx,"f1");
+    let last = rect("shortcut-row");
+    wheel(win,cx);
+    let end = rect("shortcut-row");
+    assert!(end.top() < last.top() && end.bottom() <= win.viewport_size().height);
+    wheel(win,cx);
+    assert_eq!(rect("shortcut-row"), end);
+    send_key(win,cx,"escape");
+    check(cx,"close shortcut help",1);
     // The preview follows the cursor, never a hidden folder selection.
     for (key,index) in [("space",1), ("down",2), ("up",1)] {
         send_key(win,cx,key);
@@ -519,6 +541,7 @@ fn check_search_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>) 
         let ui = entity.read(cx);
         assert_eq!(ui.quick_look.as_ref().map(|look| &look.path), Some(&ui.search.hits[index].path));
     }
+    wheel(win,cx);
     send_key(win,cx,"escape");
     check(cx,"close only the preview",1);
     assert!(entity.read(cx).quick_look.is_none());
@@ -824,6 +847,41 @@ fn check_sidebar(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, heig
     draw(win,cx);
     assert_eq!(rect("save-workspace"), add);
     assert_eq!(rect("operation-review"), journal);
+}
+
+#[test]
+#[ignore = "tools/ui-smoke/layout-linux.sh supplies a disposable Papka-Test profile"]
+fn overlay_scroll() {
+    assert!(filemanager_core::path_utils::TEST_PROFILE);
+    let root = PathBuf::from(std::env::var_os("PAPKA_LAYOUT_TEST").unwrap());
+    assert_eq!(filemanager_core::path_utils::app_data_dir(), root.join("profile/Papka-Test"));
+    assert_eq!(std::env::var_os("USERPROFILE").unwrap(), root.join("files").as_os_str());
+    assert_eq!(std::fs::read_dir(root.join("files")).unwrap().count(), 0);
+    gpui_platform::headless().with_assets(assets::Assets).run(move |cx| {
+        gpui_component::init(cx);
+        Theme::change(ThemeMode::Dark,None,cx);
+        view::apply_component_theme(cx);
+        keys::bind(cx);
+        let bounds = Bounds { origin:Default::default(), size:size(px(1024.),px(680.)) };
+        let mut explorer = None;
+        let options = WindowOptions { window_bounds:Some(WindowBounds::Windowed(bounds)), ..Default::default() };
+        let handle = cx.open_window(options, |win,cx| {
+            let entity = cx.new(|cx| Explorer::new(win,cx));
+            entity.update(cx,|ui,_| {
+                ui.tour = None;
+                theme::set_animations(false);
+                ui.show_inspector = false;
+            });
+            explorer = Some(entity.clone());
+            cx.new(|cx| Root::new(entity,win,cx))
+        }).unwrap();
+        let entity = explorer.unwrap();
+        cx.update_window(handle.into(), |_,win,cx| {
+            draw(win,cx);
+            check_search_keys(win,cx,&entity);
+        }).unwrap();
+        cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+    });
 }
 
 #[test]

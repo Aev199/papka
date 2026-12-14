@@ -466,6 +466,8 @@ struct Explorer {
     drives: Vec<Place>,
     network: network::NetworkState,
     /// Free and total bytes per local drive, filled in the background.
+    drive_names: HashMap<PathBuf, String>,
+    drive_generation: u64,
     drive_space: HashMap<PathBuf, (u64, u64)>,
     /// Sort order of each pane, chosen by its list header.
     sorts: HashMap<GroupId, SortSpec>,
@@ -774,6 +776,8 @@ impl Explorer {
             kinds: kind_filter::KindFilters::load(workspaces.as_ref().and_then(|store| store.value(kind_filter::CUSTOM_KEY).ok().flatten()).as_deref()),
             drives: places::drives(),
             network: Default::default(),
+            drive_names: HashMap::new(),
+            drive_generation: 0,
             drive_space: HashMap::new(),
             sorts: HashMap::new(),
             manual_orders: Self::load_manual_orders(workspaces.as_ref()),
@@ -1012,25 +1016,30 @@ impl Explorer {
         }).detach();
     }
 
-    /// Reads free space of local drives off the UI thread. Network drives
-    /// are skipped: a sleeping server must not stall anything.
+    /// Probe local media off-thread. Network names come from the local registry only.
     fn load_drive_space(&mut self, cx: &mut Context<Self>) {
-        let roots: Vec<PathBuf> = self.drives.iter()
-            .filter(|drive| drive.kind != places::PlaceKind::NetworkDrive)
-            .map(|drive| drive.path.clone())
-            .collect();
-        let task = cx.background_spawn(async move {
-            roots.into_iter()
-                .filter_map(|root| places::disk_space(&root).map(|space| (root, space)))
-                .collect::<Vec<_>>()
-        });
-        cx.spawn(async move |weak, cx| {
-            let spaces = task.await;
-            let _ = weak.update(cx, |this, cx| {
-                this.drive_space = spaces.into_iter().collect();
-                cx.notify();
+        self.drive_generation += 1;
+        let generation = self.drive_generation;
+        self.drive_names.clear();
+        self.drive_space.clear();
+        for drive in self.drives.clone() {
+            let task = cx.background_spawn(async move {
+                let network = drive.kind == places::PlaceKind::NetworkDrive;
+                let space = if network { None } else { places::disk_space(&drive.path) };
+                // Skip empty removable media.
+                let name = if network || space.is_some() { places::drive_name(&drive) } else { None };
+                (drive.path, space, name)
             });
-        }).detach();
+            cx.spawn(async move |weak, cx| {
+                let (path, space, name) = task.await;
+                let _ = weak.update(cx, |this, cx| {
+                    if generation != this.drive_generation { return; }
+                    if let Some(space) = space { this.drive_space.insert(path.clone(), space); }
+                    if let Some(name) = name { this.drive_names.insert(path, name); }
+                    cx.notify();
+                });
+            }).detach();
+        }
     }
 
     fn stage_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {

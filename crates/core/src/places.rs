@@ -88,6 +88,46 @@ pub fn drives() -> Vec<Place> {
     vec![Place { label: "Корень системы".into(), path: PathBuf::from("/"), kind: PlaceKind::Drive }]
 }
 
+/// Read only the saved mapping for a network drive. Never connect to a
+/// remote server just to decorate the sidebar.
+#[cfg(windows)]
+pub fn drive_name(drive: &Place) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+
+    let mut buf = [0u16; 1024];
+    let network = drive.kind == PlaceKind::NetworkDrive;
+    if network {
+        let letter = drive.path.to_str()?.chars().next()?;
+        let key: Vec<_> = format!("Network\\{letter}\0").encode_utf16().collect();
+        let mut bytes = std::mem::size_of_val(&buf) as u32;
+        if unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), windows_sys::w!("RemotePath"),
+            RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr().cast(), &mut bytes) } != 0 {
+            return None;
+        }
+    } else {
+        let root: Vec<_> = drive.path.as_os_str().encode_wide().chain([0]).collect();
+        if unsafe { GetVolumeInformationW(root.as_ptr(), buf.as_mut_ptr(), buf.len() as u32,
+            null_mut(), null_mut(), null_mut(), null_mut(), 0) } == 0 {
+            return None;
+        }
+    }
+    let end = buf.iter().position(|c| *c == 0)?;
+    name_from_volume(&String::from_utf16_lossy(&buf[..end]), network)
+}
+
+#[cfg(not(windows))]
+pub fn drive_name(_: &Place) -> Option<String> { None }
+
+#[cfg(any(windows, test))]
+fn name_from_volume(value: &str, network: bool) -> Option<String> {
+    let value = value.trim();
+    let name = if network { value.trim_end_matches('\\').rsplit('\\').next()? } else { value };
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 /// Free and total bytes of the volume holding `root`. May block on slow
 /// media: call from a background task, and never for network drives.
 #[cfg(windows)]
@@ -163,6 +203,14 @@ mod tests {
         let found = containing_place(&places, Path::new("/home/u/Documents/work"));
         assert_eq!(found.map(|p| p.kind), Some(PlaceKind::Documents));
         assert!(containing_place(&places, Path::new("/etc")).is_none());
+    }
+
+    #[test]
+    fn sidebar_names_preserve_unicode_and_ignore_empty_labels() {
+        assert_eq!(name_from_volume("Проекты 2026", false).as_deref(), Some("Проекты 2026"));
+        assert_eq!(name_from_volume(r"\\server\Отдел\Архив\", true).as_deref(), Some("Архив"));
+        assert_eq!(name_from_volume("  ", false), None);
+        assert_eq!(name_from_volume("", true), None);
     }
 
     #[test]
