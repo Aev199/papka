@@ -906,6 +906,60 @@ fn check_sidebar(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, heig
     assert_eq!(rect("operation-review"), journal);
 }
 
+// Sample the actual GPUI rectangles, including the stationary endpoints.
+// A clipped or missing rail cannot pass by producing the correct target index.
+fn check_selection_rail(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,root:&std::path::Path) {
+    let folder=root.join("rail");
+    std::fs::create_dir(&folder).unwrap();
+    for n in 3..=8 {std::fs::write(folder.join(format!("REVIEW_0_3_{n}_RU.md")),"fixture").unwrap();}
+    entity.update(cx,|ui,cx|{
+        ui.dirs.cache.insert(folder.clone(), Arc::new(browser::scan_directory(&folder,100).unwrap()));
+        ui.navigate_side(ui.active_side(),&folder,Some(folder.join("REVIEW_0_3_5_RU.md")),cx);
+        ui.set_view(false,false,cx);
+        win.focus(&ui.focus_handle,cx);
+    });
+    let initial=layout::row_height();
+    for density in 0..layout::DENSITIES.len() {
+        layout::set_density(density);
+        check_rail_density(win,cx,entity);
+    }
+    layout::set_density(layout::DENSITIES.iter().position(|&h|h==initial).unwrap());
+}
+
+fn check_rail_density(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
+    draw(win,cx);
+    let original=rect("selection-rail");
+    let labels=|| RECTS.with_borrow(|r|r["list-entry-name"].clone());
+    let names=labels();
+    assert_eq!(names.len(),6);
+    let h=px(layout::row_height());
+    assert_eq!(original.size,gpui::size(px(2.),h));
+    theme::set_animations(true);
+    for mouse in [true,false] {
+        entity.update(cx,|ui,_|ui.motion.plate_elapsed=Some(std::time::Duration::ZERO));
+        if mouse {press_at(win,cx,MouseButton::Left,names[3].center());}
+        else {send_key(win,cx,"up");}
+        let mut previous = if mouse {original.top()} else {original.top()+h};
+        for ms in [0,17,33,50,67,83,100,117,133,150,167] {
+            entity.update(cx,|ui,_|ui.motion.plate_elapsed=Some(std::time::Duration::from_millis(ms)));
+            draw(win,cx);
+            let mut parts=RECTS.with_borrow(|r|r["selection-rail"].clone());
+            parts.sort_by_key(|p|p.top());
+            let top=parts[0].top();
+            assert!(parts.iter().all(|p|p.left()==original.left() && p.size.width==px(2.)));
+            assert!(parts.windows(2).all(|pair|pair[0].bottom()==pair[1].top()));
+            assert_eq!(parts.last().unwrap().bottom()-top,h);
+            assert_eq!(labels(),names);
+            let delta=if mouse {top-previous} else {previous-top};
+            assert!(delta>=px(0.) && delta<=h*0.25,"mouse={mouse}, t={ms}, delta={delta:?}");
+            previous=top;
+        }
+        assert_eq!(previous,if mouse {original.top()+h} else {original.top()});
+    }
+    theme::set_animations(false);
+    entity.update(cx,|ui,_|ui.motion.plate_elapsed=None);
+}
+
 #[test]
 #[ignore = "tools/ui-smoke/layout-linux.sh supplies a disposable Papka-Test profile"]
 fn overlay_scroll() {
@@ -935,6 +989,7 @@ fn overlay_scroll() {
         let entity = explorer.unwrap();
         cx.update_window(handle.into(), |_,win,cx| {
             draw(win,cx);
+            check_selection_rail(win,cx,&entity,&root);
             check_search_keys(win,cx,&entity);
         }).unwrap();
         cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();

@@ -2773,10 +2773,18 @@ impl Explorer {
         // it passes is drawn under the row's text; the row it goes to shows
         // its own colour only once it is there.
         let plate = self.motion.plate_at(side, folder).filter(|_| focused_pane && !self.motion.rows.contains_key(&(side,folder.to_path_buf())) && !self.motion.lists.contains_key(&(side,folder.to_path_buf())));
-        let plate_part = plate.and_then(|(at, _)| {
-            let (top, bottom) = (at.max(position as f32), (at + 1.).min(position as f32 + 1.));
-            (bottom > top).then_some((top - position as f32, bottom - top))
-        });
+        // Paint the stationary and moving rail through the same in-bounds
+        // layer. A negative inset behind the row border clips the entire rail.
+        let rail = if let Some((at,_)) = plate {
+            let h = row_height();
+            // Round the shared seam only once, including at half-pixel ties.
+            let offset = (at.floor() - position as f32) * h + (at.fract() * h).round();
+            let top = offset.max(0.);
+            let bottom = (offset + h).min(h);
+            (bottom > top).then_some((top, bottom-top))
+        } else if focused_pane && self.selected.as_ref() == Some(&path) {
+            Some((0.,morph.as_ref().map_or(row_height(),|m|m.size.y)))
+        } else { None };
         let selected_bg = selected && plate.is_none();
         let ink = plate.map_or(if selected { 1. } else { 0. }, |(at, _)| crate::motion::plate_ink(at, position));
         let (icon_path, tint) = entry_icon(entry);
@@ -2797,16 +2805,21 @@ impl Explorer {
         let metadata_text = themed(TEXT_MUTED);
         let tint = themed(tint);
         let mut row = div().id(SharedString::from(format!("row-{}", path.display())))
-            .w_full().h(px(morph.as_ref().map_or(row_height(),|m|m.size.y))).pl(px(6.)).pr_2().flex().items_center().gap_2()
-            .border_l_2().border_color(rgb(if plate.is_none() && focused_pane && self.selected.as_ref() == Some(&path) { ACCENT } else if on_trail && !selected_bg { ACTIVE_PANE } else { bg.unwrap_or(base) }))
+            .w_full().h(px(morph.as_ref().map_or(row_height(),|m|m.size.y))).pl(px(8.)).pr_2().flex().items_center().gap_2()
             .text_size(px(ui::BODY_TEXT)).text_color(rgb(text)).cursor_pointer()
             .when_some(bg, |this, bg| this.bg(rgb(bg)))
             .when(bg.is_none() && striped, |this| this.bg(rgb(STRIPE)))
             .when(bg.is_none(), |this| this.hover(|style| style.bg(rgb(HOVER))))
             .relative()
             .on_prepaint(track_landing(self.manual_drag.landings.clone(),side,folder.to_path_buf(),path.clone()))
-            .when_some(plate_part, |row, (top, height)| row.child(div().absolute().left(px(-2.)).right_0()
-                .top(px((top * row_height()).round())).h(px(((top + height) * row_height()).round() - (top * row_height()).round())).border_l_2().border_color(rgb(ACCENT)).bg(rgb(ACCENT_SOFT))))
+            .when(on_trail && !selected_bg, |row| row.child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(rgb(ACTIVE_PANE))))
+            .when_some(rail, |row, (top,height)| {
+                let stripe = div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(rgb(ACCENT));
+                #[cfg(all(test,target_os="linux"))]
+                let stripe = stripe.child(crate::layout_smoke::probe("selection-rail"));
+                row.child(div().absolute().left_0().right_0().top(px(top)).h(px(height))
+                    .when(plate.is_some(), |part| part.bg(rgb(ACCENT_SOFT))).child(stripe))
+            })
             .children(item_overlays(self.motion.flash_of(&path),
                 is_dir.then(|| self.spring_fill(&crate::spring::SpringTarget::Folder(side, path.clone()))).flatten()))
             .when_some(self.manual_drag.strength(side,folder,&path), |item,(committed,strength)| {
@@ -2988,7 +3001,7 @@ impl Explorer {
                 if this.is_double_click(event, &path) {
                     this.open_entry(path.clone(), is_dir, side, cx);
                 } else {
-                    this.click_entry(side, &column_folder, path.clone(), event.modifiers(), cx);
+                    this.click_entry_at(side, &column_folder, path.clone(), Some(position), event.modifiers(), cx);
                 }
             }))
             .into_any_element()

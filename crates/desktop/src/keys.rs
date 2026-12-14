@@ -608,8 +608,34 @@ impl Explorer {
         modifiers: gpui::Modifiers,
         cx: &mut Context<Self>,
     ) {
+        self.click_entry_at(side,folder,path,None,modifiers,cx);
+    }
+
+    pub(crate) fn click_entry_at(&mut self, side: GroupId, folder: &Path, path: PathBuf,
+        row: Option<usize>, modifiers: gpui::Modifiers, cx: &mut Context<Self>) {
         if side == self.active_side() { self.browser.active_pane_mut().discard_pending_view(); }
-        self.motion.cancel_plate();
+        // Only inspect the neighbours of the rendered row. Never scan the whole
+        // folder for a click or trust a row number after the list has changed.
+        let glide = row.filter(|_| side == self.active_side() && self.pane_path(side) == folder
+            && !modifiers.shift && !modifiers.control && !modifiers.platform
+            && self.marked.len() <= 1 && self.renaming.is_none() && !self.file_drag
+            && self.marquee.is_none() && crate::theme::animations()
+            && !self.motion.rows.contains_key(&(side,folder.to_owned()))
+            && !self.motion.lists.contains_key(&(side,folder.to_owned())))
+            .and_then(|to| {
+                let (listing, order) = self.folder_view(side,folder)?;
+                let previous = self.selected.as_ref()?;
+                if listing.entries[*order.get(to)?].path != path {return None;}
+                let from = (to.saturating_sub(3)..(to+4).min(order.len()))
+                    .find(|&i| &listing.entries[order[i]].path == previous)?;
+                Some((from,to))
+            });
+        if let Some((from,to)) = glide {
+            self.motion.tile_plate.cancel();
+            self.motion.plate_moved(side,folder,from,to);
+        } else {
+            self.motion.cancel_plate();
+        }
         let same_folder = self.anchor.as_deref().and_then(Path::parent) == Some(folder)
             && side == self.active_side();
         if same_folder && (modifiers.shift || modifiers.control || modifiers.platform) {
