@@ -265,6 +265,14 @@ while True:
         if ($cutFiles.Count -ne 2 -or $cutFiles[0] -ne (Join-Path $large 'row-09999.txt') -or
             $cutFiles[1] -ne (Join-Path $large 'row-10000.txt')) { throw 'Cut lost the selected files' }
         Save-Window '15a-cut-selection'
+        foreach ($mode in @('3','2','1')) {
+            Send-Key ('^' + $mode)
+            $currentCut = @([Windows.Forms.Clipboard]::GetFileDropList() | Sort-Object)
+            if ($currentCut.Count -ne 2 -or (Compare-Object $cutFiles $currentCut)) {
+                throw "Switching to view $mode changed the cut clipboard"
+            }
+            Save-Window "15a-cut-view-$mode"
+        }
         Send-Key '{ESC}'
         if ([Windows.Forms.Clipboard]::ContainsFileDropList()) { throw 'Escape left a cut operation pending' }
         Save-Window '15b-cut-cancelled'

@@ -128,13 +128,17 @@ fn track_shared_label(motion:Option<crate::spatial_motion::SpatialMotion>,path:P
     }
 }
 
+const CUT_OPACITY: f32 = 0.42;
+
 /// Independent shared icon/name tracks. The moving item's own root keeps
 /// selection and input; this visual has no second set of event handlers.
-fn shared_visual(entry:&Entry,pose:&crate::spatial_motion::SharedPose,text:u32,tint:u32,motion:Option<crate::spatial_motion::SpatialMotion>)->Div {
+fn shared_visual(entry:&Entry,cut:bool,pose:&crate::spatial_motion::SharedPose,text:u32,tint:u32,motion:Option<crate::spatial_motion::SpatialMotion>)->Div {
     let c=pose.content;let (glyph,_)=entry_icon(entry);
     div().absolute().inset_0().overflow_hidden()
         .child(svg().absolute().left(px(c.icon.x)).top(px(c.icon.y)).path(glyph)
-            .size(px(c.icon_size)).text_color(rgb(tint)))
+            .size(px(c.icon_size)).text_color(rgb(tint))
+            .when(cut, |icon| icon.opacity(CUT_OPACITY))
+            .when(!cut && entry.hidden, |icon| icon.opacity(0.55)))
         .child(div().absolute().left(px(c.name.x)).top(px(c.name.y)).w(px(c.name_width)).h(px(c.name_height))
             .overflow_hidden().text_size(px(c.font)).line_height(px(16.)).text_color(rgb(text))
             .on_prepaint(track_shared_label(motion,entry.path.clone()))
@@ -159,7 +163,7 @@ fn track_landing(landings:crate::landing_motion::Landings,side:GroupId,folder:Pa
 }
 
 /// Lightweight icon/name silhouette with no input listeners or image assets.
-fn spatial_ghost(ghost: crate::spatial_motion::Ghost,selection_fill:Option<u32>) -> Div {
+fn spatial_ghost(ghost: crate::spatial_motion::Ghost,cut:bool,selection_fill:Option<u32>) -> Div {
     let r=ghost.geometry;
     let (glyph,tint)=if ghost.directory {("fm/folder-fill.svg",FOLDER)}
         else {file_icon(ghost.path.extension().and_then(|v|v.to_str()))};
@@ -170,10 +174,10 @@ fn spatial_ghost(ghost: crate::spatial_motion::Ghost,selection_fill:Option<u32>)
         .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(selection_fill.unwrap_or(SURFACE)))
         .text_color(rgb(TEXT)).px_2().flex().items_center().gap_1();
     if tile {
-        item.flex_col().justify_center().child(svg().path(glyph).size(px((r.size.y*0.35).clamp(16.,48.))).text_color(rgb(tint)))
+        item.flex_col().justify_center().child(svg().path(glyph).size(px((r.size.y*0.35).clamp(16.,48.))).text_color(rgb(tint)).when(cut, |icon| icon.opacity(CUT_OPACITY)))
             .child(div().w_full().text_center().truncate().text_size(px(ui::SECONDARY_TEXT)).child(name))
     } else {
-        item.child(icon(glyph,tint)).child(div().flex_1().min_w_0().truncate().text_size(px(ui::BODY_TEXT)).child(name))
+        item.child(icon(glyph,tint).when(cut, |icon| icon.opacity(CUT_OPACITY))).child(div().flex_1().min_w_0().truncate().text_size(px(ui::BODY_TEXT)).child(name))
     }
 }
 
@@ -786,7 +790,7 @@ impl Explorer {
         let ghosts=spatial.as_ref().map_or_else(Vec::new,|m|m.ghosts(&self.pane_path(group),now));
         let body=div().relative().flex_1().min_h_0().overflow_hidden()
             .child(div().size_full().opacity(if measuring{0.001}else{1.}).child(body))
-            .children(ghosts.into_iter().map(|ghost|{let fill = self.pane_highlights(group, &ghost.path).then_some(if group == self.active_side() { ACCENT_SOFT } else { PRESSED }); spatial_ghost(ghost, fill)}))
+            .children(ghosts.into_iter().map(|ghost|{let fill = self.pane_highlights(group, &ghost.path).then_some(if group == self.active_side() { ACCENT_SOFT } else { PRESSED }); let cut = self.cut.contains(&ghost.path); spatial_ghost(ghost, cut, fill)}))
             .when(measuring,|body|body.child(crate::popup_motion::shield()))
             .children(landing_ghosts.into_iter().map(landing_ghost))
             .on_prepaint(move|bounds,_,_| {
@@ -2750,17 +2754,17 @@ impl Explorer {
             })
             ;
         if let Some(pose)=&morph {
-            tile=tile.child(shared_visual(entry,pose,if entry.hidden {TEXT_MUTED}else{TEXT},tint,self.motion.spatial.get(&side).cloned()));
+            tile=tile.child(shared_visual(entry,cut,pose,if entry.hidden {TEXT_MUTED}else{TEXT},tint,self.motion.spatial.get(&side).cloned()));
         } else {
-        tile=tile.child(div().relative().when(cut, |frame| frame.opacity(0.42)).w_full().h(px(picture_size)).flex_none().flex().items_center().justify_center()
+        tile=tile.child(div().relative().when(cut, |frame| frame.opacity(CUT_OPACITY)).w_full().h(px(picture_size)).flex_none().flex().items_center().justify_center()
                 .child(match picture {
                     Some(file) => img(file).max_w(px(tile_w - 12.)).max_h(px(picture_size)).object_fit(ObjectFit::Contain)
                         // A file that only looks like a picture keeps its icon.
                         .with_fallback(move || svg().path(icon_path).size(px((picture_size / 2.).round())).text_color(rgb(tint)).into_any_element())
                         // A thumbnail just made comes in softly.
-                        .opacity(if entry.hidden { 0.55 } else { 1. } * self.motion.picture_opacity(&format!("thumb:{}", path.display()))).into_any_element(),
+                        .opacity(if entry.hidden && !cut { 0.55 } else { 1. } * self.motion.picture_opacity(&format!("thumb:{}", path.display()))).into_any_element(),
                     None => svg().path(icon_path).size(px((picture_size / 2.).round())).text_color(rgb(tint))
-                        .when(entry.hidden, |svg| svg.opacity(0.55)).into_any_element(),
+                        .when(entry.hidden && !cut, |svg| svg.opacity(0.55)).into_any_element(),
                 }));
         tile = if renaming {
             tile.child(self.rename_field(div().w_full().h(px(24.)),22.,ui::SECONDARY_TEXT))
@@ -2900,11 +2904,11 @@ impl Explorer {
             .when(matches!(stack, Some(Stacked::Member { .. })), |row| row.child(div().w(px(16.)).flex_none()))
             .group("file-row");
         if let Some(pose)=&morph {
-            row=row.child(shared_visual(entry,pose,text,tint,self.motion.spatial.get(&side).cloned()));
+            row=row.child(shared_visual(entry,cut,pose,text,tint,self.motion.spatial.get(&side).cloned()));
         } else {
-        row=row.child(div().size(px(16.)).flex_none().when(cut, |frame| frame.opacity(0.42)).child(match self.system_icon(&path).filter(|_| !is_dir) {
+        row=row.child(div().size(px(16.)).flex_none().when(cut, |frame| frame.opacity(CUT_OPACITY)).child(match self.system_icon(&path).filter(|_| !is_dir) {
                 // The program's own icon, as in Explorer.
-                Some(image) => img(image).size(px(16.)).flex_none().when(entry.hidden && !selected, |image| image.opacity(0.55)).into_any_element(),
+                Some(image) => img(image).size(px(16.)).flex_none().when(entry.hidden && !selected && !cut, |image| image.opacity(0.55)).into_any_element(),
                 None if is_dir && self.favorite_stars => {
                     // A small star in the folder's top left corner: lit for a
                     // favourite, an outline under the pointer otherwise; a
@@ -2913,7 +2917,7 @@ impl Explorer {
                     let target = path.clone();
                     let behind = bg.unwrap_or(base);
                     div().relative().size(px(16.)).flex_none()
-                        .child(icon(icon_path, tint).when(entry.hidden && !selected, |svg| svg.opacity(0.55)))
+                        .child(icon(icon_path, tint).when(entry.hidden && !selected && !cut, |svg| svg.opacity(0.55)))
                         .child(div().id(SharedString::from(format!("star-{}", path.display())))
                             .absolute().top(px(-5.)).left(px(-6.)).size(px(12.)).cursor_pointer()
                             .when(!favorite, |star| star.invisible().group_hover("file-row", |style| style.visible()))
@@ -2926,7 +2930,7 @@ impl Explorer {
                             .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.toggle_favorite(&target, cx); })))
                         .into_any_element()
                 }
-                None => icon(icon_path, tint).when(entry.hidden && !selected, |svg| svg.opacity(0.55)).into_any_element(),
+                None => icon(icon_path, tint).when(entry.hidden && !selected && !cut, |svg| svg.opacity(0.55)).into_any_element(),
             }));
         // In the table the name keeps its column's width (less the icon).
         let name_width = list_mode.then(|| {
