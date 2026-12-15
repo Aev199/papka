@@ -273,7 +273,7 @@ while True:
             }
             # Include the horizontal track while checking the last column row.
             Save-Window "15a-cut-view-$mode"
-            if ($mode -eq '2') { Save-Frame '15a-columns-settled' 1 }
+            if ($mode -eq '2') { Save-Frame '15a-columns-track-clearance' 1 }
         }
         Send-Key '{ESC}'
         if ([Windows.Forms.Clipboard]::ContainsFileDropList()) { throw 'Escape left a cut operation pending' }
