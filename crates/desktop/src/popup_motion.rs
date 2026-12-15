@@ -90,6 +90,19 @@ pub(crate) fn shield()->gpui::Stateful<gpui::Div> {
 }
 #[cfg(test)]mod tests {
     use super::*;use std::time::Duration;
+    #[test]
+    fn rapid_conflict_replacement_never_reuses_the_previous_rows() {
+        let now = Instant::now();
+        let mut popup = Presence::default();
+        popup.sample_identity(Some((1, "old")), now, true);
+        let mid = now + Duration::from_millis(48);
+        popup.sample_identity(None, mid, true);
+        let (rows, phase) = popup.sample_identity(Some((2, "new")), mid, true).unwrap();
+        assert_eq!(rows, "new");
+        assert!(!phase.closing);
+        assert!(popup.sample_identity(None, mid, false).is_none());
+        assert!(!popup.retained());
+    }
     #[test]fn closing_child_blocks_live_parent_but_live_child_replaces_closing_parent(){
         assert!(blocks_input(&[(false,true),(true,true)]));
         assert!(!blocks_input(&[(true,true),(false,true)]));

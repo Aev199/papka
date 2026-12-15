@@ -243,7 +243,10 @@ mod tests {
     #[test]
     fn system_clipboard_roundtrip() {
         let paths = vec![std::env::temp_dir().join("filemanager-clipboard-test.txt")];
-        write_files(&paths, true).unwrap();
+        let stale = write_revision(&paths, true).unwrap();
+        let current = write_revision(&paths, true).unwrap();
+        assert_ne!(stale, current);
+        assert!(!replace_if_current(stale, &ClipboardFiles { paths: vec![], cut: false }).unwrap());
         let read = read_files().unwrap().unwrap();
         assert_eq!(read, ClipboardFiles { paths, cut: true });
     }

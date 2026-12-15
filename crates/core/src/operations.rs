@@ -1084,8 +1084,10 @@ mod tests {
         zone.add(&folder).unwrap();
         zone.add(&target.join("here.txt")).unwrap();
         let target = crate::path_utils::canonical(&target).unwrap();
-        let mut copying = DropZone::default();
-        for item in zone.items() { copying.add(item).unwrap(); }
+        let mut batch = zone.items().to_vec();
+        batch.push(folder.clone());
+        let mut copying = DropZone::from_paths(&batch).unwrap();
+        assert_eq!(copying.items(), zone.items());
         let pruned = zone.prune_for(&target, true);
         assert_eq!(pruned.nested.len(), 1);
         assert!(pruned.nested[0].ends_with("x.txt"));

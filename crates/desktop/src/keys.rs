@@ -129,7 +129,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("alt-4", LabelObsolete, Some(CONTEXT)),
         KeyBinding::new("alt-5", LabelImportant, Some(CONTEXT)),
         KeyBinding::new("alt-0", LabelClear, Some(CONTEXT)),
-        KeyBinding::new("ctrl-shift-c", CopyPath, Some(BROWSE)),
+        KeyBinding::new("ctrl-shift-c", CopyPath, Some("Filemanager || PapkaPreview || PapkaMenu")),
         KeyBinding::new("ctrl-a", SelectAll, Some(BROWSE)),
         KeyBinding::new("shift-down", ExtendNext, Some(CONTEXT)),
         KeyBinding::new("shift-up", ExtendPrev, Some(CONTEXT)),

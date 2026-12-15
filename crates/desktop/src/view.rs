@@ -1666,6 +1666,8 @@ impl Explorer {
             .overflow_hidden().h(px(ui::SIDEBAR_ROW_HEIGHT)).flex().items_center()
             .when_else(paired, |row| row.px_1().gap_1(), |row| row.mx_2().px_2().gap_2()), active)
             .children(item_overlays(None, fill))
+            .when(active, |row| row.font_weight(gpui::FontWeight::SEMIBOLD))
+            .when(ancestor, |row| row.text_color(rgb(TEXT)))
             .child(icon(place_icon(place.kind), if active || ancestor { ACCENT } else { TEXT_MUTED }))
             // In the paired layout keep the name and usage bar. Exact sizes
             // remain in the tooltip when a name takes the available width.
@@ -1700,7 +1702,7 @@ impl Explorer {
         div().id(SharedString::from(format!("section-{key}"))).mx_1().px_2().h(px(ui::STATUS_BUTTON_SIZE)).flex_none().flex().items_center().gap_1()
             .rounded_sm().cursor_pointer().group("section")
             .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).font_weight(gpui::FontWeight::SEMIBOLD)
-            .hover(|style| style.text_color(rgb(TEXT)))
+            .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
             // Align turns with place icons and labels with place names.
             // The optional + stays in its own, stable command column.
             .child(chrome_control(key).relative().flex_none().size(px(ui::STATUS_BUTTON_SIZE)).flex().items_center().justify_center()
@@ -3646,7 +3648,8 @@ impl Explorer {
         let rename_issue = self.renaming.as_ref().and_then(|edit|edit.issue.as_ref()) == Some(&self.status);
         // The inspector already shows the name. In a tight window keep
         // transient feedback readable until the notice expires.
-        let duplicate = compact && self.show_inspector && !self.operation_review
+        let pending_action = self.paste_preparing || self.transfers.checking.is_some() || self.status.starts_with("Вырезано:");
+        let duplicate = compact && (self.show_inspector || pending_action) && !self.operation_review
             && !multi && !self.status.trim().is_empty();
         let selection = if card || rename_issue || duplicate { None } else if multi { bytes } else { self.selected.clone().and_then(|selected| {
             let folder = selected.parent()?.to_path_buf();
@@ -3755,7 +3758,7 @@ impl Explorer {
                 .tooltip(move|window,cx|Tooltip::new(text.clone()).build(window,cx))))
             .child({
                 let (caption,status)=crate::messages::status_labels(&self.status);
-                chrome_control("status-message").flex_1().min_w_0().truncate().text_color(rgb(if rename_issue { DANGER } else { TEXT_DIM }))
+                chrome_control("status-message").flex_1().min_w_0().truncate().text_color(rgb(if rename_issue { DANGER } else if pending_action { TEXT } else { TEXT_DIM }))
                     .child(caption).tooltip(move|window,cx|Tooltip::new(status.clone()).build(window,cx))
             });
 
@@ -3877,6 +3880,12 @@ impl Explorer {
         if folder_menu { self.load_shell_new(cx); }
         if load { self.load_shell_actions(self.menu_serial, cx); }
         cx.notify();
+    }
+
+    fn copy_menu_paths(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(MenuTarget::Entry(path)) = self.context_menu.as_ref().map(|menu| &menu.target) else { return };
+        let paths = if self.is_selected(path) { self.selection() } else { vec![path.clone()] };
+        self.copy_paths(&paths, crate::CopyAs::Path, cx);
     }
 
     fn menu_item(
@@ -4564,7 +4573,7 @@ impl Explorer {
                 let destination = self.browser.other_group(self.browser.active).map(|group| self.pane_path(group));
                 let has_other = destination.is_some();
                 let destination_label = |action: &str| match destination.as_deref() {
-                    Some(folder) => format!("{action} → {}", filemanager_core::path_utils::normalize_extended_path(folder).display()),
+                    Some(folder) => format!("{action} → {}", browser::display_name(folder)),
                     None => format!("{action} во вторую панель"),
                 };
                 list = list.child(Self::separator())
@@ -4580,14 +4589,20 @@ impl Explorer {
                         }))
                     .child(Self::menu_item("m-copy-path", "fm/clipboard.svg", "Копировать путь", "Ctrl+Shift+C", false, true)
                         .menu_action(menu, "m-copy-path", true, None, cx, |this, _, window, cx| {
-                            this.key_copy_path(&keys::CopyPath, window, cx);
+                            this.copy_menu_paths(window, cx);
                         }))
                     .child(Self::menu_item("m-copy-other", "fm/copy.svg", destination_label("Копировать"), "Alt+C", false, has_other)
+                        .when_some(destination.clone(), |item, folder| item.tooltip(move |window,cx| {
+                            Tooltip::new(filemanager_core::path_utils::normalize_extended_path(&folder).display().to_string()).build(window,cx)
+                        }))
                         .when(has_other, |item| item.menu_action(menu, "m-copy-other", true, None, cx, |this, _, _, cx| {
                             this.context_menu = None;
                             this.transfer_to_other(true, cx);
                         })))
                     .child(Self::menu_item("m-move-other", "fm/move.svg", destination_label("Переместить"), "Alt+M", false, has_other)
+                        .when_some(destination.clone(), |item, folder| item.tooltip(move |window,cx| {
+                            Tooltip::new(filemanager_core::path_utils::normalize_extended_path(&folder).display().to_string()).build(window,cx)
+                        }))
                         .when(has_other, |item| item.menu_action(menu, "m-move-other", true, None, cx, |this, _, _, cx| {
                             this.context_menu = None;
                             this.transfer_to_other(false, cx);
@@ -5251,7 +5266,7 @@ impl Render for Explorer {
             .on_action(cx.listener(|this, _: &keys::ShortcutHelp, window, cx| {
                 if !this.interface_modal() && this.focus_handle.is_focused(window) {
                     this.open_settings(window, cx);
-                    if let Some(settings) = &mut this.settings { settings.page = 2; }
+                    if let Some(settings) = &mut this.settings { settings.page = 2; settings.help_only = true; }
                 }
             }))
             .on_action(cx.listener(|this, _: &keys::NextSettingsPage, window, cx| this.change_settings_page(1,window,cx)))
@@ -5460,7 +5475,7 @@ impl Render for Explorer {
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() { Self::key_view_list(this,event,window,cx); } }))
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() { Self::key_view_columns(this,event,window,cx); } }))
             .on_action(cx.listener(|this,_: &keys::ViewThumbs,_,cx| { if !this.interface_modal() { this.set_view(false,true,cx); } }))
-            .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() && !this.card_covers_list() { Self::key_copy_path(this,event,window,cx); } }))
+            .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() && !this.card_covers_list() { if this.context_menu.is_some() { this.copy_menu_paths(window,cx); } else { Self::key_copy_path(this,event,window,cx); } } }))
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() && !this.card_covers_list() { Self::key_select_all(this,event,window,cx); } }))
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() && !this.card_covers_list() { Self::key_clipboard_copy(this,event,window,cx); } }))
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() && !this.card_covers_list() { Self::key_clipboard_cut(this,event,window,cx); } }))
@@ -5531,7 +5546,7 @@ impl Render for Explorer {
             root=root.child(self.dialog(&state,phase,window,cx));
         }
         let conflict=self.conflict_content();
-        if let Some((state,phase))=self.motion.surfaces.conflict.sample(conflict,now,animate) {
+        if let Some((state,phase))=self.motion.surfaces.conflict.sample_identity(conflict.map(|state| (state.id,state)),now,animate) {
             if phase.active {window.request_animation_frame();}root=root.child(self.conflict_dialog(&state,phase,window,cx));
         }
         let bulk=(self.bulk_rename.is_some() || !self.bulk_rename_errors.is_empty()).then(||crate::popup_motion::Bulk{

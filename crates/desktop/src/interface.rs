@@ -67,6 +67,7 @@ fn toggle_flag(s: &mut Settings, index: usize) {
 }
 
 pub(crate) struct Settings {
+    pub help_only: bool,
     pub page: usize,
     scroll: [gpui::ScrollHandle; 3],
     // The groups include variable-height notes and are not direct children
@@ -307,6 +308,7 @@ impl Explorer {
                 self.browser.tab_count() < filemanager_core::panes::MAX_TABS,
             CommandId::ExpandPane | CommandId::BalancePanes | CommandId::RestorePane | CommandId::ClosePane =>
                 self.layout_enabled(command.id),
+            CommandId::CopyToOther | CommandId::MoveToOther => self.browser.other_group(self.browser.active).is_some(),
             CommandId::Back => self.browser.active().active().can_go_back(),
             CommandId::Forward => self.browser.active().active().can_go_forward(),
             CommandId::Up => self.browser.active().active().path.parent().is_some(),
@@ -403,6 +405,7 @@ impl Explorer {
             (name, values)
         }).collect();
         self.settings = Some(Settings {
+            help_only: false,
             filters,
             page: 0,
             scroll: Default::default(),
@@ -454,7 +457,7 @@ impl Explorer {
         true
     }
     pub(crate) fn change_settings_page(&mut self, delta: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(settings) = self.settings.as_mut().filter(|s| !s.saving) {
+        if let Some(settings) = self.settings.as_mut().filter(|s| !s.saving && !s.help_only) {
             settings.page = (settings.page + delta) % 3;
             window.focus(&settings.focus, cx);
             cx.notify();
@@ -481,7 +484,7 @@ impl Explorer {
         let Some(settings) = self.settings.as_mut() else {
             return;
         };
-        if settings.saving {
+        if settings.saving || settings.help_only {
             return;
         }
         let mut groups = Vec::<crate::kind_filter::ExtensionGroup>::new();
@@ -678,7 +681,7 @@ impl Explorer {
                     .child(div().flex_1().min_w_0().truncate().child(SETTING_FLAGS[index]))
                     .when(index==3,|row|row.child(div().flex_none().text_color(rgb(TEXT_MUTED)).child("Ctrl+H")))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(s) = this.settings.as_mut().filter(|s| !s.saving) {
+                        if let Some(s) = this.settings.as_mut().filter(|s| !s.saving && !s.help_only) {
                             s.selected = index;
                             toggle_flag(s, index);
                             cx.notify();
@@ -702,7 +705,7 @@ impl Explorer {
                         .when(index == chosen, |dot| dot.border_2().border_color(rgb(TEXT)))
                         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(scheme.label).build(window, cx))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(s) = this.settings.as_mut().filter(|s| !s.saving) {
+                            if let Some(s) = this.settings.as_mut().filter(|s| !s.saving && !s.help_only) {
                                 if light { s.accent_light = index; } else { s.accent_dark = index; }
                                 cx.notify();
                             }
@@ -720,7 +723,7 @@ impl Explorer {
                         let on = index == chosen;
                         crate::view::choice_chip((id, index), *name, on)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(s) = this.settings.as_mut().filter(|s| !s.saving) { pick(s, index); cx.notify(); }
+                                if let Some(s) = this.settings.as_mut().filter(|s| !s.saving && !s.help_only) { pick(s, index); cx.notify(); }
                             }))
                     }))
             };
@@ -734,7 +737,7 @@ impl Explorer {
                     .child(gpui::svg().path("fm/folder-fill.svg").size(px(ui::SMALL_ICON_SIZE)).text_color(gpui::rgb(colour)))
                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(*name).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(s) = this.settings.as_mut().filter(|s| !s.saving) { s.folder_color = index; cx.notify(); }
+                        if let Some(s) = this.settings.as_mut().filter(|s| !s.saving && !s.help_only) { s.folder_color = index; cx.notify(); }
                     }))
             });
             look = look.child(div().h(px(ui::SETTINGS_ROW_HEIGHT)).px_2().flex().items_center().gap_2()
@@ -759,7 +762,7 @@ impl Explorer {
                         .children([Channel::Stable, Channel::Beta].into_iter().map(|option| {
                             chip(option.key(), option.label(), option == channel)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(s) = this.settings.as_mut().filter(|s| !s.saving) { s.update_channel = option; cx.notify(); }
+                                    if let Some(s) = this.settings.as_mut().filter(|s| !s.saving && !s.help_only) { s.update_channel = option; cx.notify(); }
                                 }))
                         })))
                     .child(div().px_2().pb_1().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
@@ -829,7 +832,7 @@ impl Explorer {
             let tabs = ["Общие", "Фильтры", "Клавиши"].into_iter().enumerate().map(|(page, title)| {
                 crate::view::choice_chip(("settings-tab", page), title, settings.page == page)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(s) = this.settings.as_mut().filter(|s| !s.saving) {
+                        if let Some(s) = this.settings.as_mut().filter(|s| !s.saving && !s.help_only) {
                             s.page = page;
                             window.focus(&s.focus, cx);
                             cx.notify();
@@ -838,8 +841,8 @@ impl Explorer {
             }).collect::<Vec<_>>();
             div().flex().flex_col().gap_3().min_h_0().text_size(px(ui::BODY_TEXT))
                 .child(div().flex().items_center().gap_2().flex_none()
-                    .child(div().flex_1().text_size(px(ui::DIALOG_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).child("Настройки"))
-                    .children(tabs))
+                    .child(div().flex_1().text_size(px(ui::DIALOG_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).child(if settings.help_only { "Горячие клавиши" } else { "Настройки" }))
+                    .when(!settings.help_only, |bar| bar.children(tabs)))
                 .child(div().id(("settings-options", settings.page)).relative().flex_1().min_h_0()
                     .child(div().id("settings-viewport").size_full().flex().flex_col()
                         .overflow_y_scroll().track_scroll(scroll).lock_scroll_axis()
@@ -849,11 +852,11 @@ impl Explorer {
                 .child(div().flex().flex_none().items_center().gap_2()
                     .child(div().flex_1().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
                         .child(match settings.page { 1 => "Фильтры применяются после сохранения", 2 => "↑ ↓ · PgUp/PgDn · Home/End · Esc закрыть", _ => "↑ ↓ выбор · Пробел переключить" }))
-                    .child(crate::view::text_button("cancel-settings", "Отмена", crate::view::ButtonKind::Ghost)
+                    .child(crate::view::text_button("cancel-settings", if settings.help_only { "Закрыть" } else { "Отмена" }, crate::view::ButtonKind::Ghost)
                         .on_click(cx.listener(|this, _, window, cx| { this.dismiss_interface(window, cx); })))
-                    .child(crate::view::text_button("apply-settings", if settings.saving { "Сохранение…" } else { "Сохранить" },
+                    .when(!settings.help_only, |bar| bar.child(crate::view::text_button("apply-settings", if settings.saving { "Сохранение…" } else { "Сохранить" },
                         crate::view::ButtonKind::Primary)
-                        .on_click(cx.listener(|this, _, _, cx| this.apply_settings(cx)))))
+                        .on_click(cx.listener(|this, _, _, cx| this.apply_settings(cx))))))
         } else {
             return None;
         };

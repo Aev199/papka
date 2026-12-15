@@ -1132,7 +1132,7 @@ impl Explorer {
         });
         let copied = result.is_ok() && !cut;
         self.status = match result {
-            Ok(()) if cut => format!("Вырезано: {} — вставьте в папке назначения (Ctrl+V)", paths.len()),
+            Ok(()) if cut => format!("Вырезано: {} · Ctrl+V вставить · Esc отменить", paths.len()),
             Ok(()) => format!("В буфере: {}", paths.len()),
             Err(error) => format!("Буфер обмена недоступен: {error}"),
         };
@@ -1803,14 +1803,11 @@ impl Explorer {
             let receipts: Vec<Receipt> = results.iter()
                 .filter_map(|(_, result)| result.as_ref().ok().cloned())
                 .collect();
-            (zone, target, moved, failed, failures, cancelled, sources, receipts)
+            let cut_error = cut.filter(|_| moved > 0).and_then(|batch| batch.finish(&sources).err());
+            (zone, target, moved, failed, failures, cancelled, sources, receipts, cut_error)
         });
         cx.spawn(async move |weak, cx| {
-            let (zone, target, moved, failed, failures, cancelled, sources, receipts) = task.await;
-            let cut_error = if let Some(batch) = cut.filter(|_| moved > 0) {
-                let completed = sources.clone();
-                cx.background_spawn(async move { batch.finish(&completed) }).await.err()
-            } else { None };
+            let (zone, target, moved, failed, failures, cancelled, sources, receipts, cut_error) = task.await;
             let _ = weak.update(cx, |this, cx| {
                 for path in zone.items().iter().filter(|_| restore_failed) {
                     if let Err(error) = this.zone.add(path) {

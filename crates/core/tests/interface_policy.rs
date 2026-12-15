@@ -81,6 +81,10 @@ fn palette_searches_russian_words_and_gates_mutating_commands() {
             .any(|c| c.id == CommandId::ToggleHidden)
     );
     assert!(commands("нет такой команды").is_empty());
+    let paths = commands("Ctrl+Shift+C");
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths[0].id, CommandId::CopyPath);
+    assert_eq!(paths[0].label, "Копировать путь");
     // Typed with the English layout active: "dbl" is "вид", "yfcnh" is "настр".
     assert_eq!(commands("dbl").len(), 3);
     assert_eq!(commands("yfcnh").first().map(|c| c.label), Some("Настройки"));
