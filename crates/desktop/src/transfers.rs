@@ -25,6 +25,8 @@ pub(crate) struct Transfer {
 /// The dialog may be replaced by the next queued job during the same
 /// event. A click from an older frame must never decide the new job.
 pub(crate) struct ConflictPrompt {
+    pub(crate) scroll: gpui::UniformListScrollHandle,
+    pub(crate) cursor: Option<usize>,
     pub(crate) id: u64,
     pub(crate) transfer: Transfer,
     pub(crate) conflicts: Vec<Conflict>,
@@ -242,7 +244,7 @@ impl Transfers {
             transfer.zone.is_folder(&c.source), filemanager_core::path_utils::normalize_extended_path(&c.source), conflict_note(c),
         )).collect());
         let recycle = filemanager_core::path_utils::has_recycle_bin(&transfer.target);
-        self.pending = Some(ConflictPrompt { id: self.sequence, transfer, conflicts, lines, recycle });
+        self.pending = Some(ConflictPrompt { scroll: Default::default(), cursor: None, id: self.sequence, transfer, conflicts, lines, recycle });
     }
 
     /// Activity that blocks commands requiring exclusive ownership (Undo, rename).
@@ -713,4 +715,40 @@ mod parallel_tests {
         assert!(state.next().is_none());
         state.complete_job(id);assert_eq!(state.next().unwrap().target,temp.0.join("three"));
     }
+}
+
+/// Review rows only. No navigation key authorizes a replacement.
+fn review_row(current: Option<usize>, count: usize, key: &str) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    let index = current.unwrap_or(0).min(last);
+    Some(match key {
+        "home" => 0,
+        "end" => last,
+        "up" => index.saturating_sub(1),
+        "down" if current.is_none() => 0,
+        "down" => (index + 1).min(last),
+        "pageup" => index.saturating_sub(5),
+        "pagedown" => index.saturating_add(5).min(last),
+        _ => return None,
+    })
+}
+
+impl ConflictPrompt {
+    pub(crate) fn navigate(&mut self, key: &str) -> bool {
+        let Some(index) = review_row(self.cursor, self.lines.len(), key) else { return false };
+        self.cursor = Some(index);
+        self.scroll.scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+        true
+    }
+}
+
+#[test]
+fn conflict_review_stays_in_bounds_and_never_accepts_an_action() {
+    assert_eq!(review_row(None, 0, "end"), None);
+    assert_eq!(review_row(None, 20, "down"), Some(0));
+    assert_eq!(review_row(Some(0), 20, "pagedown"), Some(5));
+    assert_eq!(review_row(Some(5), 7, "pagedown"), Some(6));
+    assert_eq!(review_row(Some(6), 7, "down"), Some(6));
+    assert_eq!(review_row(Some(2), 7, "pageup"), Some(0));
+    assert_eq!(review_row(Some(1), 7, "enter"), None);
 }

@@ -134,7 +134,7 @@ pub fn status_labels(text: &str) -> (String,String) {
     (caption,full)
 }
 
-fn folder_tail(address: &str) -> Option<String> {
+pub(crate) fn folder_tail(address: &str) -> Option<String> {
     let mut parts = address.rsplit(['\\','/']).filter(|s| !s.is_empty());
     match (parts.next(),parts.next(),parts.next()) {
         (Some(leaf),Some(parent),Some(_)) => Some(format!("{leaf} · {parent}")),

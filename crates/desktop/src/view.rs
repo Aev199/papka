@@ -4583,7 +4583,7 @@ impl Explorer {
                 let destination = self.browser.other_group(self.browser.active).map(|group| self.pane_path(group));
                 let has_other = destination.is_some();
                 let destination_label = |action: &str| match destination.as_deref() {
-                    Some(folder) => format!("{action} → {}", browser::display_name(folder)),
+                    Some(folder) => format!("{action} → {}", crate::drag_feedback::destination_label(&copy_paths, folder)),
                     None => format!("{action} во вторую панель"),
                 };
                 list = list.child(Self::separator())
@@ -4937,6 +4937,8 @@ impl Explorer {
             id: prompt.id,
             title: format!("{action} · совпадений: {}",conflicts.len()),
             target: display_path(&transfer.target).display().to_string(),
+            scroll: prompt.scroll.clone(),
+            cursor: prompt.cursor,
             recycle: prompt.recycle,
             total: conflicts.len(),
             lines: prompt.lines.clone(),
@@ -4947,32 +4949,41 @@ impl Explorer {
         let id=state.id;
         let recycle=state.recycle;
         let target = state.target.clone();
+        let cursor = state.cursor;
         let lines = state.lines.clone();
         let list = uniform_list(("conflict-lines", id as usize), state.total, move |range,_,_| {
             range.map(|index| {
                 let (folder,path,note) = &lines[index];
                 let source = path.display().to_string();
-                div().id(("conflict-source",index)).h(px(44.)).flex().items_center().gap_2().px_2()
+                div().id(("conflict-source",index))
+                    .when(cursor == Some(index), |row| row.bg(rgb(ACCENT_SOFT)))
+                    .h(px(44.)).flex().items_center().gap_2().px_2()
                     .tooltip(move |window,cx| Tooltip::new(source.clone()).build(window,cx))
                     .child(small_icon(if *folder{"fm/folder-fill.svg"}else{"fm/file.svg"},TEXT_MUTED))
                     .child(div().flex().flex_col().min_w_0().child(div().truncate().child(browser::display_name(path)))
                         .when(!note.is_empty(),|d|d.child(div().truncate().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).child(note.clone()))))
             }).collect::<Vec<_>>()
-        }).h(px(44. * state.total.min(6) as f32)).min_h_0().w_full().bg(rgb(SURFACE))
+        }).track_scroll(&state.scroll).flex_1().min_h_0().w_full().pr(px(12.)).bg(rgb(SURFACE))
             .text_size(px(ui::SECONDARY_TEXT));
+        let list = div().relative().flex().flex_col().overflow_hidden().min_h_0()
+            .h(px(44. * state.total.min(6) as f32)).rounded(px(ui::CONTROL_RADIUS))
+            .child(list)
+            .when(state.total > 1, |frame| frame.child(div().absolute().inset_0()
+                .child(gpui_component::scroll::Scrollbar::vertical(&state.scroll))));
+        let destination = crate::messages::folder_tail(&target).unwrap_or_else(|| target.clone());
         let dialog=div().id("conflict-dialog").w(px(card_width)).max_h(px(card_height)).min_h_0().p_4().flex().flex_col().gap_3()
             .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG)).mt(px(6.*(1.-phase.alpha)))
             .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
             .child(div().flex().flex_col().gap_1()
                 .child(div().text_size(px(ui::DIALOG_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).child(state.title.clone()))
                 .child(div().id("conflict-destination").truncate().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT))
-                    .child(format!("Куда: {target}"))
+                    .child(format!("Куда: {destination}"))
                     .tooltip(move |window,cx| Tooltip::new(target.clone()).build(window,cx))))
             .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(if recycle {TEXT_MUTED} else {DANGER})).child(
                 if recycle { "Прежние файлы попадут в Корзину. Папки не заменяются." }
                 else { "Здесь нет Корзины. Прежние файлы заменятся безвозвратно. Папки не заменяются." }))
             .child(list)
-            .child(text_button("conflict-replace",if recycle{"Заменить файлы — прежние в Корзину"}else{"Заменить файлы безвозвратно"},ButtonKind::Ghost)
+            .child(text_button("conflict-replace",if recycle{"Заменить файлы"}else{"Заменить файлы безвозвратно"},if recycle {ButtonKind::Ghost} else {ButtonKind::Danger})
                 .on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::Replace,cx))))
             .child(div().flex().justify_end().gap_2()
                 .child(text_button("conflict-cancel","Отмена",ButtonKind::Ghost).on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::Cancel,cx))))
@@ -5245,6 +5256,10 @@ impl Render for Explorer {
                 if let Some(id) = conflict_key {
                     if !event.is_held && event.keystroke.key == "escape" {
                         this.resolve_transfer(id,crate::ConflictChoice::Cancel,cx);
+                    } else if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
+                        if let Some(prompt) = this.transfers.pending.as_mut().filter(|p| p.id == id) {
+                            if prompt.navigate(event.keystroke.key.as_str()) { cx.notify(); }
+                        }
                     }
                     cx.stop_propagation();
                     return;
