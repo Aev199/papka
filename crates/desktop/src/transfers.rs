@@ -646,7 +646,10 @@ mod parallel_tests {
     struct Temp(PathBuf);
     impl Temp {
         fn new()->Self {
-            let path=std::env::temp_dir().join(format!("papka-parallel-{}-{}",std::process::id(),
+            // Concurrent Windows tests may observe the same clock tick.
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path=std::env::temp_dir().join(format!("papka-parallel-{}-{id}-{}",std::process::id(),
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
             std::fs::create_dir(&path).unwrap();
             Self(std::fs::canonicalize(path).unwrap())
