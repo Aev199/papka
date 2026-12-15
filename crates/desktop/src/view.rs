@@ -2147,12 +2147,15 @@ impl Explorer {
                     }));
                 group = group.child(column);
             }
-            // Keep the scrollbar outside the content that it scrolls.
+            // Reserve the horizontal track outside every column's vertical
+            // viewport, including its outgoing animation snapshot.
+            let track = if logical_width > pane_width { 12. } else { 0. };
             div().relative().flex_1().min_w_0().min_h_0().overflow_hidden().flex()
+                .pb(px(track))
                 .child(column_scroll_area(gpui::SharedString::from(format!("columns-{}",side.0)), &scroll).child(group))
                 .children(departures.into_iter().map(|gone| {
                     // The visible snapshot owns mouse hits; wheel input still reaches the list.
-                    div().block_mouse_except_scroll().absolute().left(px(gone.x)).top_0().bottom_0().w(px(gone.width)).opacity(gone.alpha)
+                    div().block_mouse_except_scroll().absolute().left(px(gone.x)).top_0().bottom(px(track)).w(px(gone.width)).opacity(gone.alpha)
                         .overflow_hidden().bg(rgb(SURFACE)).border_r_1().border_color(rgb(BORDER))
                         .child(div().h(px(row_height())).px_2().flex().items_center().gap_2()
                             .border_b_1().border_color(rgb(BORDER))

@@ -271,7 +271,9 @@ while True:
             if ($currentCut.Count -ne 2 -or (Compare-Object $cutFiles $currentCut)) {
                 throw "Switching to view $mode changed the cut clipboard"
             }
+            # Include the horizontal track while checking the last column row.
             Save-Window "15a-cut-view-$mode"
+            if ($mode -eq '2') { Save-Frame '15a-columns-settled' 1 }
         }
         Send-Key '{ESC}'
         if ([Windows.Forms.Clipboard]::ContainsFileDropList()) { throw 'Escape left a cut operation pending' }
