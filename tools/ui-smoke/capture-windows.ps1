@@ -259,6 +259,23 @@ while True:
         Send-Key '+{UP}'
         Assert-Names @('row-09999.txt','row-10000.txt')
         Save-Frame '15-large-end' 1
+        # Same two rows, with the selection kept, so the cut treatment can be compared.
+        Send-Key '^x'
+        $cutFiles = @([Windows.Forms.Clipboard]::GetFileDropList() | Sort-Object)
+        if ($cutFiles.Count -ne 2 -or $cutFiles[0] -ne (Join-Path $large 'row-09999.txt') -or
+            $cutFiles[1] -ne (Join-Path $large 'row-10000.txt')) { throw 'Cut lost the selected files' }
+        Save-Window '15a-cut-selection'
+        Send-Key '{ESC}'
+        if ([Windows.Forms.Clipboard]::ContainsFileDropList()) { throw 'Escape left a cut operation pending' }
+        Save-Window '15b-cut-cancelled'
+        Send-Key '^+c'
+        $copiedPaths = @([Windows.Forms.Clipboard]::GetText().Trim() -split '\r?\n' | Sort-Object)
+        if ($copiedPaths.Count -ne 2 -or (Compare-Object $cutFiles $copiedPaths)) {
+            throw 'Copy Path did not preserve the two selected paths'
+        }
+        if (@($cutFiles | Where-Object { -not (Test-Path -LiteralPath $_) }).Count) {
+            throw 'Cancelling cut changed files on disk'
+        }
         Send-Key '{F5}'
         Start-Sleep -Seconds 2
         Assert-Names @('row-09999.txt','row-10000.txt')
