@@ -759,7 +759,13 @@ impl Explorer {
             let animate = change.animate && crate::theme::animations() && self.renaming.is_none()
                 && self.marquee.is_none() && !self.dragging_files(cx);
             if let Some(spatial) = self.motion.spatial.get(&group) {
-                if animate { spatial.begin(&current, now); } else { spatial.cancel(); }
+                if animate && !self.miller(group) { spatial.begin(&current, now); } else { spatial.cancel(); }
+            }
+            // A chain of columns is one viewport, not a list in its last folder.
+            if animate && self.miller(group) {
+                self.motion.change_content(group, tab_id, current.clone(), 1.);
+            } else {
+                self.motion.content.remove(&group);
             }
             let selected = if group == self.active_side() { self.selected.as_deref() } else { None };
             change.destination(selected).map(|anchor| (current, anchor))
@@ -781,6 +787,10 @@ impl Explorer {
         let card=self.cards.shown_in(group);
         let navigation=if card {div().into_any_element()} else {self.nav_row(group,cx).into_any_element()};
         if card {self.manual_drag.landings.cancel(group.0);self.motion.spatial.remove(&group);self.motion.column_presence.remove(&group);self.motion.column_reveals.remove(&group);self.column_reveal_keys.remove(&group);}
+        let allow_change = !card && crate::theme::animations() && self.renaming.is_none()
+            && self.marquee.is_none() && self.column_resize.is_none() && !self.dragging_files(cx);
+        let folder = self.pane_path(group);
+        let (dx,alpha,outgoing) = self.motion.content_frame(group,tab_id,&folder,now,allow_change);
         let body=if card {self.project_card_view(cx)} else {self.pane(group,cx)};
         let spatial=self.motion.spatial.get(&group).cloned();
         if let Some(spatial)=&spatial {spatial.scope(scope_key);}
@@ -789,7 +799,11 @@ impl Explorer {
         let measuring=spatial.as_ref().is_some_and(|m|m.measuring());
         let ghosts=spatial.as_ref().map_or_else(Vec::new,|m|m.ghosts(&self.pane_path(group),now));
         let body=div().relative().flex_1().min_h_0().overflow_hidden()
-            .child(div().size_full().opacity(if measuring{0.001}else{1.}).child(body))
+            .children(outgoing.into_iter().map(|row| {
+                let cut = self.cut.contains(&row.path);
+                spatial_ghost(row, cut, None)
+            }))
+            .child(div().relative().left(px(dx)).size_full().opacity(if measuring{0.001}else{alpha}).child(body))
             .children(ghosts.into_iter().map(|ghost|{let fill = self.pane_highlights(group, &ghost.path).then_some(if group == self.active_side() { ACCENT_SOFT } else { PRESSED }); let cut = self.cut.contains(&ghost.path); spatial_ghost(ghost, cut, fill)}))
             .when(measuring,|body|body.child(crate::popup_motion::shield()))
             .children(landing_ghosts.into_iter().map(landing_ghost))
@@ -2026,6 +2040,15 @@ impl Explorer {
             let widths = self.column_widths_for(side, &folders);
             let reveal_key = format!("{group_id}-{:?}-{:?}-{}-{:?}", path, folders.last(), pane_width as u32, widths);
             let logical_width = widths.iter().sum::<f32>().max(pane_width);
+            // Place the complete chain before the first frame. A saved tab
+            // offset below takes precedence over the default current column.
+            if self.motion.content.contains_key(&side) && !self.column_reveal_keys.contains_key(&side)
+                && pane_width > 0. && logical_width > pane_width {
+                let start = widths[..current_index].iter().sum::<f32>();
+                let target = crate::layout::reveal_column_offset(&widths,current_index,pane_width,
+                    start,widths[current_index],0.).clamp(pane_width-logical_width,0.);
+                scroll.set_offset(gpui::point(px(target), px(0.)));
+            }
             if let Some((saved_path, offset)) = self.history_column_offset.remove(&side) {
                 if saved_path == path {
                     scroll.set_offset(gpui::point(px(offset.clamp(-(logical_width-pane_width).max(0.), 0.)), px(0.)));
@@ -2038,8 +2061,9 @@ impl Explorer {
             let animate=crate::theme::animations() && self.column_resize.is_none() && self.marquee.is_none()
                 && self.renaming.is_none() && !self.dragging_files(cx)
                 && !self.motion.spatial.get(&side).is_some_and(|m|m.active());
+            let whole_pane = self.motion.content.contains_key(&side);
             let presence=self.motion.column_presence.entry(side).or_default();
-            presence.observe(tab,&folders,&widths,pane_width,scroll.offset().x/px(1.),now,animate);
+            presence.observe(tab,&folders,&widths,pane_width,scroll.offset().x/px(1.),now,animate && !whole_pane);
             let poses:Vec<_>=folders.iter().map(|p|presence.entrance(p,now)).collect();
             let departures=presence.departures(now);
             if presence.active(now) {self.motion.late_frame.set(true);}
@@ -2134,7 +2158,7 @@ impl Explorer {
                                     .min(0.).max(-(reveal_widths.iter().sum::<f32>()-viewport.size.width/px(1.)).max(0.));
                                 this.column_reveal_keys.insert(side,reveal_key);
                                 let instant = !crate::theme::animations() || this.column_resize.is_some()
-                                    || this.marquee.is_some() || this.file_drag;
+                                    || this.marquee.is_some() || this.file_drag || whole_pane;
                                 let reveal = this.motion.column_reveals.entry(side).or_default();
                                 if reveal.begin(offset,next,std::time::Instant::now(),instant) {
                                     cx.notify();

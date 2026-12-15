@@ -1002,7 +1002,14 @@ impl Explorer {
             self.remember_navigation_view();
             let active = self.active_side();
             self.history_column_offset.remove(&active);
+            let previous = self.browser.active_group().active_tab;
             self.browser.active_group_mut().active_tab = index;
+            if crate::theme::animations() && !self.file_drag && !self.search.active {
+                let direction = if index > previous { 1. } else { -1. };
+                self.motion.change_content(active, self.browser.active_tab().id(), self.pane_path(active), direction);
+            } else {
+                self.motion.content.remove(&active);
+            }
             self.browser.active_pane_mut().request_saved_view();
             self.refresh_activated_tab(cx);
             self.reset_navigation_input();
@@ -1663,6 +1670,7 @@ impl Explorer {
         self.motion.lists.retain(|(id,_),_| ids.contains(id));
         self.motion.tab_reorder.prune(&ids);
         self.motion.docks.retain(|id,_| ids.contains(id));
+        self.motion.content.retain(|id,_| ids.contains(id));
         self.motion.modes.retain(|id,_| ids.contains(id));
         self.motion.tab_scopes.retain(|id,_| ids.contains(id));
         self.motion.spatial.retain(|id,_| ids.contains(id));

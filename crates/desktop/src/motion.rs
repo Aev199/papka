@@ -86,6 +86,7 @@ pub(crate) struct Motion {
     pub(crate) renamed: Option<(PathBuf, PathBuf)>,
     pub(crate) lists: HashMap<(GroupId,PathBuf),crate::list_motion::ListMotion>,
     pub(crate) docks: HashMap<GroupId,crate::dock_motion::DockMotion>,
+    pub(crate) content: HashMap<GroupId, ContentChange>,
     pub(crate) modes: HashMap<GroupId,crate::mode_motion::PaneMotion>,
     /// Identity of the tab whose visual state is retained in each pane.
     pub(crate) tab_scopes: HashMap<GroupId,u64>,
@@ -192,7 +193,65 @@ pub(crate) const PLATE: Duration = crate::motion_policy::ROW_SELECTION;
 /// Time constant of the tab line's glide.
 const LINE_TAU: f32 = 0.045;
 
+/// One transition per pane. Only the destination owns controls and focus.
+pub(crate) struct ContentChange {
+    tab: u64,
+    folder: PathBuf,
+    direction: f32,
+    started: Option<Instant>,
+    rows: Vec<crate::spatial_motion::Ghost>,
+}
+
+impl ContentChange {
+    fn pose(&mut self, now: Instant) -> Option<(f32,f32,f32)> {
+        let elapsed = now.saturating_duration_since(*self.started.get_or_insert(now));
+        let progress = |ms| ease_out(elapsed, crate::motion_policy::diagnostic_span(Duration::from_millis(ms)));
+        let remaining = 1. - progress(150);
+        if remaining <= 0. { return None; }
+        let old = 1. - progress(85);
+        let dim = if self.rows.is_empty() { 0.25 } else { 0.55 };
+        Some((self.direction * 10. * remaining, 1. - dim * remaining, old))
+    }
+}
+
 impl Motion {
+    pub(crate) fn change_content(&mut self, group: GroupId, tab: u64, folder: PathBuf, direction: f32) {
+        use crate::spatial_motion::{Geometry, Ghost, Position};
+        // Rapid reversals replace the previous clock, never stack snapshots.
+        let rows = if self.content.remove(&group).is_some() {
+            Vec::new()
+        } else if let Some(columns) = self.column_presence.get(&group) {
+            columns.visible_rows().take(64).map(|(x,width,row)| Ghost {
+                path: row.path.clone(), directory: row.directory, alpha: 1.,
+                geometry: Geometry { origin: Position { x, y: row.top + row.height },
+                    size: Position { x: width, y: row.height } },
+            }).collect()
+        } else {
+            self.spatial.get(&group).map_or_else(Vec::new, |view| view.outgoing())
+        };
+        self.content.insert(group, ContentChange { tab, folder, direction, started: None, rows });
+    }
+
+    pub(crate) fn content_frame(&mut self, group: GroupId, tab: u64, folder: &Path,
+        now: Instant, enabled: bool) -> (f32, f32, Vec<crate::spatial_motion::Ghost>) {
+        let change = self.content.get_mut(&group).filter(|c| enabled && c.tab == tab && c.folder == folder);
+        if let Some((change,(dx,opacity,old))) = change.and_then(|c| c.pose(now).map(|pose|(c,pose))) {
+            self.late_frame.set(true);
+            let mut rows = Vec::new();
+            if old > 0. {
+                rows = change.rows.clone();
+                for row in &mut rows {
+                    row.geometry.origin.x -= change.direction * 5. * (1. - old);
+                    row.alpha = old;
+                }
+            }
+            return (dx,opacity,rows);
+        }
+        self.content.remove(&group);
+        (0.,1.,Vec::new())
+    }
+
+
     /// Lights up `paths` as they appear in their folders.
     pub(crate) fn flash(&self, paths: impl IntoIterator<Item = PathBuf>) {
         self.flash_as(Flash::New, paths);
@@ -279,7 +338,7 @@ impl Motion {
         let way = old.map_or(0., |e| direction(&e.folder, path));
         self.entrances.insert(group, Entrance { folder: path.to_path_buf(), mode,
             way: if mode == 'c' || rapid { 0. } else { way },
-            from: if switch || rapid {1.} else {0.65}, started: switch.then(||Instant::now()-LIST_APPEAR) });
+            from: if self.content.contains_key(&group) || switch || rapid {1.} else {0.65}, started: switch.then(||Instant::now()-LIST_APPEAR) });
     }
 
     /// (opacity, horizontal offset), starting when the contents first arrive.
@@ -368,6 +427,7 @@ impl Motion {
 
     pub(crate) fn reset_pane(&mut self, group: GroupId) {
         self.modes.remove(&group);
+        self.content.remove(&group);
         self.tab_scopes.remove(&group);
         self.tab_lines.borrow_mut().remove(&group);
         self.tabs_drawn.borrow_mut().remove(&group);
@@ -406,7 +466,7 @@ impl Motion {
 
     /// Cancel paint-only navigation without losing a pending selection reveal.
     pub(crate) fn interrupt_navigation(&mut self, group: GroupId) -> bool {
-        let mut changed = false;
+        let mut changed = self.content.remove(&group).is_some();
         if let Some(change) = self.modes.get_mut(&group) {
             changed |= change.animate;
             change.animate = false;
@@ -496,6 +556,45 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_changes_replace_in_flight_frames_without_crossing_panes() {
+        let mut m = Motion::default();
+        let (a,b) = (GroupId(1),GroupId(2));
+        let now = Instant::now();
+        let folder = Path::new("docs");
+        m.change_content(a, 3, folder.into(), 1.);
+        let first = m.content_frame(a,3,folder,now,true);
+        assert_eq!(first.0,10.);
+        assert!(first.1 > 0. && first.1 < 1.);
+        assert_eq!(m.content_frame(b,3,folder,now,true).0,0.);
+        m.list_location(a,folder,'t');
+        assert_eq!(m.list_appearance(a),(1.,0.));
+        assert!(m.thumbnail_entrance(a).is_none());
+        let mid = now + Duration::from_millis(60);
+        let next = m.content_frame(a,3,folder,mid,true);
+        assert!(next.0 < first.0 && next.1 > first.1);
+        m.change_content(a,4,folder.into(),-1.);
+        assert_eq!(m.content_frame(a,4,folder,mid,true).0,-10.);
+        assert_eq!(m.content.len(),1);
+        assert_eq!(m.content_frame(a,4,folder,mid+Duration::from_millis(150),true).1,1.);
+        assert!(m.content.is_empty());
+    }
+
+    #[test]
+    fn content_change_respects_interrupt_reduced_motion_and_navigation() {
+        let mut m = Motion::default();
+        let g = GroupId(9);
+        for (tab,path,enabled) in [(1,"docs",false),(2,"docs",true),(1,"other",true)] {
+            m.change_content(g,1,"docs".into(),1.);
+            let (dx,alpha,old) = m.content_frame(g,tab,Path::new(path),Instant::now(),enabled);
+            assert_eq!((dx,alpha),(0.,1.));
+            assert!(old.is_empty() && m.content.is_empty());
+        }
+        m.change_content(g,1,"docs".into(),1.);
+        assert!(m.interrupt_navigation(g));
+        assert!(m.content.is_empty());
+    }
 
     #[test]
     fn changing_a_project_keeps_other_panes_and_drops_stale_tab_geometry() {

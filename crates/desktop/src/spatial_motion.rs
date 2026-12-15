@@ -70,6 +70,7 @@ impl Content {
 pub(crate) struct SharedPose {pub size:Position,pub content:Content}
 
 /// Lightweight departure representation: never retains a live row or handler.
+#[derive(Clone)]
 pub(crate) struct Ghost {
     pub path: PathBuf,
     pub geometry: Geometry,
@@ -243,6 +244,24 @@ impl SpatialMotion {
             state.started=None;state.anchor_scroll=None;state.source.clear();state.source_viewport=None;
         }
         state.viewport=Some(geometry);
+    }
+
+    /// Freeze only visible geometry before a tab relinquishes its live list.
+    pub(crate) fn outgoing(&self) -> Vec<Ghost> {
+        let state = self.0.borrow();
+        let Some(bounds) = state.viewport else { return Vec::new() };
+        let mut rows: Vec<_> = state.current.iter().filter_map(|(path, slot)| {
+            let mut geometry = slot.shown;
+            geometry.origin = geometry.origin.minus(bounds.origin);
+            let p = geometry.origin;
+            if p.x >= bounds.size.x || p.y >= bounds.size.y ||
+                p.x + geometry.size.x <= 0. || p.y + geometry.size.y <= 0. { return None; }
+            Some(Ghost { path: path.clone(), geometry, directory: slot.directory, alpha: 1. })
+        }).collect();
+        rows.sort_by(|a,b| a.geometry.origin.y.total_cmp(&b.geometry.origin.y)
+            .then_with(|| a.geometry.origin.x.total_cmp(&b.geometry.origin.x)));
+        rows.truncate(GHOST_LIMIT);
+        rows
     }
 
     pub(crate) fn ghosts(&self, folder: &Path, now: Instant) -> Vec<Ghost> {

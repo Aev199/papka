@@ -116,6 +116,11 @@ impl Presence {
         self.tab=Some(tab);self.viewport=viewport;self.columns=next;
     }
 
+    pub(crate) fn visible_rows(&self) -> impl Iterator<Item=(f32, f32, &RowSnapshot)> {
+        self.columns.iter().filter(|c| c.x < self.viewport && c.x + c.width > 0.)
+            .flat_map(|c| c.rows.iter().map(move |row| (c.x, c.width, row)))
+    }
+
     pub(crate) fn visible(&self,path:&Path)->bool {
         self.columns.iter().any(|column|column.path==path&&column.x<self.viewport&&column.x+column.width>0.)
     }
