@@ -28,6 +28,8 @@ pub(crate) struct ConflictPrompt {
     pub(crate) id: u64,
     pub(crate) transfer: Transfer,
     pub(crate) conflicts: Vec<Conflict>,
+    pub(crate) lines: Arc<Vec<(bool, PathBuf, String)>>,
+    pub(crate) recycle: bool,
 }
 
 /// A failed job retains its own destination and conflict policy.
@@ -169,12 +171,13 @@ pub(crate) struct Running {
     import:Option<Arc<filemanager_core::virtual_clipboard::StagedFiles>>,
 }
 impl Transfer {
-    fn accesses(&self)->Vec<filemanager_core::transfer_access::Access> {
+    pub(crate) fn accesses(&self)->Vec<filemanager_core::transfer_access::Access> {
         filemanager_core::transfer_access::transfer(self.zone.items(),&self.target,self.copy,self.keep_both)
     }
 }
 #[derive(Default)]
 pub(crate) struct Transfers {
+    pub(crate) checking: Option<Vec<filemanager_core::transfer_access::Access>>,
     pub(crate) running:Vec<Running>,
     pub(crate) parallel:Option<Arc<filemanager_core::operation_journal::OperationJournal>>,
     sequence:u64,
@@ -207,12 +210,16 @@ pub(crate) struct Transfers {
 impl Transfers {
     pub(crate) fn ask_conflicts(&mut self, transfer: Transfer, conflicts: Vec<Conflict>) {
         self.sequence = self.sequence.wrapping_add(1);
-        self.pending = Some(ConflictPrompt { id: self.sequence, transfer, conflicts });
+        let lines = Arc::new(conflicts.iter().map(|c| (
+            transfer.zone.is_folder(&c.source), filemanager_core::path_utils::normalize_extended_path(&c.source), conflict_note(c),
+        )).collect());
+        let recycle = filemanager_core::path_utils::has_recycle_bin(&transfer.target);
+        self.pending = Some(ConflictPrompt { id: self.sequence, transfer, conflicts, lines, recycle });
     }
 
     /// Activity that blocks commands requiring exclusive ownership (Undo, rename).
     pub(crate) fn occupied(&self) -> bool {
-        self.copying || self.busy || self.pending.is_some()
+        self.copying || self.busy || self.pending.is_some() || self.checking.is_some()
     }
 
     /// Deletion writes the entire selected tree. Protect running (including
@@ -221,13 +228,14 @@ impl Transfers {
         use filemanager_core::transfer_access::{Access, conflicts};
         let accesses: Vec<_> = paths.iter().map(|path| Access::new(path, true)).collect();
         (self.copying && self.running.is_empty())
+            || self.checking.as_ref().is_some_and(|paths| conflicts(&accesses, paths))
             || self.running.iter().any(|job| conflicts(&accesses, &job.accesses))
             || self.queue.iter().any(|job| conflicts(&accesses, &job.accesses()))
             || self.pending.as_ref().is_some_and(|prompt| conflicts(&accesses, &prompt.transfer.accesses()))
     }
 
     fn can_run(&self,transfer:&Transfer)->bool {
-        !self.busy && (!self.copying || !self.running.is_empty()) && self.pending.is_none()
+        !self.busy && self.checking.is_none() && (!self.copying || !self.running.is_empty()) && self.pending.is_none()
             && !self.running.iter().any(|job|filemanager_core::transfer_access::conflicts(&job.accesses,&transfer.accesses()))
     }
 

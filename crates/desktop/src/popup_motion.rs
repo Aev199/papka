@@ -50,7 +50,7 @@ pub(crate) struct Conflict {
     pub target: String,
     pub recycle: bool,
     pub total: usize,
-    pub lines: Vec<(bool, std::path::PathBuf, String)>,
+    pub lines: std::sync::Arc<Vec<(bool, std::path::PathBuf, String)>>,
 }
 /// Layers are ordered from the topmost popup down to its parents. A closing
 /// child blocks its still-live parent; a newly opened child replaces a closing parent.

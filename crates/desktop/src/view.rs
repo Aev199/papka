@@ -4561,7 +4561,12 @@ impl Explorer {
                 let explorer_target = stage_target.clone();
                 let copy_paths = if stage_target.contains(path) { stage_target.clone() } else { vec![path.clone()] };
                 let count = stage_target.len();
-                let has_other = self.browser.other_group(self.browser.active).is_some();
+                let destination = self.browser.other_group(self.browser.active).map(|group| self.pane_path(group));
+                let has_other = destination.is_some();
+                let destination_label = |action: &str| match destination.as_deref() {
+                    Some(folder) => format!("{action} → {}", filemanager_core::path_utils::normalize_extended_path(folder).display()),
+                    None => format!("{action} во вторую панель"),
+                };
                 list = list.child(Self::separator())
                     .child(Self::menu_item("m-copy", "fm/copy.svg", "Копировать", "Ctrl+C", false, true)
                         .menu_action(menu, "m-copy", true, None, cx, |this, _, _, cx| {
@@ -4577,12 +4582,12 @@ impl Explorer {
                         .menu_action(menu, "m-copy-path", true, None, cx, |this, _, window, cx| {
                             this.key_copy_path(&keys::CopyPath, window, cx);
                         }))
-                    .child(Self::menu_item("m-copy-other", "fm/copy.svg", "Копировать во вторую панель", "Alt+C", false, has_other)
+                    .child(Self::menu_item("m-copy-other", "fm/copy.svg", destination_label("Копировать"), "Alt+C", false, has_other)
                         .when(has_other, |item| item.menu_action(menu, "m-copy-other", true, None, cx, |this, _, _, cx| {
                             this.context_menu = None;
                             this.transfer_to_other(true, cx);
                         })))
-                    .child(Self::menu_item("m-move-other", "fm/move.svg", "Переместить во вторую панель", "Alt+M", false, has_other)
+                    .child(Self::menu_item("m-move-other", "fm/move.svg", destination_label("Переместить"), "Alt+M", false, has_other)
                         .when(has_other, |item| item.menu_action(menu, "m-move-other", true, None, cx, |this, _, _, cx| {
                             this.context_menu = None;
                             this.transfer_to_other(false, cx);
@@ -4907,30 +4912,29 @@ impl Explorer {
             id: prompt.id,
             title: format!("{action} · совпадений: {}",conflicts.len()),
             target: display_path(&transfer.target).display().to_string(),
-            recycle: filemanager_core::path_utils::has_recycle_bin(&transfer.target),
+            recycle: prompt.recycle,
             total: conflicts.len(),
-            lines: conflicts.iter().take(4).map(|c| (
-                transfer.zone.is_folder(&c.source), display_path(&c.source), crate::transfers::conflict_note(c),
-            )).collect(),
+            lines: prompt.lines.clone(),
         })
     }
     fn conflict_dialog(&self,state:&crate::popup_motion::Conflict,phase:crate::popup_motion::Phase,window:&Window,cx:&mut Context<Self>)->AnyElement {
         let (card_width,card_height)=ui::dialog_geometry(window.viewport_size().width/px(1.),window.viewport_size().height/px(1.),460.,f32::MAX);
         let id=state.id;
         let recycle=state.recycle;
-        let mut list=div().id("conflict-lines").min_h_0().flex_1().overflow_y_scroll().flex().flex_col().gap_1().p_2().rounded(px(ui::CONTROL_RADIUS)).bg(rgb(SURFACE))
-            .border_1().border_color(rgb(BORDER)).text_size(px(ui::SECONDARY_TEXT));
         let target = state.target.clone();
-        for (index,(folder,path,note)) in state.lines.iter().enumerate() {
-            let source = path.display().to_string();
-            list=list.child(div().id(("conflict-source",index)).flex().items_center().gap_2()
-                .tooltip(move |window,cx| Tooltip::new(source.clone()).build(window,cx))
-                .child(small_icon(if *folder{"fm/folder-fill.svg"}else{"fm/file.svg"},TEXT_MUTED))
-                .child(div().flex().flex_col().min_w_0().child(div().truncate().child(browser::display_name(path)))
-                    .when(!note.is_empty(),|d|d.child(div().truncate().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).child(note.clone())))));
-        }
-        let more=state.total.saturating_sub(state.lines.len());
-        if more>0 {list=list.child(div().text_color(rgb(TEXT_DIM)).child(format!("и ещё {more}")));}
+        let lines = state.lines.clone();
+        let list = uniform_list(("conflict-lines", id as usize), state.total, move |range,_,_| {
+            range.map(|index| {
+                let (folder,path,note) = &lines[index];
+                let source = path.display().to_string();
+                div().id(("conflict-source",index)).h(px(44.)).flex().items_center().gap_2().px_2()
+                    .tooltip(move |window,cx| Tooltip::new(source.clone()).build(window,cx))
+                    .child(small_icon(if *folder{"fm/folder-fill.svg"}else{"fm/file.svg"},TEXT_MUTED))
+                    .child(div().flex().flex_col().min_w_0().child(div().truncate().child(browser::display_name(path)))
+                        .when(!note.is_empty(),|d|d.child(div().truncate().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).child(note.clone()))))
+            }).collect::<Vec<_>>()
+        }).h(px(44. * state.total.min(6) as f32)).min_h_0().w_full().bg(rgb(SURFACE))
+            .text_size(px(ui::SECONDARY_TEXT));
         let dialog=div().id("conflict-dialog").w(px(card_width)).max_h(px(card_height)).min_h_0().p_4().flex().flex_col().gap_3()
             .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG)).mt(px(6.*(1.-phase.alpha)))
             .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())

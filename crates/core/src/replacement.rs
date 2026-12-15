@@ -53,7 +53,7 @@ pub(crate) struct Guard {
 impl Guard {
     pub(crate) fn matches_review(&self, shown: &crate::operations::Conflict) -> bool {
         shown.existing_size.is_some_and(|size| self.target.matches_file(size,shown.existing_modified))
-            && shown.source_size.is_none_or(|size| self.source.matches_file(size,shown.source_modified))
+            && shown.source_size.is_some_and(|size| self.source.matches_file(size,shown.source_modified))
     }
 
     pub(crate) fn prepare(source: &Path, target: &Path) -> io::Result<Self> {

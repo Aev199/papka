@@ -824,7 +824,18 @@ pub struct DropZone {
 impl DropZone {
     pub fn items(&self) -> &[PathBuf] { &self.sources }
 
-    pub fn add(&mut self, source: &Path) -> io::Result<()> {
+    /// Validate an entire incoming selection in order without scanning the growing list.
+    pub fn from_paths(paths: &[PathBuf]) -> Result<Self, (PathBuf, io::Error)> {
+        let mut zone = Self::default();
+        let mut seen = std::collections::HashSet::with_capacity(paths.len());
+        for source in paths {
+            let canonical = Self::checked_source(source).map_err(|e| (source.clone(), e))?;
+            if seen.insert(canonical.clone()) { zone.insert_checked(canonical); }
+        }
+        Ok(zone)
+    }
+
+    fn checked_source(source: &Path) -> io::Result<PathBuf> {
         // Check the *supplied* path before canonicalize. Otherwise adding a
         // symlink/junction silently stages its target rather than refusing it.
         crate::folder_copy::reject_link(source)?;
@@ -832,10 +843,17 @@ impl DropZone {
         if canonical.parent().is_none() {
             return Err(invalid("Cannot stage a filesystem root"));
         }
-        if !self.sources.contains(&canonical) {
-            if canonical.is_dir() { self.folders.insert(canonical.clone()); } else { self.folders.remove(&canonical); }
-            self.sources.push(canonical);
-        }
+        Ok(canonical)
+    }
+
+    fn insert_checked(&mut self, canonical: PathBuf) {
+        if canonical.is_dir() { self.folders.insert(canonical.clone()); }
+        self.sources.push(canonical);
+    }
+
+    pub fn add(&mut self, source: &Path) -> io::Result<()> {
+        let canonical = Self::checked_source(source)?;
+        if !self.sources.contains(&canonical) { self.insert_checked(canonical); }
         Ok(())
     }
 
@@ -939,8 +957,13 @@ impl DropZone {
     pub fn prune_for(&mut self, target: &Path, moving: bool) -> Pruned {
         let mut pruned = Pruned::default();
         let sources = std::mem::take(&mut self.sources);
+        let key = |path: &Path| {
+            let path = crate::path_utils::normalize_extended_path(path);
+            if cfg!(windows) { PathBuf::from(path.to_string_lossy().to_lowercase()) } else { path }
+        };
+        let members: std::collections::HashSet<_> = sources.iter().map(|p| key(p)).collect();
         for source in &sources {
-            if sources.iter().any(|other| crate::path_utils::is_inside(source, other)) {
+            if key(source).ancestors().skip(1).any(|parent| members.contains(parent)) {
                 pruned.nested.push(source.clone());
             } else if moving && source.parent().is_some_and(|parent| crate::path_utils::same_path(parent, target)) {
                 pruned.in_place.push(source.clone());
@@ -948,7 +971,8 @@ impl DropZone {
                 self.sources.push(source.clone());
             }
         }
-        self.folders.retain(|folder| self.sources.contains(folder));
+        let kept: std::collections::HashSet<_> = self.sources.iter().collect();
+        self.folders.retain(|folder| kept.contains(folder));
         pruned
     }
 
@@ -978,7 +1002,9 @@ impl DropZone {
 
     /// Drops `paths` from the zone.
     pub fn remove(&mut self, paths: &[PathBuf]) {
-        self.sources.retain(|source| !paths.contains(source));
+        let removed: std::collections::HashSet<_> = paths.iter().collect();
+        self.sources.retain(|source| !removed.contains(source));
+        self.folders.retain(|source| !removed.contains(source));
     }
 
     pub fn copy_to_with_control(
@@ -1086,11 +1112,13 @@ mod tests {
             zone.add(&source).unwrap();
             if index < 5 { fs::write(target.join(&name),"old").unwrap(); }
         }
-        let reviewed = zone.conflict_details(&target,4);
+        let reviewed = zone.conflict_details(&target,usize::MAX);
+        assert!(reviewed.iter().all(|c| c.source_size.is_some()));
         assert_eq!(reviewed.len(),5);
         // 0 is unchanged, 1–4 changed (including the fifth, collapsed row),
         // 5 appeared late, 6 is a new file. Only 0 and 6 may be planned.
-        for index in 1..=5 {
+        fs::write(&reviewed[4].source,"edited incoming file after review").unwrap();
+        for index in [1,2,3,5] {
             fs::write(target.join(format!("{index}.txt")),"someone else's edit").unwrap();
         }
         // Stop before execution: we inspect only the preflight and journal,
@@ -1108,7 +1136,8 @@ mod tests {
         assert_eq!(zone.items().len(),7);
         assert_eq!(fs::read_to_string(target.join("0.txt")).unwrap(),"old");
         assert!(!target.join("6.txt").exists());
-        for index in 1..=5 {
+        assert_eq!(fs::read_to_string(target.join("4.txt")).unwrap(),"old");
+        for index in [1,2,3,5] {
             assert_eq!(fs::read_to_string(target.join(format!("{index}.txt"))).unwrap(),"someone else's edit");
         }
     }

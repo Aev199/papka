@@ -1,7 +1,7 @@
 //! Cut state belongs to one clipboard revision, independent of selection and focus.
 use std::{collections::HashSet, path::{Path, PathBuf}, sync::{Arc, Weak}, time::Duration};
 use filemanager_core::{clipboard::{self, ClipboardFiles}, path_utils::normalize_extended_path};
-use gpui::Context;
+use gpui::{AppContext, Context};
 use crate::Explorer;
 
 fn key(path: &Path) -> PathBuf {

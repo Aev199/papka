@@ -589,6 +589,7 @@ struct Explorer {
     workspace_input: Entity<InputState>,
     saving_workspace: bool,
     cut: cut::CutState,
+    paste_preparing: bool,
     clipboard_notice: u64,
     status: String,
     search_input: Entity<InputState>,
@@ -856,6 +857,7 @@ impl Explorer {
             watcher: None, live_watch_started: false, live_watch_error: None,
             watched_root: None, history_paused: !history_recording, history_recording: Arc::new(std::sync::Mutex::new(history_recording)), unwatched_folders: Default::default(), confirm_recycle: None,
             cut: Default::default(),
+            paste_preparing: false,
             clipboard_notice: 0,
             status: prefs_error.unwrap_or_else(|| {
                 // The last run ended on an error: said once, with where the log is.
@@ -1167,40 +1169,53 @@ impl Explorer {
             Err(error)=>{self.status=format!("Буфер обмена недоступен: {error}");cx.notify();return;}
         }
         let sequence = clipboard::sequence();
-        let files = match clipboard::read_files() {
-            Ok(Some(files)) => files,
-            Ok(None) => {
-                if let Ok(Some(ticket))=filemanager_core::virtual_clipboard::capture_for_missing_paths() {
-                    self.paste_virtual_files(ticket,target,cx);return;
-                }
-                self.status = "В буфере обмена нет файлов".into();
-                cx.notify();
-                return;
-            }
-            Err(error) => {
-                self.status = format!("Буфер обмена недоступен: {error}");
-                cx.notify();
-                return;
-            }
-        };
-        let target = self.browser.active().active().path.clone();
-        if self.refuse_in_archive(&target, cx) { return; }
-        let Some(zone) = self.zone_of(&files.paths, cx) else {
-            if let Ok(Some(ticket))=filemanager_core::virtual_clipboard::capture_for_missing_paths() {
-                self.paste_virtual_files(ticket,target,cx);
-            }
+        if self.paste_preparing || self.cut.busy(sequence) {
+            self.status = "Вставка уже выполняется".into();
+            cx.notify();
             return;
-        };
-        let cut = if files.cut {
-            if sequence != clipboard::sequence() || self.cut.busy(sequence) {
-                self.status = "Буфер изменился или перенос уже выполняется".into();
+        }
+        self.paste_preparing = true;
+        self.status = "Проверка файлов для вставки…".into();
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            clipboard::read_files().map(|files| files.map(|files| {
+                let zone = DropZone::from_paths(&files.paths);
+                (files, zone)
+            }))
+        });
+        cx.spawn(async move |weak,cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this,cx| {
+                this.paste_preparing = false;
                 cx.notify();
-                return;
-            }
-            Some(self.cut.begin(sequence, files.paths))
-        } else { None };
-        self.request_transfer(Transfer { cut, zone, target, copy: !files.cut, keep_both: false,
-            reviewed: Vec::new(), restore_failed: false, import:None }, cx);
+                if sequence != clipboard::sequence() {
+                    this.status = "Буфер изменился. Повторите вставку".into();
+                    return;
+                }
+                let (files,zone) = match result {
+                    Ok(Some((files,Ok(zone)))) => (files,zone),
+                    Err(error) => {
+                        this.status = format!("Буфер обмена недоступен: {error}");
+                        return;
+                    }
+                    Ok(other) => {
+                        match filemanager_core::virtual_clipboard::capture_for_missing_paths() {
+                            Ok(Some(ticket)) => this.paste_virtual_files(ticket,target,cx),
+                            Err(e) => this.status = format!("Буфер обмена недоступен: {e}"),
+                            Ok(None) => this.status = match other {
+                                Some((_,Err((path,error)))) => format!("Нельзя перенести «{}»: {error}",browser::display_name(&path)),
+                                _ => "В буфере обмена нет файлов".into(),
+                            },
+                        }
+                        return;
+                    }
+                };
+                let copy = !files.cut;
+                let cut = files.cut.then(|| this.cut.begin(sequence,files.paths));
+                this.request_transfer(Transfer { cut, zone, target, copy, keep_both: false,
+                    reviewed: Vec::new(), restore_failed: false, import:None }, cx);
+            });
+        }).detach();
     }
 
     fn paste_virtual_files(&mut self,ticket:filemanager_core::virtual_clipboard::Ticket,target:PathBuf,cx:&mut Context<Self>) {
@@ -1399,15 +1414,10 @@ impl Explorer {
 
     /// Validated transfer list for external paths (clipboard, drops).
     fn zone_of(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) -> Option<DropZone> {
-        let mut zone = DropZone::default();
-        for path in paths {
-            if let Err(error) = zone.add(path) {
-                self.status = format!("Нельзя перенести «{}»: {error}", browser::display_name(path));
-                cx.notify();
-                return None;
-            }
-        }
-        Some(zone)
+        DropZone::from_paths(paths).map_err(|(path,error)| {
+            self.status = format!("Нельзя перенести «{}»: {error}", browser::display_name(&path));
+            cx.notify();
+        }).ok()
     }
 
     fn stage(&mut self, cx: &mut Context<Self>) {
@@ -1488,7 +1498,34 @@ impl Explorer {
         self.transfers.skipped_note=(!skipped.is_empty()).then(||skipped.clone());
         if !skipped.is_empty(){self.status=skipped;}
         // An explicit sync has already been confirmed in the comparison view.
-        let conflicts = if transfer.keep_both || !transfer.reviewed.is_empty() { Vec::new() } else { transfer.zone.conflict_details(&transfer.target, 4) };
+        if transfer.keep_both || !transfer.reviewed.is_empty() {
+            self.execute_transfer(transfer,cx);
+            return;
+        }
+        if transfer.zone.items().len() > 16 || filemanager_core::path_utils::is_network_path(&transfer.target)
+            || transfer.zone.items().iter().any(|p| filemanager_core::path_utils::is_network_path(p)) {
+            self.transfers.checking = Some(transfer.accesses());
+            self.status = format!("Проверка совпадений · {}", transfer.zone.items().len());
+            cx.notify();
+            let task = cx.background_spawn(async move {
+                let conflicts = transfer.zone.conflict_details(&transfer.target,usize::MAX);
+                (transfer, conflicts)
+            });
+            cx.spawn(async move |weak,cx| {
+                let (transfer,conflicts) = task.await;
+                let _ = weak.update(cx, |this,cx| {
+                    this.transfers.checking = None;
+                    this.confirm_or_start(transfer,conflicts,cx);
+                    this.start_queued(cx);
+                });
+            }).detach();
+            return;
+        }
+        let conflicts = transfer.zone.conflict_details(&transfer.target,usize::MAX);
+        self.confirm_or_start(transfer,conflicts,cx);
+    }
+
+    fn confirm_or_start(&mut self, transfer: Transfer, conflicts: Vec<filemanager_core::operations::Conflict>, cx: &mut Context<Self>) {
         if conflicts.is_empty() {
             self.execute_transfer(transfer,cx);
         } else {
