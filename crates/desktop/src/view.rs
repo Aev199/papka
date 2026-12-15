@@ -3762,6 +3762,16 @@ impl Explorer {
                     .child(caption).tooltip(move|window,cx|Tooltip::new(status.clone()).build(window,cx))
             });
 
+        // Never let a click from the previous frame cancel a newer job.
+        if let Some(ticket) = self.paste_preparing.ticket().or_else(|| self.transfers.checking.ticket()) {
+            bar = bar.child(bar_button("cancel-preparation", "fm/x.svg", "Отменить подготовку (Esc)", false)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let current = this.paste_preparing.ticket().or_else(|| this.transfers.checking.ticket());
+                    if current.is_some_and(|active| active.ptr_eq(&ticket)) {
+                        this.cancel_preparation(cx);
+                    }
+                })));
+        }
         let staged = self.zone.items().len();
         let watching = self.watched_root.is_some();
         let lab = self.motion.lab.summary();

@@ -826,9 +826,16 @@ impl DropZone {
 
     /// Validate an entire incoming selection in order without scanning the growing list.
     pub fn from_paths(paths: &[PathBuf]) -> Result<Self, (PathBuf, io::Error)> {
+        Self::prepare_paths(paths, || false)
+    }
+
+    pub fn prepare_paths(paths: &[PathBuf], cancelled: impl Fn() -> bool) -> Result<Self, (PathBuf, io::Error)> {
         let mut zone = Self::default();
         let mut seen = std::collections::HashSet::with_capacity(paths.len());
         for source in paths {
+            if cancelled() {
+                return Err((source.clone(), io::Error::from(io::ErrorKind::Interrupted)));
+            }
             let canonical = Self::checked_source(source).map_err(|e| (source.clone(), e))?;
             if seen.insert(canonical.clone()) { zone.insert_checked(canonical); }
         }
@@ -1103,6 +1110,8 @@ mod tests {
         let target = crate::path_utils::canonical(&target).unwrap();
         let mut batch = zone.items().to_vec();
         batch.push(folder.clone());
+        let stopped = DropZone::prepare_paths(&batch, || true).unwrap_err();
+        assert_eq!(stopped.1.kind(), io::ErrorKind::Interrupted);
         let mut copying = DropZone::from_paths(&batch).unwrap();
         assert_eq!(copying.items(), zone.items());
         assert!(copying.scan_conflicts(&target, usize::MAX, || true).is_none());

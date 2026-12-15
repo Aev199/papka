@@ -1180,11 +1180,12 @@ impl Explorer {
             return;
         }
         let request = self.paste_preparing.start(());
+        let worker = request.clone();
         self.status = "Проверка файлов для вставки · Esc отменить".into();
         cx.notify();
         let task = cx.background_spawn(async move {
             clipboard::read_files().map(|files| files.map(|files| {
-                let zone = DropZone::from_paths(&files.paths);
+                let zone = DropZone::prepare_paths(&files.paths, || worker.strong_count() == 0);
                 (files, zone)
             }))
         });
@@ -1238,11 +1239,12 @@ impl Explorer {
 
     fn paste_virtual_files(&mut self,ticket:filemanager_core::virtual_clipboard::Ticket,target:PathBuf,cx:&mut Context<Self>) {
         let request = self.paste_preparing.start(());
+        let worker = request.clone();
         self.status="Получение файлов из RDP · Esc отменить".into();
         let owner=self.hwnd;
         let task=cx.background_spawn(async move {
             let staged = Arc::new(ticket.materialize(owner)?);
-            let zone = DropZone::from_paths(staged.paths()).map_err(|(_,error)| error)?;
+            let zone = DropZone::prepare_paths(staged.paths(), || worker.strong_count() == 0).map_err(|(_,error)| error)?;
             Ok::<_,std::io::Error>((staged, zone))
         });
         cx.spawn(async move|weak,cx|{

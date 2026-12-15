@@ -192,6 +192,9 @@ impl<T> Preparation<T> {
     }
 
     pub(crate) fn is_some(&self) -> bool { self.0.is_some() }
+    pub(crate) fn ticket(&self) -> Option<std::sync::Weak<()>> {
+        self.0.as_ref().map(|(owner,_)| Arc::downgrade(owner))
+    }
     pub(crate) fn cancel(&mut self) -> Option<T> { self.0.take().map(|(_, value)| value) }
     pub(crate) fn finish(&mut self, ticket: &std::sync::Weak<()>) -> Option<T> {
         let (owner, _) = self.0.as_ref()?;
