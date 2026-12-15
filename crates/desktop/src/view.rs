@@ -3648,7 +3648,7 @@ impl Explorer {
         let rename_issue = self.renaming.as_ref().and_then(|edit|edit.issue.as_ref()) == Some(&self.status);
         // The inspector already shows the name. In a tight window keep
         // transient feedback readable until the notice expires.
-        let pending_action = self.paste_preparing || self.transfers.checking.is_some() || self.status.starts_with("Вырезано:");
+        let pending_action = self.paste_preparing.is_some() || self.transfers.checking.is_some() || self.status.starts_with("Вырезано:");
         let duplicate = compact && (self.show_inspector || pending_action) && !self.operation_review
             && !multi && !self.status.trim().is_empty();
         let selection = if card || rename_issue || duplicate { None } else if multi { bytes } else { self.selected.clone().and_then(|selected| {

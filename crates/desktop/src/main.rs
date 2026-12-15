@@ -589,7 +589,7 @@ struct Explorer {
     workspace_input: Entity<InputState>,
     saving_workspace: bool,
     cut: cut::CutState,
-    paste_preparing: bool,
+    paste_preparing: transfers::Preparation<()>,
     clipboard_notice: u64,
     status: String,
     search_input: Entity<InputState>,
@@ -857,7 +857,7 @@ impl Explorer {
             watcher: None, live_watch_started: false, live_watch_error: None,
             watched_root: None, history_paused: !history_recording, history_recording: Arc::new(std::sync::Mutex::new(history_recording)), unwatched_folders: Default::default(), confirm_recycle: None,
             cut: Default::default(),
-            paste_preparing: false,
+            paste_preparing: Default::default(),
             clipboard_notice: 0,
             status: prefs_error.unwrap_or_else(|| {
                 // The last run ended on an error: said once, with where the log is.
@@ -1163,19 +1163,24 @@ impl Explorer {
         }
         let target=self.pane_path(self.active_side());
         if self.refuse_in_archive(&target,cx){return;}
+        if self.paste_preparing.is_some() {
+            self.status = "Подготовка вставки уже идёт · Esc отменить".into();
+            cx.notify();
+            return;
+        }
         match filemanager_core::virtual_clipboard::capture() {
             Ok(Some(ticket))=>{self.paste_virtual_files(ticket,target,cx);return;}
             Ok(None)=>{},
             Err(error)=>{self.status=format!("Буфер обмена недоступен: {error}");cx.notify();return;}
         }
         let sequence = clipboard::sequence();
-        if self.paste_preparing || self.cut.busy(sequence) {
+        if self.cut.busy(sequence) {
             self.status = "Вставка уже выполняется".into();
             cx.notify();
             return;
         }
-        self.paste_preparing = true;
-        self.status = "Проверка файлов для вставки…".into();
+        let request = self.paste_preparing.start(());
+        self.status = "Проверка файлов для вставки · Esc отменить".into();
         cx.notify();
         let task = cx.background_spawn(async move {
             clipboard::read_files().map(|files| files.map(|files| {
@@ -1186,7 +1191,7 @@ impl Explorer {
         cx.spawn(async move |weak,cx| {
             let result = task.await;
             let _ = weak.update(cx, |this,cx| {
-                this.paste_preparing = false;
+                if this.paste_preparing.finish(&request).is_none() { return; }
                 cx.notify();
                 if sequence != clipboard::sequence() {
                     this.status = "Буфер изменился. Повторите вставку".into();
@@ -1218,21 +1223,35 @@ impl Explorer {
         }).detach();
     }
 
+    fn cancel_preparation(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.paste_preparing.cancel().is_some() {
+            self.status = "Вставка отменена".into();
+        } else if let Some(transfer) = self.transfers.checking.cancel() {
+            if transfer.restore_failed { self.zone.restore(transfer.zone); }
+            self.transfers.skipped_note = None;
+            self.status = "Перенос отменён".into();
+            self.start_queued(cx);
+        } else { return false; }
+        cx.notify();
+        true
+    }
+
     fn paste_virtual_files(&mut self,ticket:filemanager_core::virtual_clipboard::Ticket,target:PathBuf,cx:&mut Context<Self>) {
-        self.status="Получение файлов из RDP / виртуального буфера Windows…".into();
+        let request = self.paste_preparing.start(());
+        self.status="Получение файлов из RDP · Esc отменить".into();
         let owner=self.hwnd;
-        let task=cx.background_spawn(async move{ticket.materialize(owner)});
+        let task=cx.background_spawn(async move {
+            let staged = Arc::new(ticket.materialize(owner)?);
+            let zone = DropZone::from_paths(staged.paths()).map_err(|(_,error)| error)?;
+            Ok::<_,std::io::Error>((staged, zone))
+        });
         cx.spawn(async move|weak,cx|{
             let result=task.await;
             let _=weak.update(cx,|this,cx|{
+                if this.paste_preparing.finish(&request).is_none() { return; }
                 match result {
-                    Ok(staged)=>{
-                        let staged=Arc::new(staged);
-                        if let Some(zone)=this.zone_of(staged.paths(),cx) {
-                            this.request_transfer(Transfer{cut: None, zone,target,copy:true,keep_both:false,reviewed:Vec::new(),
-                                restore_failed:false,import:Some(staged)},cx);
-                        }
-                    }
+                    Ok((staged,zone)) => this.request_transfer(Transfer{cut: None, zone,target,copy:true,keep_both:false,reviewed:Vec::new(),
+                        restore_failed:false,import:Some(staged)},cx),
                     Err(error)=>{this.status=format!("Не удалось получить файлы из буфера Windows: {error}");cx.notify();}
                 }
             });
@@ -1504,17 +1523,19 @@ impl Explorer {
         }
         if transfer.zone.items().len() > 16 || filemanager_core::path_utils::is_network_path(&transfer.target)
             || transfer.zone.items().iter().any(|p| filemanager_core::path_utils::is_network_path(p)) {
-            self.transfers.checking = Some(transfer.accesses());
-            self.status = format!("Проверка совпадений · {}", transfer.zone.items().len());
+            let zone = transfer.zone.clone();
+            let target = transfer.target.clone();
+            let request = self.transfers.checking.start(transfer);
+            self.status = format!("Проверка совпадений · {} · Esc отменить", zone.items().len());
             cx.notify();
+            let worker = request.clone();
             let task = cx.background_spawn(async move {
-                let conflicts = transfer.zone.conflict_details(&transfer.target,usize::MAX);
-                (transfer, conflicts)
+                zone.scan_conflicts(&target, usize::MAX, || worker.strong_count() == 0)
             });
             cx.spawn(async move |weak,cx| {
-                let (transfer,conflicts) = task.await;
+                let Some(conflicts) = task.await else { return };
                 let _ = weak.update(cx, |this,cx| {
-                    this.transfers.checking = None;
+                    let Some(transfer) = this.transfers.checking.finish(&request) else { return };
                     this.confirm_or_start(transfer,conflicts,cx);
                     this.start_queued(cx);
                 });

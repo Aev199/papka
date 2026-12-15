@@ -175,9 +175,34 @@ impl Transfer {
         filemanager_core::transfer_access::transfer(self.zone.items(),&self.target,self.copy,self.keep_both)
     }
 }
+/// Only the current request can consume the result. Dropping the slot also
+/// invalidates its worker, even if another request starts immediately.
+pub(crate) struct Preparation<T>(Option<(Arc<()>, T)>);
+
+impl<T> Default for Preparation<T> {
+    fn default() -> Self { Self(None) }
+}
+
+impl<T> Preparation<T> {
+    pub(crate) fn start(&mut self, value: T) -> std::sync::Weak<()> {
+        let owner = Arc::new(());
+        let ticket = Arc::downgrade(&owner);
+        self.0 = Some((owner, value));
+        ticket
+    }
+
+    pub(crate) fn is_some(&self) -> bool { self.0.is_some() }
+    pub(crate) fn cancel(&mut self) -> Option<T> { self.0.take().map(|(_, value)| value) }
+    pub(crate) fn finish(&mut self, ticket: &std::sync::Weak<()>) -> Option<T> {
+        let (owner, _) = self.0.as_ref()?;
+        if !ticket.ptr_eq(&Arc::downgrade(owner)) { return None; }
+        self.cancel()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Transfers {
-    pub(crate) checking: Option<Vec<filemanager_core::transfer_access::Access>>,
+    pub(crate) checking: Preparation<Transfer>,
     pub(crate) running:Vec<Running>,
     pub(crate) parallel:Option<Arc<filemanager_core::operation_journal::OperationJournal>>,
     sequence:u64,
@@ -228,14 +253,14 @@ impl Transfers {
         use filemanager_core::transfer_access::{Access, conflicts};
         let accesses: Vec<_> = paths.iter().map(|path| Access::new(path, true)).collect();
         (self.copying && self.running.is_empty())
-            || self.checking.as_ref().is_some_and(|paths| conflicts(&accesses, paths))
+            || self.checking.0.as_ref().is_some_and(|(_, job)| conflicts(&accesses, &job.accesses()))
             || self.running.iter().any(|job| conflicts(&accesses, &job.accesses))
             || self.queue.iter().any(|job| conflicts(&accesses, &job.accesses()))
             || self.pending.as_ref().is_some_and(|prompt| conflicts(&accesses, &prompt.transfer.accesses()))
     }
 
     fn can_run(&self,transfer:&Transfer)->bool {
-        !self.busy && self.checking.is_none() && (!self.copying || !self.running.is_empty()) && self.pending.is_none()
+        !self.busy && !self.checking.is_some() && (!self.copying || !self.running.is_empty()) && self.pending.is_none()
             && !self.running.iter().any(|job|filemanager_core::transfer_access::conflicts(&job.accesses,&transfer.accesses()))
     }
 
@@ -598,6 +623,21 @@ mod tests {
 #[cfg(test)]
 mod parallel_tests {
     use super::*;
+    #[test]
+    fn late_result_cannot_start_a_cancelled_or_newer_transfer() {
+        let mut state = Transfers::default();
+        let temp = Temp::new();
+        let old = state.checking.start(temp.transfer("old","one",false));
+        assert!(state.occupied());
+        assert!(state.deletion_conflicts(&[temp.0.join("old")]));
+        assert!(state.checking.cancel().is_some());
+        assert!(!state.occupied());
+        let new = state.checking.start(temp.transfer("new","two",true));
+        assert!(state.checking.finish(&old).is_none());
+        assert_eq!(state.checking.finish(&new).unwrap().target, temp.0.join("two"));
+        assert!(state.checking.finish(&new).is_none());
+    }
+
     struct Temp(PathBuf);
     impl Temp {
         fn new()->Self {

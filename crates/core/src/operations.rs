@@ -813,7 +813,7 @@ impl Conflict {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DropZone {
     sources: Vec<PathBuf>,
     /// Staged items that were folders when added: the interface draws
@@ -990,14 +990,31 @@ impl DropZone {
     /// The existence check already returns it. Read extra source details only
     /// for the rows actually shown, especially on a network share.
     pub fn conflict_details(&self, target: &Path, detailed: usize) -> Vec<Conflict> {
+        self.scan_conflicts(target, detailed, || false).unwrap_or_default()
+    }
+
+    /// A cancelled scan must never look like a successful empty result.
+    pub fn scan_conflicts(&self, target: &Path, detailed: usize, cancelled: impl Fn() -> bool) -> Option<Vec<Conflict>> {
         let mut found = Vec::new();
         for source in &self.sources {
+            if cancelled() { return None; }
             let Some(name) = source.file_name() else { continue };
             let Ok(existing) = fs::symlink_metadata(target.join(name)) else { continue };
             let incoming = if found.len() < detailed { fs::metadata(source).ok() } else { None };
             found.push(Conflict::from_metadata(source,incoming,Some(existing)));
         }
-        found
+        (!cancelled()).then_some(found)
+    }
+
+    /// Restore validated, unmodified items without another network round trip.
+    pub fn restore(&mut self, other: Self) {
+        let mut seen: std::collections::HashSet<_> = self.sources.iter().cloned().collect();
+        for item in other.sources {
+            if seen.insert(item.clone()) {
+                if other.folders.contains(&item) { self.folders.insert(item.clone()); }
+                self.sources.push(item);
+            }
+        }
     }
 
     /// Drops `paths` from the zone.
@@ -1088,6 +1105,12 @@ mod tests {
         batch.push(folder.clone());
         let mut copying = DropZone::from_paths(&batch).unwrap();
         assert_eq!(copying.items(), zone.items());
+        assert!(copying.scan_conflicts(&target, usize::MAX, || true).is_none());
+        let mut restored = DropZone::default();
+        restored.restore(copying.clone());
+        restored.restore(copying.clone());
+        assert_eq!(restored.items(), copying.items());
+        assert!(restored.is_folder(&restored.items()[1]));
         let pruned = zone.prune_for(&target, true);
         assert_eq!(pruned.nested.len(), 1);
         assert!(pruned.nested[0].ends_with("x.txt"));
