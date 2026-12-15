@@ -51,6 +51,7 @@ mod feed;
 mod labels;
 mod jump;
 mod archives;
+mod cut;
 mod markdown_preview;
 mod preview_selection;
 mod pdf_view;
@@ -587,6 +588,7 @@ struct Explorer {
     workspace_names: Vec<String>,
     workspace_input: Entity<InputState>,
     saving_workspace: bool,
+    cut: cut::CutState,
     clipboard_notice: u64,
     status: String,
     search_input: Entity<InputState>,
@@ -853,6 +855,7 @@ impl Explorer {
             operation_alerts: None,
             watcher: None, live_watch_started: false, live_watch_error: None,
             watched_root: None, history_paused: !history_recording, history_recording: Arc::new(std::sync::Mutex::new(history_recording)), unwatched_folders: Default::default(), confirm_recycle: None,
+            cut: Default::default(),
             clipboard_notice: 0,
             status: prefs_error.unwrap_or_else(|| {
                 // The last run ended on an error: said once, with where the log is.
@@ -1122,7 +1125,9 @@ impl Explorer {
             self.clipboard_from_archive(paths, cx);
             return;
         }
-        let result = clipboard::write_files(&paths, cut);
+        let result = clipboard::write_revision(&paths, cut).map(|seq| {
+            self.cut.show(seq, if cut { &paths } else { &[] });
+        });
         let copied = result.is_ok() && !cut;
         self.status = match result {
             Ok(()) if cut => format!("Вырезано: {} — вставьте в папке назначения (Ctrl+V)", paths.len()),
@@ -1161,6 +1166,7 @@ impl Explorer {
             Ok(None)=>{},
             Err(error)=>{self.status=format!("Буфер обмена недоступен: {error}");cx.notify();return;}
         }
+        let sequence = clipboard::sequence();
         let files = match clipboard::read_files() {
             Ok(Some(files)) => files,
             Ok(None) => {
@@ -1185,11 +1191,16 @@ impl Explorer {
             }
             return;
         };
-        if files.cut {
-            // A cut is consumed once, as in Explorer.
-            let _ = clipboard::write_files(&[], false);
-        }
-        self.request_transfer(Transfer { zone, target, copy: !files.cut, keep_both: false, reviewed: Vec::new(), restore_failed: false, import:None }, cx);
+        let cut = if files.cut {
+            if sequence != clipboard::sequence() || self.cut.busy(sequence) {
+                self.status = "Буфер изменился или перенос уже выполняется".into();
+                cx.notify();
+                return;
+            }
+            Some(self.cut.begin(sequence, files.paths))
+        } else { None };
+        self.request_transfer(Transfer { cut, zone, target, copy: !files.cut, keep_both: false,
+            reviewed: Vec::new(), restore_failed: false, import:None }, cx);
     }
 
     fn paste_virtual_files(&mut self,ticket:filemanager_core::virtual_clipboard::Ticket,target:PathBuf,cx:&mut Context<Self>) {
@@ -1203,7 +1214,7 @@ impl Explorer {
                     Ok(staged)=>{
                         let staged=Arc::new(staged);
                         if let Some(zone)=this.zone_of(staged.paths(),cx) {
-                            this.request_transfer(Transfer{zone,target,copy:true,keep_both:false,reviewed:Vec::new(),
+                            this.request_transfer(Transfer{cut: None, zone,target,copy:true,keep_both:false,reviewed:Vec::new(),
                                 restore_failed:false,import:Some(staged)},cx);
                         }
                     }
@@ -1364,7 +1375,7 @@ impl Explorer {
         // if the transfer does not finish.
         let staged = paths.iter().all(|path| self.zone.items().contains(path));
         if staged { self.zone.remove(paths); }
-        self.request_transfer(Transfer { zone, target: folder, copy, keep_both: false, reviewed: Vec::new(), restore_failed: staged, import:None }, cx);
+        self.request_transfer(Transfer { cut: None, zone, target: folder, copy, keep_both: false, reviewed: Vec::new(), restore_failed: staged, import:None }, cx);
     }
 
     #[cfg(windows)]
@@ -1422,7 +1433,7 @@ impl Explorer {
         }
         let zone = std::mem::take(&mut self.zone);
         let target = self.browser.active().active().path.clone();
-        self.request_transfer(Transfer { zone, target, copy, keep_both: false, reviewed: Vec::new(), restore_failed: true, import:None }, cx);
+        self.request_transfer(Transfer { cut: None, zone, target, copy, keep_both: false, reviewed: Vec::new(), restore_failed: true, import:None }, cx);
     }
 
     /// Checks a transfer before running it: copying into the items' own
@@ -1722,7 +1733,7 @@ impl Explorer {
     /// Same-volume rename or verified cross-volume transfer. Each item is prepared again and
     /// journaled before any disk change.
     fn run_move(&mut self, transfer: Transfer, cx: &mut Context<Self>) {
-        let Transfer { mut zone,target,keep_both,reviewed,restore_failed,import,.. } = transfer;
+        let Transfer { cut,mut zone,target,keep_both,reviewed,restore_failed,import,.. } = transfer;
         let replace = !reviewed.is_empty();
         let audit=match self.parallel_transfer_audit() {
             Ok(audit)=>audit,Err(error)=>{
@@ -1759,6 +1770,10 @@ impl Explorer {
         });
         cx.spawn(async move |weak, cx| {
             let (zone, target, moved, failed, failures, cancelled, sources, receipts) = task.await;
+            let cut_error = if let Some(batch) = cut.filter(|_| moved > 0) {
+                let completed = sources.clone();
+                cx.background_spawn(async move { batch.finish(&completed) }).await.err()
+            } else { None };
             let _ = weak.update(cx, |this, cx| {
                 for path in zone.items().iter().filter(|_| restore_failed) {
                     if let Err(error) = this.zone.add(path) {
@@ -1785,6 +1800,9 @@ impl Explorer {
                         format!("перенос ({moved})")
                     };
                     this.push_undo(receipts, label);
+                }
+                if let Some(error) = cut_error {
+                    this.status.push_str(&format!(" Не удалось обновить буфер: {error}"));
                 }
                 this.start_queued(cx);
                 cx.notify();
@@ -2256,7 +2274,7 @@ impl Explorer {
             // Keep Both remains safe. Permission to replace belonged to the
             // previous attempt and a different file may now occupy that name.
             if !zone.items().is_empty() {
-                self.request_transfer(Transfer { zone, target: retry.target.clone(), copy: retry.copy,
+                self.request_transfer(Transfer { cut: None, zone, target: retry.target.clone(), copy: retry.copy,
                     keep_both: retry.keep_both, reviewed: Vec::new(), restore_failed: false, import:retry.import.clone() }, cx);
             }
             if !retry.items.is_empty() { self.transfers.retries.push(retry); }
@@ -2897,6 +2915,7 @@ fn main() {
             explorer.update(cx, |this, cx| {
                 this.load_drive_space(cx);
                 this.start_drive_watch(cx);
+                this.watch_cut(cx);
                 this.refresh_workspace_names();
                 this.start_project_autosave(cx);
                 this.start_update_checks(cx);

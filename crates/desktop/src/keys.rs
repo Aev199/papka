@@ -1384,6 +1384,8 @@ impl Explorer {
             self.search.query.clear();
             self.search_input.update(cx, |input, cx| input.set_value("", window, cx));
             self.status.clear();
+        } else if self.cancel_cut(cx) {
+            return;
         } else if self.expanded_pane.take().is_some() {
             self.pane_bounds.clear();
         }

@@ -197,7 +197,7 @@ impl Explorer {
             }
         }
         self.transfers.queue.extend(groups.into_iter().filter(|(_, (zone, _))| !zone.items().is_empty())
-            .map(|((target, _), (zone, reviewed))| Transfer { zone, target, copy: true, keep_both: false, reviewed, restore_failed: false, import:None }));
+            .map(|((target, _), (zone, reviewed))| Transfer { cut: None, zone, target, copy: true, keep_both: false, reviewed, restore_failed: false, import:None }));
         if skipped > 0 { self.status = format!("Пропущено недоступных: {skipped}"); }
         self.start_queued(cx);
     }

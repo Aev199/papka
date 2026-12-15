@@ -96,7 +96,7 @@ pub(super) async fn check_retry(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindow
             let mut zone = DropZone::default();
             zone.add(&source).unwrap();
             ui.request_transfer(Transfer {
-                zone,target:second.clone(),copy:true,keep_both:false,reviewed:Vec::new(),restore_failed:false,import:None,
+                cut: None, zone,target:second.clone(),copy:true,keep_both:false,reviewed:Vec::new(),restore_failed:false,import:None,
             },cx);
             assert_eq!(ui.transfers.queue.len(),1);
         });
@@ -147,7 +147,7 @@ pub(super) async fn check_replacement(cx: &mut gpui::AsyncApp, handle: gpui::Any
             ui.transfers = Default::default();
             ui.transfers.parallel=Some(Arc::new(audit));
             ui.request_transfer(Transfer {
-                zone,target:target.clone(),copy:true,keep_both:false,reviewed:Vec::new(),restore_failed:false,import:None,
+                cut: None, zone,target:target.clone(),copy:true,keep_both:false,reviewed:Vec::new(),restore_failed:false,import:None,
             },cx);
         });
         draw(win,cx);
@@ -377,7 +377,7 @@ pub(super) async fn check_missing_retry(cx:&mut gpui::AsyncApp,handle:gpui::AnyW
     entity.update(cx,|ui,cx| {
         ui.transfers=Default::default();
         ui.request_transfer(Transfer {
-            zone,target:target.clone(),copy:true,keep_both:false,reviewed:Vec::new(),restore_failed:false,import:None,
+            cut: None, zone,target:target.clone(),copy:true,keep_both:false,reviewed:Vec::new(),restore_failed:false,import:None,
         },cx);
     });
     // Original request; both missing on retry; then C and finally B recover.

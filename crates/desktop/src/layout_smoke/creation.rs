@@ -798,7 +798,7 @@ async fn check_archive_undo(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindowHand
     let original = entity.update(cx,|ui,cx|{
         let original = ui.transfers.report.as_ref().unwrap().failures[0].clone();
         ui.request_transfer(Transfer {
-            zone,target:target.clone(),copy:true,keep_both:false,reviewed:Vec::new(),restore_failed:false,import:None,
+            cut: None, zone,target:target.clone(),copy:true,keep_both:false,reviewed:Vec::new(),restore_failed:false,import:None,
         },cx);
         original
     });

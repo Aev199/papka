@@ -8,6 +8,7 @@ use filemanager_core::operations::{Conflict, CopyControl, DropZone, Pruned};
 
 /// A copy or move waiting to run (or for the conflict dialog).
 pub(crate) struct Transfer {
+    pub(crate) cut: Option<Arc<crate::cut::CutBatch>>,
     pub(crate) zone: DropZone,
     pub(crate) target: PathBuf,
     pub(crate) copy: bool,
@@ -371,7 +372,7 @@ mod tests {
     use super::*;
 
     fn transfer(target: &str) -> Transfer {
-        Transfer { zone: DropZone::default(), target: target.into(), copy: true, keep_both: false, reviewed: Vec::new(), restore_failed: false, import:None }
+        Transfer { cut: None, zone: DropZone::default(), target: target.into(), copy: true, keep_both: false, reviewed: Vec::new(), restore_failed: false, import:None }
     }
 
     #[test]
@@ -600,7 +601,7 @@ mod parallel_tests {
         fn transfer(&self,name:&str,target:&str,copy:bool)->Transfer {
             let source=self.0.join(name);std::fs::write(&source,b"data").unwrap();
             let mut zone=DropZone::default();zone.add(&source).unwrap();
-            Transfer{zone,target:self.0.join(target),copy,keep_both:false,reviewed:Vec::new(),restore_failed:false,import:None}
+            Transfer{cut: None, zone,target:self.0.join(target),copy,keep_both:false,reviewed:Vec::new(),restore_failed:false,import:None}
         }
     }
     impl Drop for Temp {fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}

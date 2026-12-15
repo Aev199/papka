@@ -141,11 +141,28 @@ mod platform {
         }
     }
 
-    pub fn write(files: &ClipboardFiles) -> io::Result<()> {
+    pub fn write(files: &ClipboardFiles) -> io::Result<u32> {
         let _open = Open::new()?;
+        write_open(files)?;
+        Ok(sequence())
+    }
+
+    pub fn sequence() -> u32 {
+        unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+    }
+
+    pub fn replace_if_current(expected: u32, files: &ClipboardFiles) -> io::Result<bool> {
+        let _open = Open::new()?;
+        if expected == 0 || sequence() != expected { return Ok(false); }
+        write_open(files)?;
+        Ok(true)
+    }
+
+    fn write_open(files: &ClipboardFiles) -> io::Result<()> {
         if unsafe { EmptyClipboard() } == 0 {
             return Err(io::Error::last_os_error());
         }
+        if files.paths.is_empty() { return Ok(()); }
         set(CF_HDROP, &encode_drop_files(&files.paths))?;
         let effect = if files.cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY };
         set(drop_effect_format(), &effect.to_le_bytes())
@@ -171,11 +188,24 @@ mod platform {
     use super::*;
     use std::sync::Mutex;
 
+    static SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    pub fn sequence() -> u32 { SEQUENCE.load(std::sync::atomic::Ordering::SeqCst) }
+
+    pub fn replace_if_current(expected: u32, files: &ClipboardFiles) -> io::Result<bool> {
+        let mut guard = crate::guard::lock(&FILES);
+        if sequence() != expected { return Ok(false); }
+        *guard = (!files.paths.is_empty()).then(|| files.clone());
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(true)
+    }
+
     static FILES: Mutex<Option<ClipboardFiles>> = Mutex::new(None);
 
-    pub fn write(files: &ClipboardFiles) -> io::Result<()> {
-        *crate::guard::lock(&FILES) = Some(files.clone());
-        Ok(())
+    pub fn write(files: &ClipboardFiles) -> io::Result<u32> {
+        let mut guard = crate::guard::lock(&FILES);
+        *guard = Some(files.clone());
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(sequence())
     }
 
     pub fn read() -> io::Result<Option<ClipboardFiles>> {
@@ -183,8 +213,14 @@ mod platform {
     }
 }
 
+pub use platform::{sequence, replace_if_current};
+
 /// Puts `paths` on the clipboard for Ctrl+V here or in Explorer.
 pub fn write_files(paths: &[PathBuf], cut: bool) -> io::Result<()> {
+    write_revision(paths, cut).map(|_| ())
+}
+
+pub fn write_revision(paths: &[PathBuf], cut: bool) -> io::Result<u32> {
     platform::write(&ClipboardFiles { paths: paths.to_vec(), cut })
 }
 

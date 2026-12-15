@@ -2719,6 +2719,7 @@ impl Explorer {
             .and_then(|m|m.shared_pose(&path,m.sample_time()));
         let focused_pane = side == self.active_side();
         let selected = self.pane_highlights(side, &path);
+        let cut = self.cut.contains(&path);
         let columns=crate::thumbs::columns(self.pane_width_for(side));
         let plate=focused_pane.then(||self.motion.tile_plate.sample(side.0,folder,columns,std::time::Instant::now(),crate::theme::animations())).flatten();
         let plate_part=plate.and_then(|at|crate::tile_selection::coverage(at,position,columns,
@@ -2749,7 +2750,7 @@ impl Explorer {
         if let Some(pose)=&morph {
             tile=tile.child(shared_visual(entry,pose,if entry.hidden {TEXT_MUTED}else{TEXT},tint,self.motion.spatial.get(&side).cloned()));
         } else {
-        tile=tile.child(div().relative().w_full().h(px(picture_size)).flex_none().flex().items_center().justify_center()
+        tile=tile.child(div().relative().when(cut, |frame| frame.opacity(0.42)).w_full().h(px(picture_size)).flex_none().flex().items_center().justify_center()
                 .child(match picture {
                     Some(file) => img(file).max_w(px(tile_w - 12.)).max_h(px(picture_size)).object_fit(ObjectFit::Contain)
                         // A file that only looks like a picture keeps its icon.
@@ -2835,6 +2836,7 @@ impl Explorer {
             .and_then(|m|m.shared_pose(&path,m.sample_time()));
         let focused_pane = side == self.active_side();
         let selected = self.pane_highlights(side, &path);
+        let cut = self.cut.contains(&path);
         // The selection sliding to this row: the part of it over each row
         // it passes is drawn under the row's text; the row it goes to shows
         // its own colour only once it is there.
@@ -2898,7 +2900,7 @@ impl Explorer {
         if let Some(pose)=&morph {
             row=row.child(shared_visual(entry,pose,text,tint,self.motion.spatial.get(&side).cloned()));
         } else {
-        row=row.child(match self.system_icon(&path).filter(|_| !is_dir) {
+        row=row.child(div().size(px(16.)).flex_none().when(cut, |frame| frame.opacity(0.42)).child(match self.system_icon(&path).filter(|_| !is_dir) {
                 // The program's own icon, as in Explorer.
                 Some(image) => img(image).size(px(16.)).flex_none().when(entry.hidden && !selected, |image| image.opacity(0.55)).into_any_element(),
                 None if is_dir && self.favorite_stars => {
@@ -2923,7 +2925,7 @@ impl Explorer {
                         .into_any_element()
                 }
                 None => icon(icon_path, tint).when(entry.hidden && !selected, |svg| svg.opacity(0.55)).into_any_element(),
-            });
+            }));
         // In the table the name keeps its column's width (less the icon).
         let name_width = list_mode.then(|| {
             let indent = if matches!(stack, Some(Stacked::Member { .. })) { LIST_ICON } else { 0. };
@@ -4018,7 +4020,6 @@ impl Explorer {
                 ("fm/copy.svg", "Копировать сюда".into(), !self.zone.items().is_empty()),
                 ("fm/move.svg", "Переместить сюда".into(), !self.zone.items().is_empty())],
             (MenuTarget::Entry(path), CascadeKind::CopyAs) => vec![
-                ("fm/clipboard.svg", "Полный путь".into(), true),
                 ("fm/server.svg", "Сетевой путь".into(), filemanager_core::path_utils::is_network_path(path)),
                 ("fm/file-text.svg", "Имя файла или папки".into(), true)],
             (MenuTarget::Entry(_), CascadeKind::Labels) => {
@@ -4074,7 +4075,7 @@ impl Explorer {
                 let paths = if self.is_selected(&path) { self.selection() } else { vec![path] };
                 match kind {
                     CascadeKind::CopyAs => {
-                        let mode = [crate::CopyAs::Path, crate::CopyAs::Network, crate::CopyAs::Name][index];
+                        let mode = [crate::CopyAs::Network, crate::CopyAs::Name][index];
                         self.copy_paths(&paths, mode, cx);
                     }
                     CascadeKind::Labels => self.set_label(paths, Label::ALL.get(index).copied(), cx),
@@ -4571,6 +4572,10 @@ impl Explorer {
                         .menu_action(menu, "m-cut", true, None, cx, |this, _, _, cx| {
                             this.context_menu = None;
                             this.clipboard_put(true, cx);
+                        }))
+                    .child(Self::menu_item("m-copy-path", "fm/clipboard.svg", "Копировать путь", "Ctrl+Shift+C", false, true)
+                        .menu_action(menu, "m-copy-path", true, None, cx, |this, _, window, cx| {
+                            this.key_copy_path(&keys::CopyPath, window, cx);
                         }))
                     .child(Self::menu_item("m-copy-other", "fm/copy.svg", "Копировать во вторую панель", "Alt+C", false, has_other)
                         .when(has_other, |item| item.menu_action(menu, "m-copy-other", true, None, cx, |this, _, _, cx| {
