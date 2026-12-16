@@ -1176,6 +1176,26 @@ fn overlay_scroll() {
             entity.update(cx, |ui,_| ui.compact_panels = false);
             check_search_keys(win,cx,&entity);
             visits::check_filter_return(win,cx,&entity,&root);
+            let mixed = root.join("mixed-selection");
+            let sub = mixed.join("РД");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("a"), b"12345").unwrap();
+            std::fs::write(mixed.join("b"), b"123").unwrap();
+            entity.update(cx, |ui,cx| {
+                ui.dirs.cache.insert(mixed.clone(), Arc::new(browser::scan_directory(&mixed,100).unwrap()));
+                ui.navigate_side(ui.active_side(), &mixed, None, cx);
+                ui.sizes.known.insert(sub.clone(), Some(filemanager_core::folder_size::measure(
+                    &sub, &std::sync::atomic::AtomicBool::new(false))));
+                win.focus(&ui.focus_handle,cx);
+            });
+            draw(win,cx);
+            send_key(win,cx,"ctrl-a");
+            draw(win,cx);
+            entity.update(cx, |ui,cx| {
+                assert_eq!(ui.marked.len(), 2);
+                assert_eq!(ui.selection_volume(true,cx).as_deref(), Some("8 Б"));
+            });
+            assert!(rect("status-selection").size.width > px(0.));
         }).unwrap();
         cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
     });

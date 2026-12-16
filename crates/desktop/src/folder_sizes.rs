@@ -17,6 +17,7 @@ const MAX_WALKS: usize = 3;
 pub(crate) struct FolderSizes {
     /// Measured folders; None while queued or running.
     pub(crate) known: HashMap<PathBuf, Option<FolderSize>>,
+    selection: Option<SelectionSize>,
     queue: VecDeque<PathBuf>,
     requested: HashSet<PathBuf>,
     running: HashMap<PathBuf, Arc<AtomicBool>>,
@@ -26,7 +27,59 @@ pub(crate) struct FolderSizes {
     pub(crate) revision: u64,
 }
 
+// Keep the running sum independent of redraws and unrelated folder completions.
+#[derive(Default)]
+struct SelectionSize {
+    paths: Weak<Vec<PathBuf>>,
+    listing: Weak<filemanager_core::browser::Listing>,
+    search: Option<(u64, usize)>,
+    folders: HashSet<PathBuf>,
+    pending: HashSet<PathBuf>,
+    bytes: u64,
+    partial: bool,
+}
+
+impl SelectionSize {
+    fn add(&mut self, size: FolderSize) {
+        self.bytes = self.bytes.saturating_add(size.bytes);
+        self.partial |= !size.complete;
+    }
+
+    fn label(&self) -> String {
+        let size = filemanager_core::format::format_size(self.bytes);
+        if !self.pending.is_empty() && self.bytes == 0 { "Считаем…".into() }
+        else if self.partial || !self.pending.is_empty() { format!("≥ {size}") }
+        else { size }
+    }
+}
+
 impl FolderSizes {
+    fn replace_selection(&mut self, next: Option<SelectionSize>) {
+        let previous = std::mem::replace(&mut self.selection, next);
+        let selected = |p: &Path| self.selection.as_ref().is_some_and(|s| s.pending.contains(p));
+        if let Some(old) = previous {
+            for path in old.folders {
+                if self.selection.as_ref().is_some_and(|s| s.folders.contains(&path)) || self.requested.contains(&path)
+                    || path.parent().is_some_and(|p| self.scheduled.contains_key(p)) { continue; }
+                if let Some(token) = self.running.get(&path) { token.store(true, Ordering::Relaxed); }
+                self.known.remove(&path);
+            }
+            self.queue.retain(|p| self.known.contains_key(p));
+        }
+        if let Some(next) = &self.selection {
+            for path in &next.pending {
+                if !self.known.contains_key(path) {
+                    self.known.insert(path.clone(), None);
+                    self.queue.push_back(path.clone());
+                }
+            }
+            if next.pending.is_empty() { return; }
+            self.queue.make_contiguous().sort_by_key(|p| {
+                if self.requested.contains(p) { 0 } else if selected(p) { 1 } else { 2 }
+            });
+        }
+    }
+
     pub(crate) fn selected_details(
         &self,
         listing: &filemanager_core::browser::Listing,
@@ -76,6 +129,7 @@ impl FolderSizes {
 
     fn wanted(&self, path: &Path, visible: &HashSet<PathBuf>) -> bool {
         self.requested.contains(path)
+            || self.selection.as_ref().is_some_and(|s| s.pending.contains(path))
             || path.parent().is_some_and(|parent| visible.contains(parent))
     }
 
@@ -104,6 +158,7 @@ impl FolderSizes {
         let paths: Vec<_> = self.known.keys().chain(self.running.keys())
             .filter(|path| changed(path)).cloned().collect::<HashSet<_>>().into_iter().collect();
         if paths.is_empty() { return; }
+        if let Some(s) = &mut self.selection { s.paths = Weak::new(); }
         for path in paths {
             if let Some(parent) = path.parent() { self.scheduled.remove(parent); }
             self.known.remove(&path);
@@ -134,6 +189,7 @@ impl FolderSizes {
         if !self.running.get(path).is_some_and(|current| Arc::ptr_eq(current, token)) { return None; }
         self.running.remove(path);
         if token.load(Ordering::Relaxed) { return None; }
+        if let Some(s) = &mut self.selection && s.pending.remove(path) { s.add(size); }
         self.known.insert(path.to_path_buf(), Some(size));
         self.revision = self.revision.wrapping_add(1);
         Some(self.requested.remove(path))
@@ -141,6 +197,49 @@ impl FolderSizes {
 }
 
 impl Explorer {
+    pub(crate) fn selection_volume(&mut self, multi: bool, cx: &mut Context<Self>) -> Option<String> {
+        if !multi {
+            if self.sizes.selection.is_some() { self.sizes.replace_selection(None); }
+            return None;
+        }
+        let search = self.search.active.then_some((self.search.displayed_generation, self.search.hits.len()));
+        let listing = if search.is_none() {
+            self.marked[0].parent().and_then(|p| self.dirs.cache.get(p))
+        } else { None };
+        let paths = Arc::downgrade(&self.marked.drag_snapshot());
+        let snapshot = listing.map(Arc::downgrade).unwrap_or_default();
+        if let Some(s) = &self.sizes.selection && s.paths.ptr_eq(&paths)
+            && s.listing.ptr_eq(&snapshot) && s.search == search { return Some(s.label()); }
+        let mut sum = SelectionSize { paths, listing: snapshot, search, ..Default::default() };
+        let mut found = 0;
+        let mut include = |path: &Path, directory: bool, link: bool, bytes: u64| {
+            if !self.marked.contains(path) { return; }
+            found += 1;
+            // Search results can include a selected folder and its descendants.
+            if search.is_some() && path.ancestors().skip(1).any(|p| self.marked.contains(p)) { return; }
+            if !directory { sum.bytes = sum.bytes.saturating_add(bytes); }
+            else if link { sum.partial = true; }
+            else {
+                sum.folders.insert(path.to_path_buf());
+                if let Some(Some(size)) = self.sizes.known.get(path) { sum.add(*size); }
+                else { sum.pending.insert(path.to_path_buf()); }
+            }
+        };
+        if let Some(listing) = listing {
+            for e in &listing.entries { include(&e.path, e.is_directory, e.is_symlink, e.size); }
+        } else if search.is_some() {
+            for h in &self.search.hits { include(&h.path, h.is_dir, false, h.size); }
+        }
+        if found != self.marked.len() {
+            self.sizes.replace_selection(None);
+            return None;
+        }
+        let label = sum.label();
+        self.sizes.replace_selection(Some(sum));
+        self.run_size_queue(cx);
+        Some(label)
+    }
+
     fn visible_size_parents(&self) -> HashSet<PathBuf> {
         if self.search.active { return HashSet::new(); }
         self.browser.leaves().into_iter().filter(|id| !self.miller(*id))
@@ -194,7 +293,10 @@ impl Explorer {
         while let Some((path, token)) = self.sizes.next() {
             let target = path.clone();
             let cancel = token.clone();
-            let task = cx.background_spawn(async move { measure(&target, &cancel) });
+            let task = cx.background_spawn(async move {
+                if filemanager_core::archive::is_inside(&target) { FolderSize::default() }
+                else { measure(&target, &cancel) }
+            });
             cx.spawn(async move |this, cx| {
                 let size = task.await;
                 let _ = this.update(cx, |this, cx| {
@@ -249,6 +351,26 @@ mod tests {
         assert_eq!(state.selected_details(&listing,&folders),Some((0,2,"60 Б".into())));
         assert_eq!(state.selected_details(&listing,&pair("plan.dwg","A")),Some((1,1,"17 Б".into())));
         assert!(state.queue.is_empty() && state.running.is_empty());
+    }
+
+    #[test]
+    fn selection_reuses_walks_and_rejects_stale_results() {
+        let mut state = FolderSizes::default();
+        let a = path("A");
+        let b = path("B");
+        let group = |p: PathBuf| SelectionSize { bytes: 7, folders: HashSet::from([p.clone()]), pending: HashSet::from([p]), ..Default::default() };
+        state.replace_selection(Some(group(a.clone())));
+        let (_, old) = state.next().unwrap();
+        state.replace_selection(Some(group(b.clone())));
+        assert!(old.load(Ordering::Relaxed));
+        let size = FolderSize { bytes: 10, complete: true, ..Default::default() };
+        assert_eq!(state.finish(&a, &old, size), None);
+        assert_eq!(state.selection.as_ref().unwrap().label(), "≥ 7 Б");
+        let (_, token) = state.next().unwrap();
+        state.replace_selection(Some(group(b.clone())));
+        assert!(state.next().is_none());
+        state.finish(&b, &token, size);
+        assert_eq!(state.selection.as_ref().unwrap().label(), "17 Б");
     }
 
     #[test]

@@ -3688,9 +3688,7 @@ impl Explorer {
         let manual_hint = self.manual_order_hint(self.active_side(), &current, count);
         let marked = self.marked.len();
         let multi = marked > 1 && !card;
-        let bytes = if multi && !self.search.active {
-            self.dirs.cache.get(&current).and_then(|listing| self.marked.file_bytes(listing)).map(format_size)
-        } else { None };
+        let bytes = self.selection_volume(multi, cx);
         let counts = status_count(count, if multi {marked} else {0}, width, bytes.as_deref());
         let rename_issue = self.renaming.as_ref().and_then(|edit|edit.issue.as_ref()) == Some(&self.status);
         // The inspector already shows the name. In a tight window keep
