@@ -37,6 +37,22 @@ pub struct TransferProgress {
     pub destination: Option<PathBuf>,
     pub processed: usize,
     pub total: usize,
+    /// Both byte counts refer to the current file or directory.
+    pub item_bytes: u64,
+    pub item_total: u64,
+}
+
+impl TransferProgress {
+    /// How much of the batch is done, 0..=1: finished items plus the bytes
+    /// of the current one. None before the batch starts.
+    pub fn fraction(&self) -> Option<f64> {
+        if self.total == 0 { return None; }
+        let total = self.item_total;
+        let current = if total == 0 { 0.0 } else {
+            (self.item_bytes as f64 / total as f64).min(1.0)
+        };
+        Some(((self.processed as f64 + current) / self.total as f64).min(1.0))
+    }
 }
 
 /// Cooperative cancellation and byte progress shared with the UI worker.
@@ -55,7 +71,12 @@ pub struct CopyControl {
 }
 impl CopyControl {
     pub fn progress(&self) -> TransferProgress {
-        self.progress.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        // Hold the item boundary stable while sampling the counters and path.
+        let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = progress.clone();
+        snapshot.item_total = self.total_bytes();
+        snapshot.item_bytes = self.bytes_copied().saturating_sub(self.item_start.load(Ordering::Relaxed));
+        snapshot
     }
     /// One logical extraction job, with byte progress across its entries.
     pub(crate) fn begin_archive(&self, source: &Path, total_bytes: u64) {
@@ -77,22 +98,12 @@ impl CopyControl {
         self.total_bytes.store(0, Ordering::Relaxed);
         self.set_phase(TransferPhase::Copying);
     }
-    /// How much of the batch is done, 0..=1: finished items plus the bytes
-    /// of the current one. None before the batch starts.
-    pub fn fraction(&self) -> Option<f64> {
-        // Read the item boundary and its byte counters together, without cloning paths.
-        let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        if progress.total == 0 { return None; }
-        let total = self.total_bytes();
-        let current = if total == 0 { 0.0 } else {
-            (self.bytes_copied().saturating_sub(self.item_start.load(Ordering::Relaxed)) as f64 / total as f64).min(1.0)
-        };
-        Some(((progress.processed as f64 + current) / progress.total as f64).min(1.0))
-    }
+    pub fn fraction(&self) -> Option<f64> { self.progress().fraction() }
     fn finish_item(&self) {
         let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         // Its bytes are now represented by the finished item, not the next one.
         self.item_start.store(self.bytes_copied(), Ordering::Relaxed);
+        self.set_total_bytes(0);
         progress.processed += 1;
     }
     pub fn phase(&self) -> TransferPhase {
@@ -1215,6 +1226,31 @@ mod tests {
         assert_eq!(progress.total, 2);
         assert!(crate::path_utils::same_place(progress.source.as_ref().unwrap(), &last));
         assert_eq!(control.fraction(), Some(1.0));
+    }
+
+    #[test]
+    fn third_folder_shows_only_its_own_bytes_but_batch_percentage() {
+        let control = CopyControl::default();
+        const MIB: u64 = 1 << 20;
+        control.begin_batch(13);
+        for size in [2400, 2300] {
+            control.set_total_bytes(size * MIB);
+            control.add_copied_bytes(size * MIB);
+            control.finish_item();
+        }
+        let between = control.progress();
+        assert_eq!((between.item_bytes, between.item_total), (0, 0));
+        control.set_total_bytes(588 * MIB);
+        control.add_copied_bytes(441 * MIB);
+        let third = control.progress();
+        assert_eq!((third.processed, third.total), (2, 13));
+        assert_eq!((third.item_bytes, third.item_total), (441 * MIB, 588 * MIB));
+        assert_eq!(third.fraction(), Some(2.75 / 13.));
+        assert_eq!(control.bytes_copied(), 5141 * MIB);
+        control.begin_archive(Path::new("next.zip"), 100);
+        control.add_copied_bytes(10);
+        assert_eq!(control.progress().item_bytes, 10);
+        assert_eq!(control.fraction(), Some(0.1));
     }
 
     #[test]

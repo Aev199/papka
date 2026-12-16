@@ -1642,7 +1642,7 @@ impl Explorer {
                 if !progress.is_paused(){active+=now-last;}last=now;
                 let keep=weak.update(cx,|this,cx|{
                     let Some(job)=this.transfers.running.iter_mut().find(|job|job.id==id)else{return false;};
-                    let detail=progress.progress();let fraction=progress.fraction().unwrap_or(0.);
+                    let detail=progress.progress();let fraction=detail.fraction().unwrap_or(0.);
                     job.fraction=fraction;
                     job.live.phase=if progress.is_paused(){"На паузе".into()}else{match progress.phase(){
                         TransferPhase::Verifying=>"Проверка копии…".into(),
@@ -1650,7 +1650,7 @@ impl Explorer {
                         TransferPhase::Copying=>String::new(),
                     }};
                     job.live.processed=detail.processed;job.live.total=detail.total;
-                    job.live.bytes=progress.bytes_copied();job.live.total_bytes=progress.total_bytes();
+                    job.live.bytes=detail.item_bytes;job.live.total_bytes=detail.item_total;
                     job.live.current=detail.source;
                     job.live.left=(fraction>0.02 && active.as_secs()>=3 && !progress.is_paused())
                         .then(||remaining(active.as_secs_f64()*(1.-fraction)/fraction));
@@ -1681,7 +1681,7 @@ impl Explorer {
                     if !this.transfers.copying || !this.transfers.control.as_ref()
                         .is_some_and(|active| Arc::ptr_eq(active, &progress)) { return false; }
                     let detail = progress.progress();
-                    let fraction = progress.fraction().unwrap_or(0.0);
+                    let fraction = detail.fraction().unwrap_or(0.0);
                     this.transfers.fraction = Some(fraction);
                     let phase: String = if progress.is_paused() { "На паузе".into() } else { match progress.phase() {
                         TransferPhase::Verifying => "Проверка копии…".into(),
@@ -1698,8 +1698,8 @@ impl Explorer {
                         live.phase = phase;
                         live.processed = detail.processed;
                         live.total = detail.total;
-                        live.bytes = progress.bytes_copied();
-                        live.total_bytes = progress.total_bytes();
+                        live.bytes = detail.item_bytes;
+                        live.total_bytes = detail.item_total;
                         live.left = left;
                         live.current = detail.source.clone();
                     }
