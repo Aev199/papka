@@ -39,7 +39,8 @@ impl Channel {
         match self { Channel::Stable => "stable", Channel::Beta => "beta" }
     }
     pub fn from_key(key: &str) -> Channel {
-        if key == "stable" { Channel::Stable } else { Channel::Beta }
+        // Only an explicit opt-in may expose a stable profile to prereleases.
+        if key == "beta" { Channel::Beta } else { Channel::Stable }
     }
     pub fn label(self) -> &'static str {
         match self { Channel::Stable => "Стабильные", Channel::Beta => "Все сборки (бета)" }
@@ -678,6 +679,16 @@ pub fn fetch(url: &str, progress: &mut dyn FnMut(u64, Option<u64>)) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_channel_never_enables_prereleases() {
+        for key in ["stable", "", "old-setting", "beta?"] {
+            let channel = Channel::from_key(key);
+            assert_eq!(channel, Channel::Stable);
+            assert!(!pick_release(LIST.as_bytes(), channel).unwrap().unwrap().prerelease);
+        }
+        assert_eq!(Channel::from_key(Channel::Beta.key()), Channel::Beta);
+    }
 
     const LIST: &str = r#"[
         {"tag_name":"v0.1.46","html_url":"h46","draft":true,"prerelease":false,
