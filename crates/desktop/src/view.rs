@@ -181,6 +181,13 @@ fn spatial_ghost(ghost: crate::spatial_motion::Ghost,cut:bool,selection_fill:Opt
     }
 }
 
+// GPUI's horizontal track is 16 logical pixels including its hit area.
+// Anchor it to the outer pane, not the shorter scroll handle above the track.
+const HORIZONTAL_TRACK: f32 = 16.;
+fn horizontal_track(content: Pixels, pane: f32) -> f32 {
+    if content > px(pane) { HORIZONTAL_TRACK } else { 0. }
+}
+
 fn column_scroll_area<I: Into<gpui::ElementId>>(id: I, scroll: &gpui::ScrollHandle) -> impl IntoElement + Styled + ParentElement + use<I> {
     div().id(id).relative().track_scroll(scroll).flex_1().min_w_0().min_h_0()
         .overflow_x_scroll().lock_scroll_axis()
@@ -2173,7 +2180,7 @@ impl Explorer {
             }
             // Reserve the horizontal track outside every column's vertical
             // viewport, including its outgoing animation snapshot.
-            let track = if logical_width > pane_width { 12. } else { 0. };
+            let track = horizontal_track(content_width, pane_width);
             div().relative().flex_1().min_w_0().min_h_0().overflow_hidden().flex()
                 .child(column_scroll_area(gpui::SharedString::from(format!("columns-{}",side.0)), &scroll).mb(px(track)).child(group))
                 .children(departures.into_iter().map(|gone| {
@@ -2196,7 +2203,7 @@ impl Explorer {
                                 .child(div().min_w_0().truncate().text_size(px(ui::BODY_TEXT)).child(row.name))
                         })))
                 }))
-                .child(div().absolute().inset_0().child(gpui_component::scroll::Scrollbar::horizontal(&scroll)))
+                .child(div().absolute().inset_0().child(gpui_component::scroll::Scrollbar::horizontal(&scroll).viewport_from_layout()))
                 .into_any_element()
         } else if self.thumbs_view(side) {
             self.motion.column_reveals.remove(&side);
@@ -2216,6 +2223,7 @@ impl Explorer {
             let scroll = self.list_scroll_handles.entry(side).or_default().clone();
             let inset = modified_column(pane_width, widths).inset;
             let table_width = px(LIST_LEFT + crate::layout::list_dividers(&widths)[3] + LIST_GAP * 4. + LIST_RIGHT + inset);
+            let track = horizontal_track(table_width, pane_width);
             let table = div().w(table_width).min_w_full().h_full().flex().flex_col()
                 .child(self.list_header(side, cx));
             // Scroll real rows with their headings. Empty, loading and
@@ -2227,10 +2235,10 @@ impl Explorer {
             let (table, state) = if populated { (table.child(body),None) } else { (table,Some(body)) };
             div().relative().flex_1().min_w_0().min_h_0().overflow_hidden().flex()
                 .child(div().id(SharedString::from(format!("list-table-{}", side.0))).relative().track_scroll(&scroll)
-                    .flex_1().min_w_0().min_h_0().overflow_x_scroll().restrict_scroll_to_axis().child(table))
+                    .flex_1().min_w_0().min_h_0().mb(px(track)).overflow_x_scroll().restrict_scroll_to_axis().child(table))
                 .when_some(state, |pane, body| pane.child(div().absolute().inset_0()
-                    .top(px(LIST_HEADER_HEIGHT)).overflow_hidden().child(body)))
-                .child(div().absolute().inset_0().child(gpui_component::scroll::Scrollbar::horizontal(&scroll)))
+                    .top(px(LIST_HEADER_HEIGHT)).bottom(px(track)).overflow_hidden().child(body)))
+                .child(div().absolute().inset_0().child(gpui_component::scroll::Scrollbar::horizontal(&scroll).viewport_from_layout()))
                 .into_any_element()
         };
         let target=self.dock_hover.filter(|(id,_)|*id==side).map(|(_,zone)|

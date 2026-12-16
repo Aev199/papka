@@ -5,6 +5,7 @@ use filemanager_core::{kinds::Kind, labels::Label, places::PlaceKind};
 use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
 
 mod visual;
+mod tracks;
 mod surfaces;
 mod visits;
 mod workspaces;
@@ -1049,8 +1050,8 @@ fn check_selection_rail(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,roo
 
     // A list scrolling by one row must not pull the rail backwards and
     // then make it chase the new target on screen.
-    let many = root.join("rail-scroll");
-    std::fs::create_dir(&many).unwrap();
+    let many = root.join("tree/project/stage/plans/rail-scroll");
+    std::fs::create_dir_all(&many).unwrap();
     for n in 0..80 { std::fs::write(many.join(format!("{n:02}.txt")), "fixture").unwrap(); }
     entity.update(cx, |ui,cx| {
         ui.dirs.cache.insert(many.clone(), Arc::new(browser::scan_directory(&many, 100).unwrap()));
@@ -1159,6 +1160,7 @@ fn overlay_scroll() {
         cx.update_window(handle.into(), |_,win,cx| {
             draw(win,cx);
             check_selection_rail(win,cx,&entity,&root);
+            tracks::check(win,cx,&entity);
             check_search_keys(win,cx,&entity);
         }).unwrap();
         cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
