@@ -585,6 +585,16 @@ fn check_search_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>) 
     send_key(win,cx,"end");
     assert_eq!(rect("shortcut-row"), end);
 
+    // F1 is a standalone help window. Only full settings own the three tabs.
+    send_key(win,cx,"ctrl-tab");
+    assert!(entity.read(cx).settings.as_ref().unwrap().help_only);
+    assert_eq!(rect("shortcut-row"), end);
+    send_key(win,cx,"escape");
+    check(cx,"close F1",1);
+    send_key(win,cx,"ctrl-,");
+    send_key(win,cx,"ctrl-shift-tab");
+    send_key(win,cx,"end");
+    let settings_end = rect("shortcut-row");
     send_key(win,cx,"ctrl-tab");
     let first = rect("setting-focus");
     entity.update(cx, |ui,cx| ui.open_version_rules(win,cx));
@@ -599,7 +609,7 @@ fn check_search_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>) 
         assert!(rect("setting-focus").bottom() < rect("cancel-settings").top(), "hidden flag {expected}");
     }
     send_key(win,cx,"ctrl-shift-tab");
-    assert_eq!(rect("shortcut-row"), end, "tab lost its scroll position");
+    assert_eq!(rect("shortcut-row"), settings_end, "tab lost its scroll position");
     send_key(win,cx,"escape");
     assert!(entity.read(cx).focus_handle.is_focused(win));
     check(cx,"close shortcut help",1);
