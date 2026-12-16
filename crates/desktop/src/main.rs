@@ -545,6 +545,7 @@ struct Explorer {
     thumbs: thumbs::Thumbs,
     /// The theme follows Windows; what Windows uses now; the user's own choice.
     system_theme: bool,
+    compact_panels: bool,
     system_light: bool,
     light_preference: bool,
     /// Tiles per row of each pane in the thumbnails view, as last drawn.
@@ -842,6 +843,7 @@ impl Explorer {
             version_builtin: true,
             thumbs: Default::default(),
             system_theme: false,
+            compact_panels: false,
             system_light: false,
             light_preference: false,
             thumb_columns: HashMap::new(),

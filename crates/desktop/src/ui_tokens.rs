@@ -36,6 +36,27 @@ pub(crate) const STATUS_BAR_HEIGHT: f32 = 32.;
 pub(crate) const NAV_BAR_HEIGHT: f32 = 36.;
 pub(crate) const SIDEBAR_ROW_HEIGHT: f32 = 28.;
 
+/// File rows and tile sizes are independent of pane controls. Keep button
+/// widths fixed so the breadcrumb budget and saved column widths stay put.
+#[derive(Clone, Copy)]
+pub(crate) struct PanelMetrics {
+    pub tabs: f32,
+    pub nav: f32,
+    pub control: f32,
+    pub header: f32,
+    pub sidebar: f32,
+    pub status: f32,
+}
+
+pub(crate) fn panels(compact: bool) -> PanelMetrics {
+    if compact {
+        PanelMetrics { tabs: 28., nav: 30., control: 28., header: 24., sidebar: 24., status: 28. }
+    } else {
+        PanelMetrics { tabs: 34., nav: NAV_BAR_HEIGHT, control: TOOLBAR_BUTTON_SIZE,
+            header: 28., sidebar: SIDEBAR_ROW_HEIGHT, status: STATUS_BAR_HEIGHT }
+    }
+}
+
 /// A project badge shares the header with the first visible tab, its
 /// padding and two fixed commands. Preserve the layer icon and project
 /// close target. Below 224 px the tab strip can still scroll.

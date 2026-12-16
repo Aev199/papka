@@ -44,7 +44,6 @@ const LIST_LEFT: f32 = 12.;
 const LIST_GAP: f32 = 8.;
 const LIST_ICON: f32 = 24.;
 const LIST_RIGHT: f32 = 20.;
-const LIST_HEADER_HEIGHT: f32 = 28.;
 
 /// Keep the filename and all saved widths fixed. If even a complete short
 /// date cannot fit, move the metadata as a unit just past the viewport.
@@ -538,6 +537,7 @@ impl Explorer {
     }
 
     fn tab_strip(&mut self, group: GroupId, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = ui::panels(self.compact_panels);
         let tabs = &self.browser.group(group).unwrap().tabs;
         let active_index = self.browser.group(group).unwrap().active_tab;
         let titles = self.pane_tab_titles(group);
@@ -627,7 +627,7 @@ impl Explorer {
         let card_open=self.cards.shown_in(group);
         for (index,tab) in tabs.iter().enumerate() {
             if let Some((_, width)) = gap.filter(|(at, _)| *at == index) {
-                strip = strip.child(div().flex_none().h(px(32.)).w(px(width)));
+                strip = strip.child(div().flex_none().h(px(metrics.tabs - 2.)).w(px(width)));
             }
             let opening = self.motion.tab_opening(group, index);
             let active=index==active_index && !card_open;
@@ -637,7 +637,7 @@ impl Explorer {
             let (tab_id, tip) = tab_identity(tab);
             let offset=tab_offsets.get(index).copied().unwrap_or(0.);
             let dragged=preview.is_some_and(|t|t.from==group && t.index==index);
-            let tab_element=div().id(tab_id).group("tab").relative().flex_none().h(px(32.))
+            let tab_element=div().id(tab_id).group("tab").relative().flex_none().h(px(metrics.tabs - 2.))
                 .min_w(px(96.)).max_w(px(tab_max)).pl_2().pr_1().flex().items_center().gap_2()
                 .when_some(hold.filter(|(_, slot, _, _)| *slot == index), |tab, (_, _, _, width)|
                     tab.min_w(px(width)).max_w(px(width)))
@@ -675,29 +675,29 @@ impl Explorer {
                 }));
             #[cfg(all(test, target_os="linux"))]
             let tab_element = tab_element.when(active && focused,|tab| tab.child(crate::layout_smoke::probe("focused-tab")));
-            strip=strip.child(div().id(("tab-slot",index)).relative().flex_none().h(px(32.)).child(tab_element));
+            strip=strip.child(div().id(("tab-slot",index)).relative().flex_none().h(px(metrics.tabs - 2.)).child(tab_element));
         }
-        if extra_width>0.01 {strip=strip.child(div().flex_none().h(px(32.)).w(px(extra_width)));}
+        if extra_width>0.01 {strip=strip.child(div().flex_none().h(px(metrics.tabs - 2.)).w(px(extra_width)));}
         if let Some((_, width)) = gap.filter(|(at, _)| *at >= tabs.len()) {
-            strip = strip.child(div().flex_none().h(px(32.)).w(px(width)));
+            strip = strip.child(div().flex_none().h(px(metrics.tabs - 2.)).w(px(width)));
         }
         if let Some(target)=preview.filter(|t|t.from!=group) {
             let boundary=target.boundary.min(tabs.len());
             let x=crate::motion::tab_place(&scroll,boundary).map(|(x,_)|x)
                 .or_else(||tabs.len().checked_sub(1).and_then(|i|crate::motion::tab_place(&scroll,i)).map(|(x,w)|x+w+4.)).unwrap_or(4.);
-            strip=strip.relative().child(div().absolute().left(px(x)).bottom_0().w(px(target.width)).h(px(30.))
+            strip=strip.relative().child(div().absolute().left(px(x)).bottom_0().w(px(target.width)).h(px(metrics.tabs - 4.))
                 .rounded_t(px(4.)).bg(crate::theme::accent_alpha(0x18)).border_1().border_color(rgb(ACCENT)));
         }
         if let Some((x, width)) = line {
             strip = strip.relative().child(div().absolute().top_0().left(px(x)).w(px(width)).h(px(2.)).rounded(px(1.)).bg(rgb(ACCENT)));
         }
         // Never wider than its pane: overflowing tabs scroll inside the strip.
-        div().h(px(34.)).w_full().flex_none().min_w_0().overflow_hidden().flex().items_center().bg(rgb(WINDOW))
+        div().h(px(metrics.tabs)).w_full().flex_none().min_w_0().overflow_hidden().flex().items_center().bg(rgb(WINDOW))
             .when_some(project, |bar,name| bar.child(div().id(SharedString::from(format!("project-{}",group.0)))
                 .relative().flex_none().max_w(px(badge_max)).h(px(24.)).ml_1().pl_2().pr_0p5().flex().items_center().gap_1p5()
                 .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(if card_open {SURFACE} else {ACCENT_SOFT})).text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT)).cursor_pointer()
                 // Open card: the name is the current "tab", marked like one.
-                .when(card_open && focused,|chip|chip.child(div().absolute().bottom(px(-5.)).left(px(10.)).right(px(10.)).h(px(2.))
+                .when(card_open && focused,|chip|chip.child(div().absolute().bottom(px((24. - metrics.tabs) / 2.)).left(px(10.)).right(px(10.)).h(px(2.))
                     .rounded(px(1.)).bg(rgb(ACCENT))))
                 .tooltip({let name=name.clone(); move |window,cx|Tooltip::new(if card_open {format!("Проект «{name}»: щелчок — вернуться к папкам")} else {format!("Проект «{name}»: щелчок — карточка проекта")}).build(window,cx)})
                 .on_click(cx.listener(move |this,_,_,cx|this.toggle_project_card(group,cx)))
@@ -730,9 +730,9 @@ impl Explorer {
                     if waiting || behind || clipped { window.request_animation_frame(); }
                 }, |_, _, _, _| {}).absolute().size_0()
             })
-            .child(icon_button("new-tab","fm/plus.svg","Новая вкладка (Ctrl+T)",false,true)
+            .child(icon_button("new-tab","fm/plus.svg","Новая вкладка (Ctrl+T)",false,true).h(px(metrics.control))
                 .on_click(cx.listener(move |this,_,_,cx| {this.focus_group(group,cx);this.add_tab(cx);})))
-            .child(icon_button("tab-list","fm/chevron-down.svg","Все вкладки",false,true)
+            .child(icon_button("tab-list","fm/chevron-down.svg","Все вкладки",false,true).h(px(metrics.control))
                 .on_mouse_down(MouseButton::Left,cx.listener(move |this,event: &MouseDownEvent,window,cx| {
                     cx.stop_propagation(); this.focus_group(group,cx); window.focus(&this.focus_handle,cx);
                     this.open_menu(event.position,MenuTarget::TabList(group),cx);
@@ -1446,8 +1446,8 @@ impl Explorer {
 
     fn breadcrumbs(&self, side: GroupId, cx: &mut Context<Self>) -> AnyElement {
         if self.address_editing == Some(side) {
-            return div().flex_1().min_w_0().h(px(30.))
-                .child(Input::new(&self.address_input).h(px(30.)))
+            return div().flex_1().min_w_0().h(px(ui::panels(self.compact_panels).control))
+                .child(Input::new(&self.address_input).h(px(ui::panels(self.compact_panels).control)))
                 .into_any_element();
         }
         let path = self.pane_path(side);
@@ -1460,7 +1460,7 @@ impl Explorer {
             width - 4. * ui::TOOLBAR_BUTTON_SIZE - 56.
         };
         let (start, ancestor_width, current_width) = crate::layout::breadcrumb_layout(available, chain.len());
-        let mut crumbs = div().id("breadcrumbs").flex_1().min_w_0().h(px(30.)).px_1()
+        let mut crumbs = div().id("breadcrumbs").flex_1().min_w_0().h(px(ui::panels(self.compact_panels).control)).px_1()
             .flex().items_center().gap_0p5().overflow_hidden().rounded(px(ui::CONTROL_RADIUS))
             .hover(|style| style.bg(rgb(HOVER))).cursor_text()
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1625,23 +1625,24 @@ impl Explorer {
     fn nav_row(&self, side: GroupId, cx: &mut Context<Self>) -> impl IntoElement {
         let group = self.browser.group(side).unwrap();
         let pane = &group.tabs[group.active_tab].pane;
+        let metrics = ui::panels(self.compact_panels);
         let can_back = pane.can_go_back();
         let can_forward = pane.can_go_forward();
         let can_up = pane.path.parent().is_some();
-        let bar = div().w_full().h(px(ui::NAV_BAR_HEIGHT)).flex_none().flex().items_center().gap_1().px_2();
+        let bar = div().w_full().h(px(metrics.nav)).flex_none().flex().items_center().gap_1().px_2();
         #[cfg(all(test, target_os="linux"))]
         let bar = bar.relative().child(crate::layout_smoke::probe(
             if side == self.active_side() { "focused-nav" } else { "other-nav" }));
         bar.bg(gpui::rgb(self.pane_chrome(side).header)).border_b_1().border_color(rgb(BORDER))
-            .child(icon_button("back", "fm/arrow-left.svg", "Назад (Alt+←)", false, can_back)
+            .child(icon_button("back", "fm/arrow-left.svg", "Назад (Alt+←)", false, can_back).h(px(metrics.control))
                 .when(can_back, |button| button.on_click(cx.listener(move |this, _, window, cx| {
                     this.focus_group(side,cx); this.go_back(false,cx); window.focus(&this.focus_handle,cx);
                 }))))
-            .child(icon_button("forward", "fm/arrow-right.svg", "Вперёд (Alt+→)", false, can_forward)
+            .child(icon_button("forward", "fm/arrow-right.svg", "Вперёд (Alt+→)", false, can_forward).h(px(metrics.control))
                 .when(can_forward, |button| button.on_click(cx.listener(move |this, _, window, cx| {
                     this.focus_group(side,cx); this.go_back(true,cx); window.focus(&this.focus_handle,cx);
                 }))))
-            .child(icon_button("up", "fm/arrow-up.svg", "Вверх (Alt+↑ или Backspace)", false, can_up)
+            .child(icon_button("up", "fm/arrow-up.svg", "Вверх (Alt+↑ или Backspace)", false, can_up).h(px(metrics.control))
                 .when(can_up, |button| button.on_click(cx.listener(move |this, _, window, cx| {
                     this.focus_group(side,cx); this.go_up(cx); window.focus(&this.focus_handle,cx);
                 }))))
@@ -1649,7 +1650,7 @@ impl Explorer {
             .child(self.breadcrumbs(side,cx))
             .when(self.pane_width_for(side) >= 300., |bar| bar.child(icon_button("favorite-current","fm/star.svg",
                 if self.favorites.contains(&pane.path) {"Убрать из избранного"} else {"Добавить в избранное"},
-                self.favorites.contains(&pane.path),true)
+                self.favorites.contains(&pane.path),true).h(px(metrics.control))
                 .on_click(cx.listener(move |this,_,_,cx| {let path=this.pane_path(side);this.toggle_favorite(&path,cx);}))))
     }
 
@@ -1688,7 +1689,7 @@ impl Explorer {
             None => root.clone(),
         };
         sidebar_row_style(div().id(SharedString::from(format!("{id}-{root}")))
-            .overflow_hidden().h(px(ui::SIDEBAR_ROW_HEIGHT)).flex().items_center()
+            .overflow_hidden().h(px(ui::panels(self.compact_panels).sidebar)).flex().items_center()
             .when_else(paired, |row| row.px_1().gap_1(), |row| row.mx_2().px_2().gap_2()), active)
             .children(item_overlays(None, fill))
             .when(active, |row| row.font_weight(gpui::FontWeight::SEMIBOLD))
@@ -1741,12 +1742,13 @@ impl Explorer {
         let current = self.pane_path(self.active_side());
         let all: Vec<Place> = self.places.iter().chain(self.drives.iter()).cloned().collect();
         let active_place = containing_place(&all, &current).map(|place| place.path.clone());
+        let row_height = ui::panels(self.compact_panels).sidebar;
         let mut side = div().id("sidebar").flex_1().min_h_0().flex().flex_col().pt_1().pb_3()
             .overflow_y_scrollbar().text_size(px(ui::BODY_TEXT))
             .child(self.section("Места", cx)
                 .on_mouse_down(MouseButton::Right,cx.listener(|this,event: &MouseDownEvent,_,cx|this.open_menu(event.position,MenuTarget::Place(None),cx))));
         let open = |key: &str| !self.collapsed.contains(key);
-        let height = ui::SIDEBAR_ROW_HEIGHT * self.places.len().max(1) as f32;
+        let height = row_height * self.places.len().max(1) as f32;
         let mut body = div().flex_none().flex().flex_col();
         // Places are edited like favourites: right click hides, dragging reorders.
         for (index, place) in self.places.iter().enumerate() {
@@ -1772,14 +1774,14 @@ impl Explorer {
                         let path = this.pane_path(this.active_side());
                         this.toggle_favorite(&path, cx);
                     }))));
-        let height = ui::SIDEBAR_ROW_HEIGHT * self.favorites.len() as f32;
+        let height = row_height * self.favorites.len() as f32;
         let mut body = div().flex_none().flex().flex_col();
         // A changing recent list must never relabel pinned destinations.
         for (index,(path,name)) in self.favorites.iter().zip(tab_titles(&self.favorites)).enumerate() {
             let tip=path.display().to_string();let drag_name=name.clone();
             let active = path == &current;
             body=body.child(sidebar_row_style(div().id(SharedString::from(format!("favorite-{}", path.display())))
-                .mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(), active)
+                .mx_2().h(px(row_height)).px_2().flex().items_center().gap_2(), active)
                 .child(icon("fm/sidebar-folder.svg", if active { ACCENT } else { FOLDER }))
                 .child(sidebar_destination(path,name))
                 .tooltip(move |window,cx|Tooltip::new(tip.clone()).build(window,cx))
@@ -1797,7 +1799,7 @@ impl Explorer {
                     cx.stop_propagation();
                     this.begin_save_workspace(window, cx);
                 }))));
-        let height = ui::SIDEBAR_ROW_HEIGHT * self.workspace_names.len() as f32;
+        let height = row_height * self.workspace_names.len() as f32;
         let mut body = div().flex_none().flex().flex_col();
         for (index, name) in self.workspace_names.iter().enumerate() {
             let open_name = name.clone();
@@ -1808,7 +1810,7 @@ impl Explorer {
                 else if owner.is_some() { "Перейти к открытой панели проекта" }
                 else { "Открыть проект" };
             let row = sidebar_row_style(div().id(SharedString::from(format!("workspace-{name}")))
-                .group("workspace").mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(),
+                .group("workspace").mx_2().h(px(row_height)).px_2().flex().items_center().gap_2(),
                 focused);
             #[cfg(all(test, target_os = "linux"))]
             let row = row.child(crate::layout_smoke::probe("workspace-row"))
@@ -1835,7 +1837,7 @@ impl Explorer {
         side = side.child(crate::disclosure_motion::reveal("sidebar-body-Проекты".into(), open("Проекты"), height, body.into_any_element()));
         side = side.child(self.section("Диски", cx));
         let columns = ui::drive_columns(self.drives.len());
-        let height = self.drives.len().div_ceil(columns) as f32 * ui::SIDEBAR_ROW_HEIGHT;
+        let height = self.drives.len().div_ceil(columns) as f32 * row_height;
         let mut body = div().flex_none().flex().when_else(columns == 2,
             |list| list.flex_wrap().px_1(), |list| list.flex_col());
         for place in &self.drives {
@@ -1856,19 +1858,19 @@ impl Explorer {
                 .child(self.sidebar_action("network-scan","fm/refresh.svg",
                     if self.network.scanning.is_some() {"Остановить поиск"} else {"Найти ресурсы"},
                     cx.listener(|this,_,_,cx|this.discover_network(cx))));
-            let mut height=2.*ui::SIDEBAR_ROW_HEIGHT;
+            let mut height=2.*row_height;
             if self.network.scanned && (self.network.shares.is_empty() || self.network.limited || !self.network.errors.is_empty()) {
                 height+=36.;
                 body=body.child(div().mx_2().px_2().h(px(36.)).text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
                     .child(if self.network.shares.is_empty() {"Ресурсы не найдены. Введите адрес вручную."} else {"Список может быть неполным."}));
             }
             for share in &self.network.shares {
-                height+=ui::SIDEBAR_ROW_HEIGHT;
+                height+=row_height;
                 let target=share.path.clone();
                 let tip=share.label.clone();
                 let active=filemanager_core::path_utils::same_path(&current,&target) || filemanager_core::path_utils::is_inside(&current,&target);
                 body=body.child(sidebar_row_style(div().id(SharedString::from(format!("network-{}",share.label)))
-                    .mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(),active)
+                    .mx_2().h(px(row_height)).px_2().flex().items_center().gap_2(),active)
                     .child(icon("fm/sidebar-server.svg",if active {ACCENT}else{TEXT_MUTED}))
                     .child(div().flex_1().min_w_0().truncate().child(share.label.clone()))
                     .tooltip(move |window,cx|Tooltip::new(tip.clone()).build(window,cx))
@@ -1880,14 +1882,14 @@ impl Explorer {
         let recent = self.recent_rows();
         if !recent.is_empty() {
             side = side.child(self.section("Недавние", cx));
-            let height = ui::SIDEBAR_ROW_HEIGHT * recent.len() as f32;
+            let height = row_height * recent.len() as f32;
             let mut body = div().flex_none().flex().flex_col();
             let titles = tab_titles(&recent);
             for (path,title) in recent.into_iter().zip(titles) {
                 let tip = path.display().to_string(); let menu_path = path.clone();
                 let active = path == current;
                 body = body.child(sidebar_row_style(div().id(SharedString::from(format!("recent-{}", path.display())))
-                    .mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).px_2().flex().items_center().gap_2(), active)
+                    .mx_2().h(px(row_height)).px_2().flex().items_center().gap_2(), active)
                     .child(icon("fm/sidebar-history.svg", if active { ACCENT } else { TEXT_MUTED }))
                     .child(sidebar_destination(&path,title))
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -1924,7 +1926,7 @@ impl Explorer {
         label: &'static str,
         click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> impl IntoElement {
-        sidebar_row_style(chrome_control(id).mx_2().h(px(ui::SIDEBAR_ROW_HEIGHT)).flex_none().px_2().flex().items_center().gap_2(), false)
+        sidebar_row_style(chrome_control(id).mx_2().h(px(ui::panels(self.compact_panels).sidebar)).flex_none().px_2().flex().items_center().gap_2(), false)
             .child(icon(icon_path, TEXT_MUTED))
             .child(div().flex_1().min_w_0().truncate().child(label))
             .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
@@ -2237,7 +2239,7 @@ impl Explorer {
                 .child(div().id(SharedString::from(format!("list-table-{}", side.0))).relative().track_scroll(&scroll)
                     .flex_1().min_w_0().min_h_0().mb(px(track)).overflow_x_scroll().restrict_scroll_to_axis().child(table))
                 .when_some(state, |pane, body| pane.child(div().absolute().inset_0()
-                    .top(px(LIST_HEADER_HEIGHT)).bottom(px(track)).overflow_hidden().child(body)))
+                    .top(px(ui::panels(self.compact_panels).header)).bottom(px(track)).overflow_hidden().child(body)))
                 .child(div().absolute().inset_0().child(gpui_component::scroll::Scrollbar::horizontal(&scroll).viewport_from_layout()))
                 .into_any_element()
         };
@@ -2246,8 +2248,10 @@ impl Explorer {
         let (dock,dock_moving)=self.motion.docks.entry(side).or_default().sample(target,std::time::Instant::now(),crate::theme::animations());
         if dock_moving {self.motion.late_frame.set(true);}
         let weak = cx.weak_entity();
-        div().relative().size_full().flex().flex_col().overflow_hidden().bg(rgb(SURFACE))
-            .on_prepaint(move |bounds, _, cx| {
+        let viewport = div().relative().size_full().flex().flex_col().overflow_hidden().bg(rgb(SURFACE));
+        #[cfg(all(test, target_os="linux"))]
+        let viewport = viewport.when(side == self.active_side(), |v| v.child(crate::layout_smoke::probe("pane-body")));
+        viewport.on_prepaint(move |bounds, _, cx| {
                 let width = bounds.size.width / px(1.);
                 cx.defer(move |cx| {
                     let _ = weak.update(cx, |this, cx| {
@@ -2362,7 +2366,7 @@ impl Explorer {
                     this.marquee = None;
                 }))
         }).collect::<Vec<_>>();
-        div().relative().h(px(LIST_HEADER_HEIGHT)).flex_none().flex().items_center().gap(px(LIST_GAP)).pl(px(LIST_LEFT))
+        div().relative().h(px(ui::panels(self.compact_panels).header)).flex_none().flex().items_center().gap(px(LIST_GAP)).pl(px(LIST_LEFT))
             .border_b_1().border_color(rgb(BORDER)).text_size(px(ui::SECONDARY_TEXT)).bg(rgb(SURFACE))
             .child(cell(0, header("sort-name", "Имя", SortKey::Name, cx).pl(px(left)).pr(px(right))))
             .child(cell(1, header("sort-modified", if modified.compact {"Дата"} else {"Изменён"}, SortKey::Modified, cx)
@@ -3829,7 +3833,7 @@ impl Explorer {
                     .on_click(cx.listener(|this,_,_,cx| { this.motion.lab.reset(); cx.notify(); })))
                 .tooltip(move|window,cx| Tooltip::new(tip.clone()).build(window,cx)));
         }
-        let mut row = chrome_control("status-bar").w_full().h(px(ui::STATUS_BAR_HEIGHT)).flex_none().px_1().flex().items_center().gap_1()
+        let mut row = chrome_control("status-bar").w_full().h(px(ui::panels(self.compact_panels).status)).flex_none().px_1().flex().items_center().gap_1()
             .bg(rgb(WINDOW)).border_t_1().border_color(rgb(BORDER)).text_size(px(ui::SECONDARY_TEXT))
             .when(filemanager_core::path_utils::TEST_PROFILE, |row| {
                 let explorer = cx.entity();

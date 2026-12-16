@@ -39,6 +39,7 @@ pub(super) fn check_pane_chrome(cx:&mut App) {
                 let first = entity.read(cx).active_side();
                 let single = entity.read(cx).pane_chrome(first);
                 assert_eq!(single.header,theme::themed(theme::SURFACE));
+                if width == 1024 { check_density(win,cx,&entity,1); }
                 let right = entity.update(cx,|ui,_|ui.browser.split(first,Edge::Right,None).unwrap());
                 for count in [2,4] {
                     if count == 4 {
@@ -73,6 +74,7 @@ pub(super) fn check_pane_chrome(cx:&mut App) {
                             assert_ne!(active.header,passive.header);
                         }
                     }
+                    if width == 1024 { check_density(win,cx,&entity,count); }
                     check_compact_path(win,cx,&entity);
                     check_empty_list(win,cx,&entity);
                     check_pane_zoom(win,cx,&entity);
@@ -633,4 +635,41 @@ fn check_tab_resize(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
     }
     entity.update(cx,|ui,cx| { ui.browser=previous; cx.notify(); });
     draw(win,cx);
+}
+
+fn check_density(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, count: usize) {
+    let side = entity.read(cx).active_side();
+    let path = entity.read(cx).pane_path(side);
+    let widths = entity.update(cx, |ui,cx| {
+        ui.set_view(false,false,cx);
+        ui.pane_list_widths.insert(side, layout::LIST_DEFAULT)
+    });
+    let selected = entity.read(cx).selected.clone();
+    let mut heights = Vec::new();
+    for compact in [false,true,false] {
+        entity.update(cx,|ui,_| ui.compact_panels = compact);
+        draw(win,cx);
+        draw(win,cx);
+        let ui = entity.read(cx);
+        let metrics = ui_tokens::panels(compact);
+        let tab = rect("focused-tab");
+        let nav = rect("focused-nav");
+        assert_eq!(tab.bottom(),nav.top());
+        assert_eq!(nav.size.height + px(1.),px(metrics.nav));
+        assert_eq!(tab.size.height,px(metrics.tabs-2.));
+        assert_eq!(rect("operation-review").size.height,px(metrics.sidebar));
+        assert_eq!(ui.selected,selected);
+        assert_eq!(ui.list_widths_for(side),layout::LIST_DEFAULT);
+        let rows = ui.scroll_handles[&(side,path.clone())].0.borrow().base_handle.bounds();
+        let h = f32::from(rows.size.height);
+        println!("density panes={count} compact={compact} viewport={h} rows24={} rows22={}",
+            (h/24.).floor(),(h/22.).floor());
+        heights.push(h);
+    }
+    assert_eq!(heights[0],heights[2]);
+    assert!(heights[1]-heights[0]>=16.);
+    entity.update(cx,|ui,_| {
+        ui.pane_list_widths.remove(&side);
+        if let Some(old) = widths { ui.pane_list_widths.insert(side,old); }
+    });
 }

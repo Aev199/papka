@@ -604,7 +604,7 @@ fn check_search_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>) 
     assert_eq!(rect("setting-focus"), first, "nested dialog scrolled the settings behind it");
     send_key(win,cx,"escape");
     assert!(entity.read(cx).settings.as_ref().unwrap().focus.is_focused(win));
-    for expected in [8,1,2,3,4,5,6,9,7] {
+    for expected in [8,1,2,10,3,4,5,6,9,7] {
         send_key(win,cx,"down");
         assert_eq!(entity.read(cx).settings.as_ref().unwrap().selected, expected);
         assert!(rect("setting-focus").bottom() < rect("cancel-settings").top(), "hidden flag {expected}");
@@ -1160,7 +1160,11 @@ fn overlay_scroll() {
         cx.update_window(handle.into(), |_,win,cx| {
             draw(win,cx);
             check_selection_rail(win,cx,&entity,&root);
-            tracks::check(win,cx,&entity);
+            for compact in [false, true] {
+                entity.update(cx, |ui,_| ui.compact_panels = compact);
+                tracks::check(win,cx,&entity);
+            }
+            entity.update(cx, |ui,_| ui.compact_panels = false);
             check_search_keys(win,cx,&entity);
         }).unwrap();
         cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();

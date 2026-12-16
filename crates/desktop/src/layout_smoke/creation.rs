@@ -36,6 +36,7 @@ fn new_items() {
         let entity = explorer.unwrap();
         let input = entity.read(cx).folder_input.clone();
         cx.spawn(async move |cx| {
+            check_compact_setting(cx,handle.into(),&entity).await;
             for (key,name) in [("ctrl-shift-n","Этап"),("ctrl-n","Пояснение.txt")] {
                 cx.update_window(handle.into(),|_,win,cx| {
                     draw(win,cx);
@@ -833,4 +834,39 @@ async fn check_archive_undo(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindowHand
         ui.transfers.dismiss(id);
         assert!(ui.transfers.report.is_none());
     });
+}
+
+// Exercise the actual settings draft, keyboard route and background commit.
+async fn check_compact_setting(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindowHandle, entity: &Entity<Explorer>) {
+    for (save, expected) in [(false,false), (true,true), (true,false)] {
+        cx.update_window(handle, |_,win,cx| {
+            draw(win,cx);
+            let initial = entity.read(cx).compact_panels;
+            send_key(win,cx,"ctrl-,");
+            for _ in 0..4 { send_key(win,cx,"down"); }
+            send_key(win,cx,"space");
+            let ui = entity.read(cx);
+            assert_eq!(ui.compact_panels, initial);
+            assert_eq!(ui.settings.as_ref().unwrap().compact_panels, !initial);
+            send_key(win,cx,if save { "enter" } else { "escape" });
+        }).unwrap();
+        for _ in 0..250 {
+            if cx.update(|cx| entity.read(cx).settings.is_none()) { break; }
+            cx.background_executor().timer(Duration::from_millis(20)).await;
+        }
+        cx.update_window(handle, |_,win,cx| {
+            draw(win,cx);
+            let ui = entity.read(cx);
+            assert!(ui.settings.is_none(), "settings did not close");
+            assert_eq!(ui.compact_panels,expected);
+            assert_eq!(layout::row_height(),24.);
+            let store = ui.workspaces.as_ref().unwrap();
+            let value = store.value(crate::appearance::COMPACT_KEY).unwrap();
+            let persisted = if save { Some(if expected { "1" } else { "0" }) } else { None };
+            assert_eq!(value.as_deref(), persisted);
+            if save {
+                assert_eq!(store.value(crate::appearance::DENSITY_KEY).unwrap().as_deref(),Some("1"));
+            }
+        }).unwrap();
+    }
 }

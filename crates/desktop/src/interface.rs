@@ -20,7 +20,7 @@ pub(crate) struct Palette {
     pub folders: Option<crate::jump::Folders>,
 }
 /// Check boxes of the settings window, in the order arrows walk them.
-const SETTING_FLAGS: [&str; 10] = [
+const SETTING_FLAGS: [&str; 11] = [
     "Светлая тема",
     "Боковая панель",
     "Панель сведений",
@@ -31,9 +31,10 @@ const SETTING_FLAGS: [&str; 10] = [
     "Проверять обновления раз в день",
     "Как в Windows: светлая или тёмная по системе",
     "Записывать историю изменений файлов",
+    "Компактные панели",
 ];
 /// The order arrows walk the check boxes in, as they are shown.
-const SETTING_ORDER: [usize; 10] = [0, 8, 1, 2, 3, 4, 5, 6, 9, 7];
+const SETTING_ORDER: [usize; SETTING_FLAGS.len()] = [0, 8, 1, 2, 10, 3, 4, 5, 6, 9, 7];
 
 fn flag_value(s: &Settings, index: usize) -> bool {
     match index {
@@ -46,6 +47,7 @@ fn flag_value(s: &Settings, index: usize) -> bool {
         6 => s.favorite_stars,
         8 => s.system_theme,
         9 => s.history_recording,
+        10 => s.compact_panels,
         _ => s.update_auto,
     }
 }
@@ -61,6 +63,7 @@ fn toggle_flag(s: &mut Settings, index: usize) {
         6 => &mut s.favorite_stars,
         8 => &mut s.system_theme,
         9 => &mut s.history_recording,
+        10 => &mut s.compact_panels,
         _ => &mut s.update_auto,
     };
     *flag = !*flag;
@@ -89,6 +92,7 @@ pub(crate) struct Settings {
     /// «Оформление»: theme by Windows, row density, folder colour, tile size.
     pub system_theme: bool,
     pub density: usize,
+    pub compact_panels: bool,
     pub folder_color: usize,
     pub tile_size: usize,
     /// «Анимации»: index into `appearance::ANIMATION_CHOICES` (0: on).
@@ -429,6 +433,7 @@ impl Explorer {
             history_recording: !self.history_paused,
             system_theme: self.system_theme,
             density: crate::appearance::density(),
+            compact_panels: self.compact_panels,
             folder_color: theme::folder_color(),
             tile_size: crate::thumbs::size(),
             animations: if theme::animations() { 0 } else { 1 },
@@ -520,6 +525,7 @@ impl Explorer {
         let history_recording = settings.history_recording;
         let recording = self.history_recording.clone();
         let look = crate::appearance::Look { system_theme: settings.system_theme, density: settings.density,
+            compact_panels: settings.compact_panels,
             folder_color: settings.folder_color, tile_size: settings.tile_size, animations: settings.animations == 0 };
         cx.spawn(async move |weak, cx| {
             let result = cx
@@ -532,6 +538,12 @@ impl Explorer {
                         (theme::ACCENT_LIGHT_KEY, theme::ACCENT_SCHEMES[accent_light].key),
                         ("history_recording", if history_recording { "1" } else { "0" }),
                         (crate::kind_filter::CUSTOM_KEY, &encoded),
+                        (crate::appearance::COMPACT_KEY, if look.compact_panels { "1" } else { "0" }),
+                        (crate::appearance::ANIMATIONS_KEY, if look.animations { "1" } else { "0" }),
+                        (crate::appearance::SYSTEM_THEME_KEY, if look.system_theme { "1" } else { "0" }),
+                        (crate::appearance::DENSITY_KEY, &look.density.to_string()),
+                        (theme::FOLDER_COLOR_KEY, &look.folder_color.to_string()),
+                        (crate::appearance::TILE_SIZE_KEY, &look.tile_size.to_string()),
                     ])?;
                     // Wait for any old observation off the UI thread. Merely
                     // detaching the watcher would leave inspector jobs writing.
@@ -695,7 +707,7 @@ impl Explorer {
             let mut body = div().flex().flex_col().gap_3().text_size(px(ui::BODY_TEXT));
 
             // Appearance, with the accent colours chosen separately for each theme.
-            let mut look = section("ОФОРМЛЕНИЕ").child(check(0, cx)).child(check(8, cx)).child(check(1, cx)).child(check(2, cx));
+            let mut look = section("ОФОРМЛЕНИЕ").child(check(0, cx)).child(check(8, cx)).child(check(1, cx)).child(check(2, cx)).child(check(10, cx));
             for (light, label, chosen) in [(false, "Акцент тёмной темы", settings.accent_dark), (true, "Акцент светлой темы", settings.accent_light)] {
                 let swatches = theme::ACCENT_SCHEMES.iter().enumerate().map(|(index, scheme)| {
                     let colour = if light { scheme.light[0] } else { scheme.dark[0] };
@@ -791,7 +803,8 @@ impl Explorer {
                 body = section("СПИСОК И БЫСТРЫЙ ПРОСМОТР");
                 for (label, keys) in [
                     ("Справка по клавишам", "F1"),
-                    ("Разделы настроек", "Ctrl+Tab / Ctrl+Shift+Tab"),
+                    ("Открыть настройки из списка", "Ctrl+,"),
+                    ("Сменить раздел в настройках", "Ctrl+Tab / Ctrl+Shift+Tab"),
                     ("Команды и поиск по сочетанию", "Ctrl+K / Ctrl+Shift+P"),
                     ("Фильтр текущей папки", "Начните вводить имя"),
                     ("Искать введённое во вложенных папках", "Shift+Enter"),

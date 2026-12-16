@@ -1,15 +1,16 @@
-//! «Оформление»: the theme by Windows' own setting, row density, folder
-//! colour and tile size. Each is a small global the views read when drawn.
+//! Appearance is loaded once, then committed together with general settings.
+//! Applying a saved look at startup must never write back to the profile.
 
 use gpui::{Context, Window, WindowAppearance};
 use gpui_component::theme::{Theme, ThemeMode};
 
 use crate::{theme, Explorer};
 
-const SYSTEM_THEME_KEY: &str = "theme_system";
-const DENSITY_KEY: &str = "row_density";
-const TILE_SIZE_KEY: &str = "tile_size";
-const ANIMATIONS_KEY: &str = "animations";
+pub(crate) const COMPACT_KEY: &str = "compact_panels";
+pub(crate) const SYSTEM_THEME_KEY: &str = "theme_system";
+pub(crate) const DENSITY_KEY: &str = "row_density";
+pub(crate) const TILE_SIZE_KEY: &str = "tile_size";
+pub(crate) const ANIMATIONS_KEY: &str = "animations";
 /// «Анимации»: on (index 0) or off.
 pub(crate) const ANIMATION_CHOICES: [&str; 2] = ["Включены", "Выключены"];
 /// «Плотность строк», matching `layout::DENSITIES`.
@@ -21,6 +22,7 @@ pub(crate) fn density() -> usize { DENSITY.load(std::sync::atomic::Ordering::Rel
 #[derive(Clone, Copy)]
 pub(crate) struct Look {
     pub system_theme: bool,
+    pub compact_panels: bool,
     pub density: usize,
     pub folder_color: usize,
     pub tile_size: usize,
@@ -37,6 +39,7 @@ impl Explorer {
         let value = |key| self.workspaces.as_ref().and_then(|s| s.value(key).ok().flatten());
         let index = |key, len: usize, default| value(key).and_then(|v| v.parse::<usize>().ok()).filter(|v| *v < len).unwrap_or(default);
         let look = Look {
+            compact_panels: value(COMPACT_KEY).as_deref() == Some("1"),
             system_theme: value(SYSTEM_THEME_KEY).is_some_and(|flag| flag == "1"),
             density: index(DENSITY_KEY, DENSITIES.len(), 1),
             folder_color: index(theme::FOLDER_COLOR_KEY, theme::FOLDER_COLORS.len(), 0),
@@ -55,19 +58,13 @@ impl Explorer {
 
     pub(crate) fn set_look(&mut self, look: Look) {
         self.system_theme = look.system_theme;
+        self.compact_panels = look.compact_panels;
         DENSITY.store(look.density, std::sync::atomic::Ordering::Relaxed);
         crate::layout::set_density(look.density);
         theme::set_folder_color(look.folder_color);
         crate::thumbs::set_size(look.tile_size);
         theme::set_animations(look.animations);
         if !look.animations { self.smooth.clear(); }
-        if let Some(store) = &self.workspaces {
-            let _ = store.set_value(ANIMATIONS_KEY, if look.animations { "1" } else { "0" });
-            let _ = store.set_value(SYSTEM_THEME_KEY, if look.system_theme { "1" } else { "0" });
-            let _ = store.set_value(DENSITY_KEY, &look.density.to_string());
-            let _ = store.set_value(theme::FOLDER_COLOR_KEY, &look.folder_color.to_string());
-            let _ = store.set_value(TILE_SIZE_KEY, &look.tile_size.to_string());
-        }
     }
 
     /// Light or dark as chosen, or as Windows is now.

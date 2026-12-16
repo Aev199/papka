@@ -17,7 +17,7 @@ pub(super) fn check(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>) {
         let ui = entity.read(cx);
         let horizontal = if columns { &ui.column_scroll_handles } else { &ui.list_scroll_handles }[&side].clone();
         let vertical = ui.scroll_handles[&(side,folder.clone())].0.borrow().base_handle.clone();
-        let bounds = ui.pane_bounds[&side];
+        let bounds = rect("pane-body");
         assert!(horizontal.max_offset().x > px(100.),"columns={columns} offset={:?} widths={:?} bounds={:?}", horizontal.max_offset(), ui.list_widths_for(side),bounds);
         assert!(vertical.max_offset().y > px(0.));
         assert_eq!(ui.selected.as_ref(), Some(&folder.join("79.txt")));
@@ -37,7 +37,7 @@ pub(super) fn check(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>) {
     let ui = entity.read(cx);
     let rows = ui.scroll_handles[&(side,folder)].0.borrow().base_handle.clone();
     assert_eq!(ui.list_scroll_handles[&side].max_offset().x,px(0.));
-    assert_eq!(rows.bounds().bottom(),ui.pane_bounds[&side].bottom());
+    assert_eq!(rows.bounds().bottom(),rect("pane-body").bottom());
     entity.update(cx, |ui,_| {
         ui.pane_list_widths.remove(&side);
         if let Some(saved) = old { ui.pane_list_widths.insert(side,saved); }
