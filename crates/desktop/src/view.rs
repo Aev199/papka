@@ -1446,9 +1446,14 @@ impl Explorer {
 
     fn breadcrumbs(&self, side: GroupId, cx: &mut Context<Self>) -> AnyElement {
         if self.address_editing == Some(side) {
-            return div().flex_1().min_w_0().h(px(ui::panels(self.compact_panels).control))
-                .child(Input::new(&self.address_input).h(px(ui::panels(self.compact_panels).control)))
-                .into_any_element();
+            // Input::h only sizes multiline editors. Size the single-line frame
+            // through Styled and reserve space above the navigation divider.
+            let height = ui::panels(self.compact_panels).nav - 6.;
+            let input = gpui::Styled::h(Input::new(&self.address_input), px(height)).py(px(1.));
+            let frame = div().flex_1().min_w_0().child(input);
+            #[cfg(all(test, target_os="linux"))]
+            let frame = frame.relative().child(crate::layout_smoke::probe("address-frame"));
+            return frame.into_any_element();
         }
         let path = self.pane_path(side);
         let chain = browser::ancestors_from_root(&path);

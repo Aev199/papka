@@ -1163,6 +1163,15 @@ fn overlay_scroll() {
             for compact in [false, true] {
                 entity.update(cx, |ui,_| ui.compact_panels = compact);
                 tracks::check(win,cx,&entity);
+                send_key(win,cx,"ctrl-l");
+                draw(win,cx);
+                let nav = rect("focused-nav");
+                let frame = rect("address-frame");
+                assert!(frame.top() >= nav.top()+px(1.) && frame.bottom() <= nav.bottom()-px(1.),
+                    "compact={compact} address={frame:?} nav={nav:?}");
+                assert!(frame.size.height >= px(24.));
+                send_key(win,cx,"escape");
+                draw(win,cx);
             }
             entity.update(cx, |ui,_| ui.compact_panels = false);
             check_search_keys(win,cx,&entity);
