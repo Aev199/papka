@@ -3,6 +3,10 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
+// The CLI and the fixture must point to the same journal even when the
+// workspace was built for the isolated desktop acceptance profile.
+const PROFILE: &str = if filemanager_core::path_utils::TEST_PROFILE { "Papka-Test" } else { "Papka" };
+
 fn fmctl(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_fmctl"))
         .env("LOCALAPPDATA", root)
@@ -23,7 +27,8 @@ fn copy_creates_audited_sqlite_record_without_old_versions() {
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert_eq!(fs::read(&dst).unwrap(), b"temporary test data");
 
-    let database = sandbox.path().join("Papka").join("operation-queue.sqlite3");
+    let database = sandbox.path().join(PROFILE).join("operation-queue.sqlite3");
+    assert!(database.is_file(), "copy must create its own audit database");
     let journal = filemanager_core::operation_journal::OperationJournal::open(&database).unwrap();
     assert!(journal.unresolved(30).unwrap().is_empty());
     let sqlite = fs::read(database).unwrap();
@@ -34,7 +39,7 @@ fn copy_creates_audited_sqlite_record_without_old_versions() {
 #[test]
 fn corrupted_journal_refuses_cli_mutation_without_touching_files() {
     let sandbox = tempfile::tempdir().unwrap();
-    let settings = sandbox.path().join("Papka");
+    let settings = sandbox.path().join(PROFILE);
     fs::create_dir(&settings).unwrap();
     fs::write(settings.join("operation-queue.sqlite3"), b"corrupt SQLite").unwrap();
     let src = sandbox.path().join("source.txt");
@@ -85,7 +90,7 @@ fn extra_arguments_never_change_files_or_start_an_audit_job() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("Unexpected argument"), "{args:?}");
         assert_eq!(fs::read(&src).unwrap(), b"keep");
         assert!(!short.exists());
-        assert!(!root.join("Papka").exists());
+        assert!(!root.join("Papka").exists() && !root.join("Papka-Test").exists());
     }
 
     // A quoted path arrives as one argument, including the spaces.
