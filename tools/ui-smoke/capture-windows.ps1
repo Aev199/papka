@@ -1103,6 +1103,25 @@ else:
         Assert-Selection $docSelection 'Markdown close'
     }
     if ($ProfileDirectory -eq 'Papka-Test' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+        # Test the actual settings draft in both directions. Keep the
+        # isolated session and restore normal geometry before other checks.
+        $prefsDb = Join-Path $sample "$ProfileDirectory/workspaces.sqlite3"
+        $readCompact = @'
+import pathlib, sqlite3, sys
+with sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri()+"?mode=ro", uri=True) as db:
+    print(db.execute("SELECT value FROM app_values WHERE name='compact_panels'").fetchone()[0])
+'@
+        foreach ($compact in @("1", "0")) {
+            Send-Key '^,'
+            Send-Key '{DOWN 4}'
+            Send-Key ' '
+            Send-Key '{ENTER}'
+            Start-Sleep -Seconds 2
+            $actual = python -c $readCompact $prefsDb
+            if ($LASTEXITCODE -ne 0 -or $actual -ne $compact) { throw "Panel density expected $compact, got $actual" }
+            Save-Frame "60-compact-$compact" 4
+            Assert-Selection $docSelection "Panel density $compact"
+        }
         Point-At 510 310
         Assert-Idle 'Four panes'
         # Use the exact same binary, with a separate blank test profile. The

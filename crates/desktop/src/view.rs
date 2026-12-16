@@ -5116,7 +5116,8 @@ impl Explorer {
                     .on_click(cx.listener(move |this,_,window,cx|{
                         // A retained or stale button must only approve what it displayed.
                         match &shown {
-                            CloseError(_) if this.close_error.take().is_some() => {
+                            CloseError(_) if this.close_error.is_some() && this.can_stop_work(cx) => {
+                                this.close_error = None;
                                 this.close_document_preview(cx);
                                 window.remove_window();
                             }

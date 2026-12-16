@@ -37,7 +37,30 @@ pub(crate) fn arrange_places(all: &[filemanager_core::places::Place], layout: Op
     layout.lines().filter_map(|line| all.iter().find(|place| place.path == Path::new(line)).cloned()).collect()
 }
 impl Explorer {
+    // The title bar, Alt+F4, update restart and "close without saving"
+    // must all leave an in-flight disk operation in its owning process.
+    pub(crate) fn can_stop_work(&mut self, cx: &mut Context<Self>) -> bool {
+        let reason = if self.transfers.copying || self.transfers.busy {
+            self.transfers.panel_hidden = false;
+            "Окно остаётся открытым. Дождитесь завершения операции с файлами"
+        } else if self.transfers.pending.is_some() {
+            "Сначала разрешите конфликт имён или отмените передачу"
+        } else if self.paste_preparing.is_some() || self.transfers.checking.is_some() {
+            "Идёт подготовка передачи. Дождитесь завершения или нажмите Esc"
+        } else if !self.transfers.queue.is_empty() {
+            "В очереди остались передачи. Дождитесь завершения или отмените их"
+        } else if self.settings.as_ref().is_some_and(|s| s.saving) {
+            "Дождитесь сохранения настроек"
+        } else if matches!(self.updates.phase, crate::updates::Phase::Downloading { .. }) {
+            "Дождитесь завершения установки обновления"
+        } else { return true; };
+        self.status = reason.into();
+        cx.notify();
+        false
+    }
+
     pub(crate) fn prepare_window_close(&mut self,cx: &mut Context<Self>) -> bool {
+        if !self.can_stop_work(cx) { return false; }
         if let Some(message) = self.cards.close_blocker(cx) {
             self.status = message;
             cx.notify();

@@ -369,3 +369,68 @@ mod tests {
         assert!(!target.exists());
     }
 }
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod volume_acceptance {
+    use super::*;
+    use crate::operations::{Action, safe_rename};
+    use std::fs;
+
+    // Two real filesystems. The source is always disposable. Stop at the
+    // final checkpoint so this test never sends a file to the system bin.
+    #[test]
+    fn separate_volumes_keep_source_on_late_cancel_and_checkpoint_error() {
+        let first = tempfile::tempdir().unwrap();
+        let explicit = std::env::var_os("PAPKA_TEST_OTHER_VOLUME");
+        let mut roots: Vec<PathBuf> = explicit.iter().map(PathBuf::from).collect();
+        if roots.is_empty() {
+            roots.push(std::env::current_dir().unwrap());
+            #[cfg(windows)]
+            for key in ["RUNNER_TEMP", "LOCALAPPDATA"] {
+                if let Some(dir) = std::env::var_os(key) { roots.push(PathBuf::from(dir)); }
+            }
+            #[cfg(target_os = "linux")]
+            roots.push("/dev/shm".into());
+        }
+        let probe = first.path().join("volume-probe");
+        fs::write(&probe,b"probe").unwrap();
+        let other = roots.iter().find_map(|root| {
+            let dir = tempfile::tempdir_in(root).ok()?;
+            let dest = dir.path().join("probe");
+            match safe_rename(&probe,&dest) {
+                Ok(()) => { fs::rename(dest,&probe).unwrap(); None }
+                Err(e) if e.kind() == io::ErrorKind::CrossesDevices || (cfg!(windows) && e.raw_os_error() == Some(17)) => Some(dir),
+                Err(e) => panic!("volume probe {root:?}: {e}"),
+            }
+        });
+        let Some(other) = other else {
+            assert!(explicit.is_none(), "PAPKA_TEST_OTHER_VOLUME must be on a different volume");
+            eprintln!("no second writable volume available");
+            return;
+        };
+        eprintln!("distinct volumes confirmed: {:?} and {:?}",first.path(),other.path());
+        for cancel in [false,true] {
+            let name = if cancel { "cancel.bin" } else { "failure.bin" };
+            let source = first.path().join(name);
+            let target = other.path().join(name);
+            let bytes = vec![0x5a; 1_048_593];
+            fs::write(&source,&bytes).unwrap();
+            let plan = Plan::prepare(Action::Move,&source,Some(&target)).unwrap();
+            let control = CopyControl::default();
+            let checkpoint = |phase: &str| {
+                if phase == "move_recycling_source" {
+                    if cancel { control.cancel(); }
+                    else { return Err(io::Error::other("journal offline")); }
+                }
+                Ok(())
+            };
+            #[cfg(windows)]
+            let result = plan.execute_with_checkpoint(&control,&checkpoint);
+            #[cfg(target_os = "linux")]
+            let result = plan.execute_cross_volume(&control,&checkpoint);
+            assert!(result.is_err());
+            assert_eq!(fs::read(&source).unwrap().as_slice(),bytes.as_slice());
+            assert_eq!(fs::read(&target).unwrap().as_slice(),bytes.as_slice());
+        }
+    }
+}

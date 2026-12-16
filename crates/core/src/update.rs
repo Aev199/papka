@@ -201,16 +201,16 @@ pub fn vet_downloaded(mut found: Update, list: Option<&[u8]>, fetch: Fetch) -> i
         return Err(io::Error::new(io::ErrorKind::InvalidData,
             format!("версии {} нет среди выпусков Papka — файл не установлен", found.version)));
     };
+    found.prerelease = release.prerelease;
     let Ok(manifest) = fetch(&release.manifest_url, &mut |_, _| {})
         .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes).map_err(io::Error::other)) else { return Ok(found) };
-    if !manifest.sha256.trim().eq_ignore_ascii_case(&found.sha256) {
+    if !compare_versions(&manifest.version, &found.version).is_eq() || !manifest.sha256.trim().eq_ignore_ascii_case(&found.sha256) {
         return Err(io::Error::new(io::ErrorKind::InvalidData,
             format!("файл версии {} отличается от опубликованного выпуска — он не установлен", found.version)));
     }
     found.origin = Origin::DownloadedVerified;
     found.commit = manifest.commit;
     found.notes = manifest.notes;
-    found.prerelease = release.prerelease;
     Ok(found)
 }
 
@@ -240,8 +240,15 @@ pub fn install(exe: &Path, bytes: &[u8], sha256: &str) -> io::Result<()> {
     }
     let staged = staged_path(exe);
     let previous = previous_path(exe);
-    let written = (|| {
-        let mut file = fs::File::create(&staged)?;
+    // This name may belong to a concurrent install or a recovery copy.
+    // Only clean up a file this call actually created.
+    let file = fs::File::create_new(&staged).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            io::Error::new(e.kind(), format!("Файл {} уже существует. Проверьте, не выполняется ли другое обновление", staged.display()))
+        } else { e }
+    })?;
+    let written = (move || {
+        let mut file = file;
         file.write_all(bytes)?;
         file.sync_all()
     })();
@@ -285,16 +292,15 @@ pub fn rollback(exe: &Path) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::NotFound, "предыдущей версии нет"));
     }
     let swap = staged_path(exe);
-    let _ = fs::remove_file(&swap);
-    fs::rename(exe, &swap)?;
+    crate::operations::safe_rename(exe, &swap)?;
     if let Err(error) = fs::rename(&previous, exe) {
         let _ = fs::rename(&swap, exe);
         return Err(error);
     }
     if let Err(error) = fs::rename(&swap, &previous) {
-        // The previous version runs either way; only the copy to undo is lost.
-        let _ = fs::remove_file(&swap);
-        return Err(error);
+        // The rollback succeeded. Keep the only remaining copy for recovery.
+        return Err(io::Error::new(error.kind(), format!(
+            "Предыдущая версия возвращена. Текущая сохранена в {}. Ошибка переименования: {error}", swap.display())));
     }
     Ok(())
 }
@@ -382,7 +388,8 @@ pub fn downloaded_candidates(folder: &Path, current: &str, version_of: &dyn Fn(&
         .map(|entry| entry.path())
         .filter(|path| {
             let name = path.file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default();
-            name.starts_with("papka") && name.ends_with(".exe") && path.is_file()
+            name.starts_with("papka") && name.ends_with(".exe")
+                && !name.ends_with(".old.exe") && !name.ends_with(".new.exe") && path.is_file()
         })
         .filter_map(|path| version_of(&path).map(|version| (path, version)))
         .filter(|(_, version)| compare_versions(version, current) == Ordering::Greater)
@@ -413,9 +420,23 @@ pub struct DownloadedOffer {
 
 pub fn downloaded_offer(folder: &Path, current: &str, version_of: &dyn Fn(&Path) -> Option<String>,
     list: Option<&[u8]>, fetch: Fetch, refused: &HashSet<FileStamp>) -> DownloadedOffer {
+    downloaded_offer_for(Channel::Beta, folder, current, version_of, list, fetch, refused)
+}
+
+pub fn downloaded_offer_for(channel: Channel, folder: &Path, current: &str,
+    version_of: &dyn Fn(&Path) -> Option<String>, list: Option<&[u8]>,
+    fetch: Fetch, refused: &HashSet<FileStamp>) -> DownloadedOffer {
     let mut result = DownloadedOffer::default();
     let mut refusal = None;
-    for (path, version) in fresh_candidates(folder, current, version_of, refused).into_iter().take(5) {
+    // A known beta is not a broken file. Skip it before spending the
+    // five-candidate budget, without poisoning the other channel's cache.
+    let excluded: Vec<_> = list.filter(|_| channel == Channel::Stable)
+        .and_then(|bytes| serde_json::from_slice::<Vec<GithubRelease>>(bytes).ok())
+        .unwrap_or_default().into_iter()
+        .filter(|r| r.prerelease && !r.draft && r.tag_name != NEWEST_TAG)
+        .map(|r| r.tag_name).collect();
+    for (path, version) in fresh_candidates(folder, current, version_of, refused).into_iter()
+        .filter(|(_,v)| !excluded.iter().any(|tag| compare_versions(tag,v).is_eq())).take(5) {
         let checked = downloaded_update(&path, &version).and_then(|found| vet_downloaded(found, list, fetch));
         match checked {
             Ok(update) => { result.offer = Some(Ok(update)); return result; }
@@ -736,7 +757,7 @@ mod tests {
     #[test]
     fn newest_downloaded_papka_is_found() {
         let dir = tempfile::tempdir().unwrap();
-        for name in ["Papka.exe", "Papka (1).exe", "papka (2).exe", "Other.exe", "Papka.zip"] {
+        for name in ["Papka.exe", "Papka (1).exe", "papka (2).exe", "Other.exe", "Papka.zip", "Papka.old.exe", "Papka (1).NEW.exe"] {
             fs::write(dir.path().join(name), b"MZ").unwrap();
         }
         let version_of = |path: &Path| Some(match path.file_name()?.to_str()? {
@@ -799,6 +820,25 @@ mod tests {
         "assets":[{"name":"Papka.exe","browser_download_url":"e48"},{"name":"latest.json","browser_download_url":"m48"}]}]"#;
 
     #[test]
+    fn downloaded_betas_cannot_displace_stable_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..6 { fs::write(dir.path().join(format!("Papka-{i}.exe")), b"beta").unwrap(); }
+        fs::write(dir.path().join("Papka.exe"), b"stable").unwrap();
+        let version = |p: &Path| Some(if p.ends_with("Papka.exe") { "0.1.44" } else { "0.1.45.0" }.to_string());
+        let fetch = |url: &str, _: &mut dyn FnMut(u64,Option<u64>)| {
+            let (v,bytes) = if url=="m44" { ("0.1.44", &b"stable"[..]) } else { ("0.1.45",&b"beta"[..]) };
+            Ok(serde_json::json!({"version":v,"sha256":sha256_hex(bytes),"commit":"abc","notes":[]}).to_string().into_bytes())
+        };
+        for (channel,expected) in [(Channel::Stable,"0.1.44"),(Channel::Beta,"0.1.45.0")] {
+            let result = downloaded_offer_for(channel,dir.path(),"0.1.43",&version,Some(LIST.as_bytes()),&fetch,&HashSet::new());
+            assert!(result.refused.is_empty());
+            let offer = result.offer.unwrap().unwrap();
+            assert_eq!(offer.version,expected);
+            assert_eq!(offer.origin,Origin::DownloadedVerified);
+        }
+    }
+
+    #[test]
     fn a_downloaded_file_is_compared_with_its_release() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Papka.exe");
@@ -852,6 +892,20 @@ mod tests {
         // Offline the file cannot be refused: nothing is remembered.
         let offline = downloaded_offer(dir.path(), "0.1.46", &version_of, None, &published(b""), &none);
         assert!(offline.refused.is_empty());
+    }
+
+    #[test]
+    fn existing_staging_file_survives_install_and_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("Papka.exe");
+        fs::write(&exe, b"MZ current").unwrap();
+        fs::write(previous_path(&exe), b"MZ previous").unwrap();
+        fs::write(staged_path(&exe), b"MZ recovery").unwrap();
+        assert!(install(&exe, b"MZ next", &sha256_hex(b"MZ next")).is_err());
+        assert!(rollback(&exe).is_err());
+        assert_eq!(fs::read(&exe).unwrap(), b"MZ current");
+        assert_eq!(fs::read(previous_path(&exe)).unwrap(), b"MZ previous");
+        assert_eq!(fs::read(staged_path(&exe)).unwrap(), b"MZ recovery");
     }
 
     #[test]

@@ -1166,6 +1166,7 @@ fn overlay_scroll() {
             }
             entity.update(cx, |ui,_| ui.compact_panels = false);
             check_search_keys(win,cx,&entity);
+            visits::check_filter_return(win,cx,&entity,&root);
         }).unwrap();
         cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
     });

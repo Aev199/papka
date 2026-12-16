@@ -413,3 +413,36 @@ pub(super) fn check_search_return(handle: gpui::AnyWindowHandle, cx: &mut App, e
         assert_eq!(entity.read(cx).selection(), [first]);
     }).unwrap();
 }
+
+// After filtering and entering a folder the next Backspace must navigate,
+// even when two tabs have the same leaf and the UI is compact.
+pub(super) fn check_filter_return(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>, root: &Path) {
+    for (index, mode) in ["ctrl-1","ctrl-2","ctrl-3"].into_iter().enumerate() {
+        let parent = root.join(format!("filter-{index}")).join("РД");
+        let child = parent.join("Чертежи");
+        std::fs::create_dir_all(&child).unwrap();
+        entity.update(cx, |ui,cx| {
+            ui.compact_panels = true;
+            ui.browser.new_tab(ui.active_side(),&parent).unwrap();
+            ui.initialize_new_tab_view();
+            for folder in [&parent,&child] {
+                ui.dirs.cache.insert(folder.clone(),Arc::new(browser::scan_directory(folder,100).unwrap()));
+            }
+            win.focus(&ui.focus_handle,cx);
+        });
+        draw(win,cx);
+        send_key(win,cx,mode);
+        entity.update(cx, |ui,cx| ui.type_to_filter("черт",win,cx));
+        draw(win,cx);
+        let ui = entity.read(cx);
+        assert!(ui.search_input.focus_handle(cx).is_focused(win));
+        assert_eq!(ui.selected.as_ref(),Some(&child));
+        send_key(win,cx,"enter");
+        let ui = entity.read(cx);
+        assert_eq!(ui.pane_path(ui.active_side()),child);
+        assert!(ui.focus_handle.is_focused(win) && !ui.filter_open && ui.filter.is_empty());
+        send_key(win,cx,"backspace");
+        let ui = entity.read(cx);
+        assert_eq!(ui.pane_path(ui.active_side()),parent);
+    }
+}

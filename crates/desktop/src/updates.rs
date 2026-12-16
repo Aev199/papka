@@ -82,13 +82,6 @@ pub(crate) fn can_self_update() -> bool {
 impl Updates {
     pub(crate) fn load(store: Option<&filemanager_core::workspace::WorkspaceStore>) -> Updates {
         let value = |key| store.and_then(|store| store.value(key).ok().flatten());
-        // Leftover from an install that stopped half way.
-        if !filemanager_core::path_utils::TEST_PROFILE {
-            if let Ok(exe) = current_exe() {
-                let stem = exe.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
-                let _ = std::fs::remove_file(exe.with_file_name(format!("{stem}.new.exe")));
-            }
-        }
         Updates {
             channel: value(CHANNEL_KEY).map_or(Channel::Stable, |key| Channel::from_key(&key)),
             auto: !filemanager_core::path_utils::TEST_PROFILE && value(AUTO_KEY).is_none_or(|flag| flag != "0"),
@@ -177,7 +170,7 @@ impl Explorer {
             let list = (online || waiting).then(|| update::fetch(&update::releases_url(), &mut |_, _| {}));
             let mut refused = None;
             if let Some(downloads) = downloads.as_ref().filter(|_| waiting) {
-                let found = update::downloaded_offer(downloads, VERSION, &update::exe_version,
+                let found = update::downloaded_offer_for(channel, downloads, VERSION, &update::exe_version,
                     list.as_ref().and_then(|list| list.as_deref().ok()), &update::fetch, &known);
                 if let Ok(mut known) = refused_files.lock() { known.extend(found.refused); }
                 match found.offer {
@@ -202,10 +195,15 @@ impl Explorer {
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
-                if online { this.remember(CHECKED_KEY, &now().to_string()); }
+
                 // Something else moved on meanwhile (a rollback): keep it.
                 if !matches!(this.updates.phase, Phase::Checking) { return; }
                 this.updates.phase = Phase::Idle;
+                if channel != this.updates.channel {
+                    cx.notify();
+                    return;
+                }
+                if online { this.remember(CHECKED_KEY, &now().to_string()); }
                 match outcome {
                     Outcome::Found(found) if manual || this.updates.skipped.as_deref() != Some(found.version.as_str()) => {
                         this.updates.dialog = manual;
@@ -231,7 +229,8 @@ impl Explorer {
     /// Opens the release in the browser (the one program allowed out) and
     /// watches Downloads until the file arrives.
     pub(crate) fn download_in_browser(&mut self, cx: &mut Context<Self>) {
-        cx.open_url(&update::browser_url(self.updates.channel));
+        let channel = self.updates.channel;
+        cx.open_url(&update::browser_url(channel));
         self.updates.dialog = false;
         self.updates.phase = Phase::Idle;
         self.status = "Скачайте Papka.exe в браузере — Папка заметит его в «Загрузках» и предложит установить".into();
@@ -240,7 +239,10 @@ impl Explorer {
             let started = std::time::Instant::now();
             while started.elapsed() < WATCH {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
-                let refused_files = this.update(cx, |this, _| this.updates.refused.clone()).ok();
+                let Ok(refused_files) = this.update(cx, |this, _| {
+                    (this.updates.channel == channel).then(|| this.updates.refused.clone())
+                }) else { break; };
+                if refused_files.is_none() { break; }
                 let found = cx.background_spawn(async move {
                     let refused_files = refused_files?;
                     let known = refused_files.lock().map(|known| known.clone()).unwrap_or_default();
@@ -249,11 +251,12 @@ impl Explorer {
                     // GitHub is usually out of reach here; if it answers
                     // after all, the file is compared with its release.
                     let list = update::fetch(&update::releases_url(), &mut |_, _| {}).ok();
-                    let found = update::downloaded_offer(&downloads, VERSION, &update::exe_version, list.as_deref(), &update::fetch, &known);
+                    let found = update::downloaded_offer_for(channel, &downloads, VERSION, &update::exe_version, list.as_deref(), &update::fetch, &known);
                     if let Ok(mut known) = refused_files.lock() { known.extend(found.refused); }
                     found.offer
                 }).await;
                 let stop = this.update(cx, |this, cx| {
+                    if this.updates.channel != channel { return true; }
                     let found = match found {
                         None => return false,
                         Some(Err(error)) => {
@@ -347,12 +350,10 @@ impl Explorer {
 
     /// Saves the session, starts the installed EXE and closes this one.
     pub(crate) fn restart_for_update(&mut self, cx: &mut Context<Self>) {
-        if self.transfers.copying || self.transfers.busy {
-            self.status = "Дождитесь окончания операции с файлами, затем перезапустите".into();
-            cx.notify();
+        if !self.prepare_window_close(cx) {
+            self.updates.dialog = false;
             return;
         }
-        if !self.prepare_window_close(cx) { return; }
         match current_exe().and_then(|exe| std::process::Command::new(exe).spawn()) {
             Ok(_) => cx.quit(),
             Err(error) => {
@@ -380,6 +381,8 @@ impl Explorer {
             // Another source may offer a different version. A download in
             // progress or an installed update is left alone.
             self.updates.phase = Phase::Idle;
+            self.updates.offered = None;
+            self.updates.dialog = false;
         }
         let auto = auto && !filemanager_core::path_utils::TEST_PROFILE;
         self.updates.auto = auto;

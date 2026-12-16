@@ -9,6 +9,26 @@ pub(super) async fn check_retry(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindow
     let source = from.join("Обмеры.txt");
     let occupied = target.join("Обмеры.txt");
     std::fs::write(&source,"source").unwrap();
+    cx.update(|cx|entity.update(cx,|ui,cx| {
+        ui.transfers = Default::default();
+        let request = ui.paste_preparing.start(());
+        assert!(!ui.prepare_window_close(cx));
+        assert!(ui.paste_preparing.finish(&request).is_some());
+        let mut zone = DropZone::default();
+        zone.add(&source).unwrap();
+        let id = ui.transfers.start_job("Копирование", &zone, target.clone(), true, false, None, None);
+        let control = ui.transfers.control.clone().unwrap();
+        control.set_paused(true);
+        assert!(!ui.prepare_window_close(cx));
+        assert!(control.is_paused() && !control.is_cancelled());
+        control.cancel();
+        assert!(!ui.prepare_window_close(cx), "must wait until the worker returns");
+        ui.transfers.complete_job(id);
+        ui.transfers.busy = true;
+        assert!(!ui.prepare_window_close(cx));
+        ui.transfers.busy = false;
+        assert!(ui.prepare_window_close(cx));
+    }));
     let journal = cx.update(|cx|entity.update(cx,|ui,_| {
         ui.transfers = Default::default();
         ui.transfers.retries.push(transfers::Retry {
@@ -33,6 +53,9 @@ pub(super) async fn check_retry(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindow
         click("transfer-copy-errors",win,cx);
         assert_eq!(entity.read(cx).status,"Текст ошибок скопирован");
         click("transfer-retry",win,cx);
+        let ui = entity.read(cx);
+        assert!(ui.transfers.pending.is_some());
+        assert!(!entity.update(cx,|ui,cx|ui.prepare_window_close(cx)));
         let ui = entity.read(cx);
         let prompt = ui.transfers.pending.as_ref().expect("retry reused destructive permission");
         let (transfer,conflicts) = (&prompt.transfer,&prompt.conflicts);
