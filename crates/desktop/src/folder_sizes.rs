@@ -61,6 +61,10 @@ impl FolderSizes {
             for path in old.folders {
                 if self.selection.as_ref().is_some_and(|s| s.folders.contains(&path)) || self.requested.contains(&path)
                     || path.parent().is_some_and(|p| self.scheduled.contains_key(p)) { continue; }
+                // Selection is a consumer of the measurement, not its owner.
+                // Keep finished results (including partial totals) for the
+                // rows, inspector and subsequent selections.
+                if matches!(self.known.get(&path), Some(Some(_))) { continue; }
                 if let Some(token) = self.running.get(&path) { token.store(true, Ordering::Relaxed); }
                 self.known.remove(&path);
             }
@@ -135,7 +139,8 @@ impl FolderSizes {
 
     fn reconcile(&mut self, visible: &HashSet<PathBuf>) {
         if self.visible.as_ref() == Some(visible) { return; }
-        let departed: HashSet<_> = self.scheduled.keys().filter(|p| !visible.contains(*p)).cloned().collect();
+        let departed: HashSet<_> = self.visible.iter().flatten().chain(self.scheduled.keys())
+            .filter(|p| !visible.contains(*p)).cloned().collect();
         self.scheduled.retain(|p, _| visible.contains(p));
         // A folder no longer watched must be measured again on return.
         self.known.retain(|p, _| self.requested.contains(p)
@@ -242,8 +247,9 @@ impl Explorer {
 
     fn visible_size_parents(&self) -> HashSet<PathBuf> {
         if self.search.active { return HashSet::new(); }
-        self.browser.leaves().into_iter().filter(|id| !self.miller(*id))
-            .map(|id| self.pane_path(id)).collect()
+        // Match the actual watched directories, including Miller columns
+        // and network shares where automatic walks are not started.
+        self.visible_directories().into_iter().collect()
     }
 
     pub(crate) fn measure_selection(&mut self, cx: &mut Context<Self>) {
@@ -411,6 +417,42 @@ mod tests {
         assert!(state.next().is_none());
         state.finish(&b, &token, size);
         assert_eq!(state.selection.as_ref().unwrap().label(), "17 Б");
+    }
+
+    #[test]
+    fn finished_selection_sizes_survive_deselection_and_reselection() {
+        // No automatic scheduling: e.g. a network folder or Miller column.
+        let mut state = FolderSizes::default();
+        let a = path("A");
+        let b = path("B");
+        let visible = HashSet::from([PathBuf::from("root")]);
+        state.reconcile(&visible);
+        state.replace_selection(Some(SelectionSize {
+            folders: HashSet::from([a.clone(), b.clone()]),
+            pending: HashSet::from([a.clone(), b.clone()]), ..Default::default()
+        }));
+        let size = FolderSize { bytes: 10, complete: true, ..Default::default() };
+        let (p, token) = state.next().unwrap();
+        state.finish(&p, &token, size);
+        let (q, token) = state.next().unwrap();
+        let partial = FolderSize { bytes: 20, complete: false, ..Default::default() };
+        state.finish(&q, &token, partial);
+        state.replace_selection(None);
+        assert_eq!(state.known.get(&p), Some(&Some(size)));
+        assert_eq!(state.known.get(&q), Some(&Some(partial)));
+        let mut selection = SelectionSize { folders: HashSet::from([a,b]), ..Default::default() };
+        for folder in selection.folders.clone() {
+            selection.add(state.known[&folder].unwrap());
+        }
+        assert_eq!(selection.label(), "≥ 30 Б");
+        state.replace_selection(Some(selection));
+        assert!(state.next().is_none());
+        state.replace_selection(None);
+        state.invalidate(|candidate| candidate == p);
+        assert!(!state.known.contains_key(&p));
+        assert_eq!(state.known.get(&q), Some(&Some(partial)));
+        state.reconcile(&HashSet::new());
+        assert!(!state.known.contains_key(&q));
     }
 
     #[test]

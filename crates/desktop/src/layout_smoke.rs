@@ -1183,6 +1183,8 @@ fn overlay_scroll() {
             std::fs::write(mixed.join("b"), b"123").unwrap();
             entity.update(cx, |ui,cx| {
                 ui.dirs.cache.insert(mixed.clone(), Arc::new(browser::scan_directory(&mixed,100).unwrap()));
+                // Columns do not automatically schedule folder sizes.
+                ui.set_view(true,false,cx);
                 ui.navigate_side(ui.active_side(), &mixed, None, cx);
                 ui.sizes.known.insert(sub.clone(), Some(filemanager_core::folder_size::measure(
                     &sub, &std::sync::atomic::AtomicBool::new(false))));
@@ -1196,6 +1198,16 @@ fn overlay_scroll() {
                 assert_eq!(ui.selection_volume(true,cx).as_deref(), Some("8 Б"));
             });
             assert!(rect("status-selection").size.width > px(0.));
+            entity.update(cx, |ui,cx| ui.click_entry(ui.active_side(), &mixed, mixed.join("b"), Default::default(),cx));
+            draw(win,cx);
+            assert_eq!(entity.read(cx).folder_size_label(&sub), "5 Б");
+            send_key(win,cx,"ctrl-a");
+            draw(win,cx);
+            entity.update(cx, |ui,cx| {
+                assert_eq!(ui.selection_volume(true,cx).as_deref(), Some("8 Б"));
+                ui.set_view(false,false,cx);
+            });
+            draw(win,cx);
             send_key(win,cx,"shift-space");
             assert_eq!(entity.read(cx).marked.len(),2);
             assert!(entity.read(cx).sizes.known[&sub].is_none());
