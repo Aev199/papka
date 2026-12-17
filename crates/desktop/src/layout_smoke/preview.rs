@@ -219,6 +219,22 @@ pub(super) fn check_pages(win: &mut Window, cx: &mut App, entity: &Entity<Explor
         ui.set_view(true,false,cx);
         win.focus(&ui.focus_handle,cx);
     });
+    draw(win,cx);
+    send_key(win,cx,"space");
+    assert!(entity.read(cx).quick_look.as_ref().unwrap().pdf.expanded);
+    send_key(win,cx,"down");
+    assert!(!entity.read(cx).quick_look.as_ref().unwrap().pdf.expanded);
+    send_key(win,cx,"up");
+    assert!(entity.read(cx).quick_look.as_ref().unwrap().pdf.expanded);
+    send_key(win,cx,"space");
+    assert!(entity.read(cx).current_preview_path().is_none());
+    entity.update(cx, |ui,cx| {
+        ui.expand_pdf(&document,cx);
+        assert!(ui.quick_look.as_ref().unwrap().pdf.expanded);
+        ui.expand_pdf(&document,cx);
+        assert!(!ui.quick_look.as_ref().unwrap().pdf.expanded);
+    });
+    send_key(win,cx,"escape");
     let set_page = |cx: &mut App, page: u32| entity.update(cx, |ui,_| {
         let image = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/app/icon.png");
         ui.quick_look = Some(QuickLook::new(document.clone(),QuickContent::Pdf { image, page, pages:3 }));

@@ -1254,8 +1254,8 @@ impl Explorer {
         // Reserve the PDF pager and its loading indicator before choosing
         // the secondary hint. Changing pages must never displace an arrow.
         let pdf = matches!(look.content,QuickContent::Pdf{..});
-        let expanded = pdf && look.pdf.expanded;
-        let full_hint = if expanded { look.pdf.hint() } else if look.zoomable() {
+        let expanded = look.pdf.expanded;
+        let full_hint = if pdf && expanded { look.pdf.hint() } else if look.zoomable() {
             "Колесо — крупнее · двойной щелчок — ×2 · ↑ ↓ — соседние файлы · Пробел, Esc — закрыть"
         } else {
             "Пробел или Esc — закрыть · ↑ ↓ — соседние файлы"
@@ -1292,7 +1292,7 @@ impl Explorer {
                                 cx.notify();
                             }
                         }))))
-                .when(pdf, |bar| bar.child(text_button("pdf-expand", if expanded {"Свернуть"} else {"Расширить"}, ButtonKind::Ghost)
+                .when(pdf && self.quick_look_owns_pages(), |bar| bar.child(text_button("pdf-expand", if expanded {"Свернуть"} else {"Расширить"}, ButtonKind::Ghost)
                     .on_click(cx.listener(move |this,_,_,cx|this.expand_pdf(&pdf_path,cx)))))
                 .when(document, |bar| bar.child(text_button("quick-look-preview", if pdf {"В Windows"} else {"Подробный предпросмотр"}, ButtonKind::Ghost)
                     .on_click(cx.listener(move |this,_,_,cx| {

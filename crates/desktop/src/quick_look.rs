@@ -329,7 +329,10 @@ impl Explorer {
 
     pub(crate) fn expand_pdf(&mut self,path:&Path,cx:&mut Context<Self>) {
         if self.quick_look_target()!=Some(path) {return;}
-        if self.quick_look.is_none() {self.show_quick_look(path.to_owned(),cx);}
+        if self.quick_look.as_ref().is_none_or(|look| look.closing() || look.path != path) {
+            self.show_quick_look(path.to_owned(),cx);
+            return;
+        }
         if let Some(look)=self.quick_look.as_mut().filter(|l|l.path==path) {
             look.pdf.expanded=!look.pdf.expanded;
             look.pdf.release();
@@ -438,14 +441,16 @@ impl Explorer {
     fn show_quick_look(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         // Keep the visible pose and crossfade until the replacement is ready.
         if let Some(look) = self.quick_look.as_mut() {
-            if extension(&path)!="pdf" { look.pdf.expanded=false; }
             look.path = path.clone();
             look.closing = false;
         } else {
             self.quick_look = Some(QuickLook::new(path.clone(), QuickContent::Loading));
         }
+        // Choose the frame before the first paint. Page changes use reload_quick_look
+        // directly, retaining a manual collapse until the next document opens.
+        let look = self.quick_look.as_mut().unwrap();
+        look.pdf.expanded = extension(&path) == "pdf";
         if is_picture(&path) {
-            let look = self.quick_look.as_mut().unwrap();
             look.begin_load();
             look.stage(QuickContent::Image(path));
         } else {
