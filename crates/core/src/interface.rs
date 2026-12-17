@@ -157,6 +157,64 @@ pub fn commands(query: &str) -> Vec<CommandSpec> {
     .collect()
 }
 
+/// Read-only F1 and Settings → Keys reference. Palette shortcuts are reused
+/// rather than copied, so a change to a command cannot leave stale help.
+pub fn shortcut_help() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+    let commands = commands("");
+    let group = |name: &str| commands.iter().filter(|c| c.group == name && !c.shortcut.is_empty())
+        .map(|c| (c.label, c.shortcut)).collect::<Vec<_>>();
+    let mut navigation = vec![
+        ("Открыть выбранное", "Enter"),
+        ("На уровень выше из списка", "Backspace"),
+        ("Войти в папку или выйти в колонках", "→ / ←"),
+        ("Первая или последняя строка", "Home / End"),
+        ("Страница списка", "PgUp / PgDn"),
+        ("Фильтр текущей папки", "Начните вводить имя"),
+        ("Искать введённое во вложенных папках", "Shift+Enter"),
+    ];
+    navigation.extend(group("Навигация"));
+    let mut tabs = group("Вкладки и панели");
+    tabs.push(("Предыдущая или следующая вкладка", "Ctrl+PgUp / PgDn"));
+    let mut files = vec![
+        ("Копировать, вырезать, вставить", "Ctrl+C / X / V"),
+        ("Отложить для переноса", "Ctrl+Shift+D"),
+        ("Удалить с подтверждением", "Delete"),
+        ("Отменить последнюю обратимую операцию", "Ctrl+Z"),
+    ];
+    files.extend(group("Файлы"));
+    let mut view = group("Вид");
+    view.push(("Скрытые файлы (другое сочетание)", "Ctrl+."));
+    vec![
+        ("НАВИГАЦИЯ", navigation),
+        ("ВКЛАДКИ И ПАНЕЛИ", tabs),
+        ("ВЫДЕЛЕНИЕ", vec![
+            ("Выделить всё", "Ctrl+A"),
+            ("Расширить выделение", "Shift+↑ / ↓"),
+            ("Продлить диапазон в миниатюрах", "Shift+← / →"),
+            ("До начала или конца списка", "Shift+Home / End"),
+            ("Выделить страницу", "Shift+PgUp / PgDn"),
+        ]),
+        ("ФАЙЛОВЫЕ ОПЕРАЦИИ", files),
+        ("БЫСТРЫЙ ПРОСМОТР", vec![
+            ("Открыть или закрыть просмотр, в том числе PDF и Markdown", "Пробел"),
+            ("Соседний файл", "↑ / ↓"),
+            ("Страница PDF", "PgUp / PgDn"),
+            ("Копировать текст или файл, если текст не выделен", "Ctrl+C"),
+            ("Закрыть просмотр или меню", "Esc"),
+        ]),
+        ("ВИД И НАСТРОЙКИ", view),
+        ("МЕТКИ", group("Метки")),
+        ("СПРАВКА И ВВОД ТЕКСТА", vec![
+            ("Справка по клавишам", "F1"),
+            ("Палитра команд", "Ctrl+K / Ctrl+Shift+P"),
+            ("Сменить раздел в настройках", "Ctrl+Tab / Ctrl+Shift+Tab"),
+            ("Начало или конец текста в поле", "Ctrl+Home / End"),
+            ("Выделить до края текста", "Ctrl+Shift+Home / End"),
+            ("Выделить слово в поле", "Ctrl+Shift+← / →"),
+        ]),
+    ]
+}
+
 /// Re-reads keys typed in the English QWERTY layout as the Russian ЙЦУКЕН
 /// keys at the same positions.
 pub fn to_russian_layout(text: &str) -> String {

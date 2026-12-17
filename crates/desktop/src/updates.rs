@@ -387,8 +387,6 @@ impl Explorer {
         let auto = auto && !filemanager_core::path_utils::TEST_PROFILE;
         self.updates.auto = auto;
         self.updates.channel = channel;
-        self.remember(AUTO_KEY, if auto { "1" } else { "0" });
-        self.remember(CHANNEL_KEY, channel.key());
     }
 
     /// Title bar pill: something to act on.

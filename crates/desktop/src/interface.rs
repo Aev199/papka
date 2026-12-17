@@ -21,7 +21,7 @@ pub(crate) struct Palette {
 }
 /// Check boxes of the settings window, in the order arrows walk them.
 const SETTING_FLAGS: [&str; 11] = [
-    "Светлая тема",
+    "Светлая тема (вручную)",
     "Боковая панель",
     "Панель сведений",
     "Показывать скрытые файлы и папки",
@@ -29,7 +29,7 @@ const SETTING_FLAGS: [&str; 11] = [
     "Показывать только последнюю версию файла",
     "Звёздочка избранного у папок",
     "Проверять обновления раз в день",
-    "Как в Windows: светлая или тёмная по системе",
+    "Тема по настройкам Windows",
     "Записывать историю изменений файлов",
     "Компактные панели",
 ];
@@ -53,6 +53,8 @@ fn flag_value(s: &Settings, index: usize) -> bool {
 }
 
 fn toggle_flag(s: &mut Settings, index: usize) {
+    // Selecting a manual theme intentionally leaves the system mode.
+    if index == 0 { s.system_theme = false; }
     let flag = match index {
         0 => &mut s.draft.light,
         1 => &mut s.draft.show_sidebar,
@@ -519,7 +521,7 @@ impl Explorer {
         settings.error = None;
         let prefs = settings.draft;
         let (accent_dark, accent_light) = (settings.accent_dark, settings.accent_light);
-        let (update_auto, update_channel) = (settings.update_auto, settings.update_channel);
+        let (update_auto, update_channel) = (settings.update_auto && !filemanager_core::path_utils::TEST_PROFILE, settings.update_channel);
         let system_icons = settings.system_icons;
         let stack_versions = settings.stack_versions;
         let favorite_stars = settings.favorite_stars;
@@ -545,6 +547,11 @@ impl Explorer {
                         (crate::appearance::DENSITY_KEY, &look.density.to_string()),
                         (theme::FOLDER_COLOR_KEY, &look.folder_color.to_string()),
                         (crate::appearance::TILE_SIZE_KEY, &look.tile_size.to_string()),
+                        (crate::updates::AUTO_KEY, if update_auto { "1" } else { "0" }),
+                        (crate::updates::CHANNEL_KEY, update_channel.key()),
+                        (crate::icons::ENABLED_KEY, if system_icons { "1" } else { "0" }),
+                        (crate::STACK_VERSIONS, if stack_versions { "1" } else { "0" }),
+                        (crate::FAVORITE_STARS, if favorite_stars { "1" } else { "0" }),
                     ])?;
                     // Wait for any old observation off the UI thread. Merely
                     // detaching the watcher would leave inspector jobs writing.
@@ -801,46 +808,8 @@ impl Explorer {
                     line.child(div().flex_1().min_w_0().child(label))
                         .child(div().flex_none().px_2().rounded_sm().bg(rgb(HOVER)).child(keys))
                 };
-                body = section("СПИСОК И БЫСТРЫЙ ПРОСМОТР");
-                for (label, keys) in [
-                    ("Справка по клавишам", "F1"),
-                    ("Открыть настройки из списка", "Ctrl+,"),
-                    ("Сменить раздел в настройках", "Ctrl+Tab / Ctrl+Shift+Tab"),
-                    ("Команды и поиск по сочетанию", "Ctrl+K / Ctrl+Shift+P"),
-                    ("Фильтр текущей папки", "Начните вводить имя"),
-                    ("Искать введённое во вложенных папках", "Shift+Enter"),
-                    ("На уровень выше из списка", "Backspace"),
-                    ("Открыть выбранное", "Enter"),
-                    ("Войти в папку или выйти в колонках", "→ / ←"),
-                    ("Первая или последняя строка", "Home / End"),
-                    ("Страница списка или PDF", "PgUp / PgDn"),
-                    ("Начало или конец текста в поле", "Ctrl+Home / End"),
-                    ("Выделить до края текста", "Ctrl+Shift+Home / End"),
-                    ("Соседняя панель из списка файлов", "Ctrl+Shift+стрелки"),
-                    ("Просмотр, в том числе Markdown", "Пробел"),
-                    ("Соседний файл в просмотре", "↑ / ↓"),
-                    ("Выйти из просмотра или меню", "Esc"),
-                    ("Выделить всё", "Ctrl+A"),
-                    ("Расширить выделение", "Shift + стрелки"),
-                    ("До начала или конца списка", "Shift+Home / End"),
-                    ("Выделить страницу", "Shift+PgUp / PgDn"),
-                    ("Копировать, вырезать, вставить", "Ctrl+C / X / V"),
-                    ("Отложить для переноса", "Ctrl+Shift+D"),
-                    ("Удалить с подтверждением", "Delete"),
-                    ("Отменить последнюю операцию", "Ctrl+Z"),
-                    ("Предыдущая или следующая вкладка", "Ctrl+PgUp / PgDn"),
-                    ("Показать скрытые файлы", "Ctrl+."),
-                ] {
-                    body = body.child(row(label, keys));
-                }
-                let mut group = "";
-                for command in commands("").into_iter().filter(|command| !command.shortcut.is_empty()) {
-                    if group != command.group {
-                        group = command.group;
-                        body = body.child(div().pt_3().px_2().text_color(rgb(TEXT_DIM))
-                            .text_size(px(ui::CAPTION_TEXT)).child(group.to_uppercase()));
-                    }
-                    body = body.child(row(command.label, command.shortcut));
+                for (title, rows) in filemanager_core::interface::shortcut_help() {
+                    body = body.child(section(title).children(rows.into_iter().map(|(label, keys)| row(label, keys))));
                 }
             }
             let scroll = &settings.scroll[settings.page];
@@ -866,7 +835,7 @@ impl Explorer {
                 .when_some(settings.error.clone(), |body, error| body.child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER)).child(error)))
                 .child(div().flex().flex_none().items_center().gap_2()
                     .child(div().flex_1().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
-                        .child(match settings.page { 1 => "Фильтры применяются после сохранения", 2 => "↑ ↓ · PgUp/PgDn · Home/End · Esc закрыть", _ => "↑ ↓ выбор · Пробел переключить" }))
+                        .child(match settings.page { 1 => "Фильтры применяются после сохранения", 2 => "↑ ↓ · PgUp/PgDn · Home/End · Esc закрыть", _ => "↑ ↓ флажки · Пробел переключить · Enter сохранить" }))
                     .child(crate::view::text_button("cancel-settings", if settings.help_only { "Закрыть" } else { "Отмена" }, crate::view::ButtonKind::Ghost)
                         .on_click(cx.listener(|this, _, window, cx| { this.dismiss_interface(window, cx); })))
                     .when(!settings.help_only, |bar| bar.child(crate::view::text_button("apply-settings", if settings.saving { "Сохранение…" } else { "Сохранить" },

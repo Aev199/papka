@@ -173,3 +173,18 @@ fn history_recording_preference_defaults_on_and_survives_restart() {
     drop(store);
     assert!(WorkspaceStore::open(&db).unwrap().history_recording_enabled().unwrap());
 }
+
+#[test]
+fn shortcut_help_covers_palette_without_duplicate_rows() {
+    let sections = filemanager_core::interface::shortcut_help();
+    let rows: Vec<_> = sections.into_iter().flat_map(|(_, rows)| rows).collect();
+    let unique: std::collections::HashSet<_> = rows.iter().copied().collect();
+    assert_eq!(rows.len(), unique.len());
+    for command in commands("").into_iter().filter(|c| !c.shortcut.is_empty()) {
+        assert!(unique.contains(&(command.label, command.shortcut)), "missing {}", command.label);
+    }
+    for key in ["Shift+Пробел", "Ctrl+Shift+←", "Ctrl+Shift+↑", "Пробел", "F1", "Ctrl+."] {
+        assert!(rows.iter().any(|(_, shortcut)| *shortcut == key), "{key}");
+    }
+    assert!(!rows.iter().any(|(_, key)| key.starts_with("Alt+Shift+") || ["Alt+W","Alt+A","Alt+S","Alt+D"].contains(key)));
+}

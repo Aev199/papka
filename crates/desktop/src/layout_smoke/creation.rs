@@ -37,6 +37,7 @@ fn new_items() {
         let input = entity.read(cx).folder_input.clone();
         cx.spawn(async move |cx| {
             check_compact_setting(cx,handle.into(),&entity).await;
+            check_settings_commit(cx,handle.into(),&entity).await;
             for (key,name) in [("ctrl-shift-n","Этап"),("ctrl-n","Пояснение.txt")] {
                 cx.update_window(handle.into(),|_,win,cx| {
                     draw(win,cx);
@@ -868,5 +869,89 @@ async fn check_compact_setting(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindowH
                 assert_eq!(store.value(crate::appearance::DENSITY_KEY).unwrap().as_deref(),Some("1"));
             }
         }).unwrap();
+    }
+}
+
+// A late failure in the last settings value must not silently save the
+// earlier values or apply them to the live app. Retry the same draft.
+async fn check_settings_commit(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindowHandle, entity: &Entity<Explorer>) {
+    use filemanager_core::{update::Channel, workspace::WorkspaceStore};
+    let db = WorkspaceStore::default_path();
+    let store = WorkspaceStore::open(&db).unwrap();
+    let original = [crate::updates::CHANNEL_KEY, crate::icons::ENABLED_KEY, crate::STACK_VERSIONS, crate::FAVORITE_STARS]
+        .map(|key| store.value(key).unwrap().unwrap());
+    let original_prefs = store.load_preferences().unwrap();
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    sql.execute_batch("CREATE TRIGGER reject_setting BEFORE INSERT ON app_values
+        WHEN NEW.name='favorite_stars' BEGIN SELECT RAISE(ABORT,'test save failure'); END;").unwrap();
+    cx.update_window(handle, |_,win,cx| {
+        draw(win,cx);
+        send_key(win,cx,"ctrl-,");
+        entity.update(cx,|ui,cx| {
+            let s = ui.settings.as_mut().unwrap();
+            s.system_theme = true;
+            cx.notify();
+        });
+        send_key(win,cx,"space");
+        assert!(!entity.read(cx).settings.as_ref().unwrap().system_theme);
+        entity.update(cx, |ui,cx| {
+            let s = ui.settings.as_mut().unwrap();
+            s.draft = original_prefs;
+            s.draft.show_hidden = !original_prefs.show_hidden;
+            s.update_channel = Channel::Beta;
+            s.system_icons = original[1] != "1";
+            s.stack_versions = original[2] != "1";
+            s.favorite_stars = original[3] != "1";
+            cx.notify();
+        });
+        send_key(win,cx,"enter");
+    }).unwrap();
+    for _ in 0..250 {
+        if cx.update(|cx| entity.read(cx).settings.as_ref().is_some_and(|s| !s.saving && s.error.is_some())) { break; }
+        cx.background_executor().timer(Duration::from_millis(20)).await;
+    }
+    cx.update(|cx| {
+        let ui = entity.read(cx);
+        let s = ui.settings.as_ref().unwrap();
+        assert!(s.error.is_some() && !s.saving);
+        assert_eq!(ui.show_hidden, original_prefs.show_hidden);
+        assert_eq!(ui.updates.channel.key(), original[0]);
+        assert_eq!(ui.icons.enabled, original[1]=="1");
+        assert_eq!(ui.stack_versions, original[2]=="1");
+        assert_eq!(ui.favorite_stars, original[3]=="1");
+    });
+    assert_eq!(store.load_preferences().unwrap(),original_prefs);
+    assert_eq!([crate::updates::CHANNEL_KEY, crate::icons::ENABLED_KEY, crate::STACK_VERSIONS, crate::FAVORITE_STARS]
+        .map(|key| store.value(key).unwrap().unwrap()), original);
+    sql.execute_batch("DROP TRIGGER reject_setting").unwrap();
+    for restore in [false,true] {
+        cx.update_window(handle, |_,win,cx| {
+            draw(win,cx);
+            if restore {
+                send_key(win,cx,"ctrl-,");
+                entity.update(cx, |ui,cx| {
+                    let s=ui.settings.as_mut().unwrap();
+                    s.draft=original_prefs;
+                    s.update_channel=Channel::from_key(&original[0]);
+                    s.system_icons=original[1]=="1";
+                    s.stack_versions=original[2]=="1";
+                    s.favorite_stars=original[3]=="1";
+                    cx.notify();
+                });
+            }
+            send_key(win,cx,"enter");
+        }).unwrap();
+        for _ in 0..250 {
+            if cx.update(|cx| entity.read(cx).settings.is_none()) { break; }
+            cx.background_executor().timer(Duration::from_millis(20)).await;
+        }
+        cx.update(|cx| assert!(entity.read(cx).settings.is_none()));
+        let expected = if restore { original.clone() } else {
+            ["beta".into(), if original[1]=="1" {"0".into()} else {"1".into()},
+             if original[2]=="1" {"0".into()} else {"1".into()}, if original[3]=="1" {"0".into()} else {"1".into()}]
+        };
+        assert_eq!([crate::updates::CHANNEL_KEY, crate::icons::ENABLED_KEY, crate::STACK_VERSIONS, crate::FAVORITE_STARS]
+            .map(|key| store.value(key).unwrap().unwrap()),expected);
+        assert_eq!(store.load_preferences().unwrap().show_hidden, if restore {original_prefs.show_hidden} else {!original_prefs.show_hidden});
     }
 }

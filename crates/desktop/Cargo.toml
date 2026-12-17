@@ -23,3 +23,6 @@ gpui_component_assets = { package = "gpui_ce_components_assets", version = "=0.2
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
+
+[dev-dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }

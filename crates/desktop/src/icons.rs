@@ -125,9 +125,6 @@ impl Explorer {
     pub(crate) fn set_system_icons(&mut self, enabled: bool) {
         if self.icons.enabled == enabled { return; }
         self.icons = Icons::new(enabled);
-        if let Some(store) = &self.workspaces {
-            let _ = store.set_value(ENABLED_KEY, if enabled { "1" } else { "0" });
-        }
     }
 }
 
