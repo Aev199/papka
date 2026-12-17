@@ -5599,10 +5599,6 @@ impl Render for Explorer {
             .on_action(cx.listener(|this,_: &keys::BalancePanes,window,cx| this.layout_command(CommandId::BalancePanes,window,cx)))
             .on_action(cx.listener(|this,_: &keys::ReopenTab,_,cx| {if !this.interface_modal() {this.reopen_tab(cx);}}))
             .on_action(cx.listener(|this,_: &keys::PreviousPane,window,cx| {if !this.interface_modal() {this.cycle_pane(true,window,cx);}}))
-            .on_action(cx.listener(|this,_: &keys::PaneLeft,window,cx| {if !this.interface_modal() {this.directional_pane(Edge::Left,window,cx);}}))
-            .on_action(cx.listener(|this,_: &keys::PaneRight,window,cx| {if !this.interface_modal() {this.directional_pane(Edge::Right,window,cx);}}))
-            .on_action(cx.listener(|this,_: &keys::PaneUp,window,cx| {if !this.interface_modal() {this.directional_pane(Edge::Top,window,cx);}}))
-            .on_action(cx.listener(|this,_: &keys::PaneDown,window,cx| {if !this.interface_modal() {this.directional_pane(Edge::Bottom,window,cx);}}))
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() { Self::key_switch_pane(this,event,window,cx); } }))
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() { Self::key_toggle_sidebar(this,event,window,cx); } }))
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() { Self::key_toggle_inspector(this,event,window,cx); } }))
@@ -5626,10 +5622,26 @@ impl Render for Explorer {
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 // Only when the file panes have focus, never inside inputs.
                 let modifiers = event.keystroke.modifiers;
-                if this.context_menu.is_some() || this.interface_modal() || !this.focus_handle.is_focused(window) || this.card_covers_list()
-                    || modifiers.control || modifiers.alt || modifiers.platform {
+                if this.context_menu.is_some() || this.interface_modal() || !this.focus_handle.is_focused(window) || this.card_covers_list() {
                     return;
                 }
+                // Keep Ctrl+Shift+arrows out of the root keymap: text
+                // fields use them for selection and must receive them.
+                if modifiers.control && modifiers.shift && !modifiers.alt && !modifiers.platform {
+                    let direction = match event.keystroke.key.as_str() {
+                        "left" => Some(Edge::Left),
+                        "right" => Some(Edge::Right),
+                        "up" => Some(Edge::Top),
+                        "down" => Some(Edge::Bottom),
+                        _ => None,
+                    };
+                    if let Some(edge) = direction {
+                        this.directional_pane(edge,window,cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                if modifiers.control || modifiers.alt || modifiers.platform { return; }
                 if event.keystroke.key == "space" {
                     // Toggle once per press, not once per OS repeat.
                     if !event.is_held {

@@ -1231,9 +1231,24 @@ fn overlay_scroll() {
             });
             draw(win,cx);
             send_key(win,cx,"f11");
-            for (key, expected) in [("alt-d",right),("alt-s",lower),("alt-w",right),("alt-a",first),
-                ("alt-в",right),("alt-ы",lower),("alt-ц",right),("alt-ф",first),
-                ("alt-shift-right",right),("alt-shift-left",first),("tab",right),("shift-tab",first)] {
+            for old in ["alt-d","alt-в","alt-shift-right"] {
+                send_key(win,cx,old);
+                assert_eq!(entity.read(cx).active_side(),first,"{old}");
+            }
+            send_key(win,cx,"ctrl-l");
+            assert!(entity.read(cx).address_input.focus_handle(cx).is_focused(win));
+            entity.update(cx, |ui,cx| ui.address_input.update(cx, |input,cx| {
+                input.set_value("alpha beta",win,cx);
+            }));
+            send_key(win,cx,"end");
+            send_key(win,cx,"ctrl-shift-left");
+            assert_eq!(&*entity.read(cx).address_input.read(cx).selected_value(),"beta");
+            send_key(win,cx,"ctrl-shift-right");
+            assert_eq!(entity.read(cx).active_side(),first);
+            assert!(entity.read(cx).address_input.focus_handle(cx).is_focused(win));
+            send_key(win,cx,"escape");
+            for (key, expected) in [("ctrl-shift-right",right),("ctrl-shift-down",lower),
+                ("ctrl-shift-up",right),("ctrl-shift-left",first),("tab",right),("shift-tab",first)] {
                 send_key(win,cx,key);
                 assert_eq!(entity.read(cx).active_side(),expected,"{key}");
                 assert_eq!(entity.read(cx).expanded_pane,Some(expected),"{key}");

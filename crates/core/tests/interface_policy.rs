@@ -137,6 +137,11 @@ fn panel_and_tab_commands_expose_group_and_shortcut() {
         assert_eq!(command.group,"Вкладки и панели");
         assert!(!command.shortcut.is_empty());
     }
+    for (id, shortcut) in [(PaneLeft, "Ctrl+Shift+←"), (PaneRight, "Ctrl+Shift+→"),
+        (PaneUp, "Ctrl+Shift+↑"), (PaneDown, "Ctrl+Shift+↓"),
+        (NextPane, "Tab"), (PreviousPane, "Shift+Tab")] {
+        assert_eq!(all.iter().find(|c|c.id==id).unwrap().shortcut, shortcut);
+    }
 }
 
 #[test]
