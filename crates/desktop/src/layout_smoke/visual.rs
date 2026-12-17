@@ -314,10 +314,14 @@ fn check_path_strip(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
     }
     click("path-ancestor",win,cx);
     assert_eq!(entity.read(cx).pane_path(side),path.parent().unwrap());
+    assert_eq!(entity.read(cx).selected.as_ref(),Some(&path));
     click("path-leaf",win,cx);
     assert_eq!(entity.read(cx).address_editing,Some(side));
     send_key(win,cx,"escape");
     assert_eq!(entity.read(cx).address_editing,None);
+    click("path-leaf",win,cx);
+    click("focused-tab",win,cx);
+    assert!(entity.read(cx).focus_handle.is_focused(win));
     entity.update(cx,|ui,cx|ui.navigate_side(side,&initial,None,cx));
 }
 

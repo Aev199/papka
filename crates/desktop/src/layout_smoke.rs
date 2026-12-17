@@ -1202,6 +1202,11 @@ fn overlay_scroll() {
             entity.update(cx, |ui,cx| ui.click_entry(ui.active_side(), &mixed, mixed.join("b"), Default::default(),cx));
             send_key(win,cx,"shift-space");
             assert!(entity.read(cx).status.contains("3 Б"));
+            send_key(win,cx,"space");
+            let back = MouseButton::Navigate(gpui::NavigationDirection::Back);
+            press_at(win,cx,back,rect("focused-nav").center());
+            assert_eq!(entity.read(cx).pane_path(entity.read(cx).active_side()),mixed);
+            assert!(entity.read(cx).current_preview_path().is_none());
             entity.update(cx, |ui,cx| ui.click_entry(ui.active_side(), &mixed, sub.clone(), Default::default(),cx));
             send_key(win,cx,"shift-space");
             assert!(entity.read(cx).status.starts_with("Считаем размер папки"));

@@ -15,6 +15,14 @@ pub(super) fn check_address(handle: gpui::AnyWindowHandle, cx: &mut App, entity:
         assert!(input.focus_handle(cx).is_focused(win));
         assert_eq!(input.read(cx).selected_value().as_ref(),source.to_str().unwrap());
     }).unwrap();
+    cx.update_window(handle, |_,win,cx| send_key(win,cx,"enter")).unwrap();
+    cx.update_window(handle, |_,win,cx| {
+        draw(win,cx);
+        let ui = entity.read(cx);
+        assert!(ui.focus_handle.is_focused(win));
+        assert_eq!(ui.selection(),before,"confirming the current path cleared selection");
+        send_key(win,cx,"ctrl-l");
+    }).unwrap();
     let missing = target.with_file_name("Опечатка").to_string_lossy().into_owned();
     for (text,error) in [("", "Введите путь"), ("проект", "Нужен полный путь"), (missing.as_str(), "Не удалось открыть папку")] {
         cx.update_window(handle, |_,win,cx| {

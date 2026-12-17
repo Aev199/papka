@@ -935,12 +935,19 @@ impl Explorer {
         }
     }
 
+    pub(crate) fn open_ancestor(&mut self, side: GroupId, folder: &Path, cx: &mut Context<Self>) {
+        let current = self.pane_path(side);
+        let child = current.strip_prefix(folder).ok()
+            .and_then(|rest| rest.components().next()).map(|first| folder.join(first));
+        if let Some(path) = &child { self.light_left_folder(side, path); }
+        self.navigate_side(side, folder, child, cx);
+    }
+
     pub(crate) fn go_up(&mut self, cx: &mut Context<Self>) {
         let side = self.active_side();
         let current = self.pane_path(side);
         if let Some(parent) = current.parent().map(Path::to_path_buf) {
-            self.light_left_folder(side, &current);
-            self.navigate_side(side, &parent, Some(current), cx);
+            self.open_ancestor(side, &parent, cx);
         }
     }
 
@@ -1201,7 +1208,8 @@ impl Explorer {
 
     pub(crate) fn key_back(&mut self, _: &Back, _: &mut Window, cx: &mut Context<Self>) { self.go_back(false, cx); }
     pub(crate) fn mouse_history(&mut self, event: &gpui::MouseDownEvent, forward: bool, cx: &mut Context<Self>) {
-        if self.interface_modal() { return; }
+        if self.interface_modal() || self.renaming.is_some() || self.context_menu.is_some()
+            || self.address_editing.is_some() || self.quick_look.is_some() { return; }
         let under = self.pane_bounds.iter().find(|(_, bounds)| bounds.contains(&event.position)).map(|(group, _)| *group);
         if let Some(group) = under.filter(|group| *group != self.browser.active) { self.focus_group(group, cx); }
         self.go_back(forward, cx);

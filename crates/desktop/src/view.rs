@@ -661,7 +661,11 @@ impl Explorer {
                     .when(active,|row|row.visible()).hover(|style|style.bg(rgb(PRESSED)))
                     .child(small_icon("fm/x.svg",TEXT_MUTED))
                     .on_click(cx.listener(move |this,_,_,cx| {cx.stop_propagation();this.close_tab_impl(group,index,true,cx);}))))
-                .on_click(cx.listener(move |this,_,_,cx| {cx.stop_propagation();this.switch_group_tab(group,index,cx);} ))
+                .on_click(cx.listener(move |this,_,window,cx| {
+                    cx.stop_propagation();
+                    this.switch_group_tab(group,index,cx);
+                    window.focus(&this.focus_handle,cx);
+                }))
                 .when(index!=active_index,|tab|tab.on_mouse_move(cx.listener(move |this,_,_,cx| this.spring_hover(crate::spring::SpringTarget::Tab(group,index),cx))))
                 // A tab only opens under dragged files; releasing there does nothing.
                 .on_mouse_move(cx.listener(|this,_,_,cx| this.drag_over(crate::DropAt::Nothing,cx)))
@@ -1314,6 +1318,10 @@ impl Explorer {
         crate::popup_motion::backdrop("quick-look-backdrop").flex().items_center().justify_center()
             .bg(rgba(0x00000080))
             .on_mouse_down(MouseButton::Left, cx.listener(|this,_,_,cx| {this.close_quick_look(cx);}))
+            .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Back), cx.listener(|this,_,_,cx| {
+                cx.stop_propagation();
+                this.close_quick_look(cx);
+            }))
             // Like Quick Look on a Mac: the window rises a little as it fades in.
             .child(card.mt(px(16. * (1.-shell_alpha))))
             .opacity(shell_alpha)
@@ -1531,7 +1539,7 @@ impl Explorer {
                         cx.stop_propagation();
                         this.focus_group(side, cx);
                         if event.modifiers().control { this.open_in_new_tab(&path, cx); }
-                        else { this.navigate_side(side, &path, None, cx); }
+                        else { this.open_ancestor(side, &path, cx); }
                         window.focus(&this.focus_handle, cx);
                     }}))
                     .on_mouse_down(MouseButton::Middle, cx.listener({ let path = target.clone(); move |this, _, window, cx| {
@@ -4474,7 +4482,7 @@ impl Explorer {
                             this.context_menu = None;
                             this.focus_group(side, cx);
                             if ctrl { this.open_in_new_tab(&target, cx); }
-                            else { this.navigate_side(side, &target, None, cx); }
+                            else { this.open_ancestor(side, &target, cx); }
                             window.focus(&this.focus_handle, cx);
                         }));
                 }
@@ -5165,6 +5173,10 @@ impl Render for Explorer {
         self.motion.progress(self.transfers.fraction);
         let edge_moving = self.edge_scroll_frame(cx);
         if self.motion.wants_frame(self.transfers.fraction) || self.spring_filling() || edge_moving { window.request_animation_frame(); }
+        // A tab change may remove the address editor before it receives Blur.
+        if self.address_editing.is_none() && self.address_input.focus_handle(cx).is_focused(window) {
+            window.focus(&self.focus_handle,cx);
+        }
         if self.clear_filter {
             if self.search_input.focus_handle(cx).is_focused(window) {
                 window.focus(&self.focus_handle, cx);

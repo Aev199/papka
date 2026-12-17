@@ -2880,6 +2880,14 @@ impl Explorer {
             return false;
         }
         if let Some(group)=self.address_editing {self.focus_group(group, cx);}
+        // Confirming an unchanged address is just a return to the list.
+        if candidate == self.pane_path(self.active_side()) && !self.search.active
+            && !self.dirs.errors.contains_key(&candidate) {
+            self.network.invalidate_open();
+            self.status.clear();
+            cx.notify();
+            return true;
+        }
         if filemanager_core::path_utils::is_network_path(&candidate) {
             return self.open_network_location(candidate, cx);
         }
