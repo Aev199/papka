@@ -377,11 +377,13 @@ impl Explorer {
             return;
         }
         let Some(listing) = self.dirs.cache.get(&folder).cloned() else { return };
-        let Some(row) = listing.entries.iter().position(|e| e.path == path) else {
-            self.status = "Результата поиска нет в текущем списке папки".into();
+        let Some(row) = listing.entries.iter().position(|e| e.path == path)
+            .or_else(|| listing.entries.iter().position(|e| filemanager_core::path_utils::same_path(&e.path,&path))) else {
+            self.status = "Объекта нет в текущем списке папки".into();
             return;
         };
         let entry = &listing.entries[row];
+        let path = entry.path.clone();
         if entry.hidden && !self.show_hidden {
             self.status = "Объект скрыт. Ctrl+H — показать скрытые файлы".into();
             return;

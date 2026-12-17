@@ -517,6 +517,13 @@ fn check_sidebar_homonyms(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) 
             draw(win,cx);
             let ui = entity.read(cx);
             assert_eq!(ui.browser.tab_count(),tabs+1,"{button:?} on {folder:?}");
+            if button == MouseButton::Middle {
+                assert_eq!(ui.pane_path(side),initial);
+                assert_eq!(ui.browser.active_group().tabs.last().unwrap().active().path,*folder);
+                assert!(ui.focus_handle.is_focused(win));
+                send_key(win,cx,"ctrl-shift-tab");
+            }
+            let ui = entity.read(cx);
             assert_eq!(ui.pane_path(side),*folder);
             assert!(ui.focus_handle.is_focused(win));
             send_key(win,cx,"ctrl-w");

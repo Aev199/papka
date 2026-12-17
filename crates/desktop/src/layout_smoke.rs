@@ -1228,6 +1228,46 @@ fn overlay_scroll() {
             }
             send_key(win,cx,"f11");
             assert!(entity.read(cx).expanded_pane.is_none());
+            entity.update(cx,|ui,cx| {
+                ui.set_view(false,false,cx);
+                ui.navigate_side(first,&mixed,Some(mixed.join("b")),cx);
+            });
+            draw(win,cx);
+            let rows = RECTS.with_borrow(|r| r["list-entry-name"].clone());
+            let before = entity.read(cx).browser.active_tab().id();
+            let count = entity.read(cx).browser.active_group().tabs.len();
+            let row = rows.iter().min_by(|a,b| a.top().partial_cmp(&b.top()).unwrap()).unwrap();
+            press_at(win,cx,MouseButton::Middle,row.center());
+            let ui = entity.read(cx);
+            assert_eq!(ui.browser.active_tab().id(),before);
+            assert_eq!(ui.browser.active_group().tabs.len(),count+1);
+            assert_eq!(ui.browser.active_group().tabs.last().unwrap().active().path,sub);
+            assert_eq!(ui.selection(),[mixed.join("b")]);
+            let wheel = |win:&mut Window,cx:&mut App,dy:f32| {
+                win.dispatch_event(PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
+                    position: rect("focused-tab").center(),
+                    delta: gpui::ScrollDelta::Lines(gpui::point(0.,dy)),
+                    ..Default::default()
+                }),cx);
+                draw(win,cx);
+            };
+            wheel(win,cx,-1.);
+            assert_eq!(entity.read(cx).pane_path(first),sub);
+            wheel(win,cx,1.);
+            assert_eq!(entity.read(cx).pane_path(first),mixed);
+            let bounds = entity.read(cx).scroll_handles[&(first,mixed.clone())].0.borrow().base_handle.bounds();
+            let position = gpui::point(bounds.left()+px(40.),bounds.bottom()-px(25.));
+            for click_count in [1,2] {
+                win.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left, position, click_count, ..Default::default()
+                }),cx);
+                win.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left, position, click_count, ..Default::default()
+                }),cx);
+                draw(win,cx);
+            }
+            assert_eq!(entity.read(cx).pane_path(first),mixed.parent().unwrap());
+            assert_eq!(entity.read(cx).selection(),[mixed]);
         }).unwrap();
         cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
     });

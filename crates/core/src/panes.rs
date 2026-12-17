@@ -255,6 +255,14 @@ impl Workspace {
         self.active = id; self.recent.retain(|old| *old != id); self.recent.push(id); self.check();
     }
     pub fn tab_count(&self) -> usize { self.groups.iter().map(|g|g.tabs.len()).sum() }
+    pub fn background_tab(&mut self, id: GroupId, path: &Path) -> io::Result<usize> {
+        if self.tab_count() >= MAX_TABS { return Err(invalid("Не больше ста вкладок")); }
+        let g = self.group_mut(id).ok_or_else(|| invalid("Панель закрыта"))?;
+        let tab = Tab::new_location(path)?.with_view(g.tabs[g.active_tab].view);
+        g.tabs.push(tab);
+        Ok(g.tabs.len() - 1)
+    }
+
     pub fn new_tab(&mut self, id: GroupId, path: impl AsRef<Path>) -> io::Result<()> {
         if self.tab_count() >= MAX_TABS { return Err(invalid("Не больше ста вкладок")); }
         let tab = Tab::new_location(path)?;

@@ -226,6 +226,17 @@ impl Pane {
 /// then commit without another round trip on the UI thread.
 pub struct DirectoryTarget(PathBuf);
 impl DirectoryTarget {
+    /// A pasted file path reveals its entry without launching the file.
+    pub fn resolve_address(path: &Path) -> io::Result<(Self, Option<PathBuf>)> {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            let folder = Self::resolve(parent)?;
+            let file = folder.0.join(name);
+            return Ok((folder, Some(file)));
+        }
+        Self::resolve(path).map(|target| (target,None))
+    }
+
     pub fn resolve(path: impl AsRef<Path>) -> io::Result<Self> {
         canonical_directory(path).map(Self)
     }

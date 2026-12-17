@@ -69,4 +69,23 @@ pub(super) fn check_address(handle: gpui::AnyWindowHandle, cx: &mut App, entity:
         assert!(ui.address_editing.is_none() && ui.focus_handle.is_focused(win));
         assert_eq!(ui.pane_path(side),target);
     }).unwrap();
+    let target = target.join("Планы");
+    std::fs::create_dir(&target).unwrap();
+    let file = target.join("План работ.dwg");
+    std::fs::write(&file,"fixture").unwrap();
+    let request = entity.update(cx, |ui,_| ui.dirs.begin(&target,true).unwrap());
+    cx.update_window(handle, |_,win,cx| {
+        send_key(win,cx,"ctrl-l");
+        input.update(cx, |edit,cx| edit.replace_all(format!("\"{}\"",file.display()),win,cx));
+        send_key(win,cx,"enter");
+    }).unwrap();
+    cx.update_window(handle, |_,win,cx| {
+        entity.update(cx,|ui,_| {
+            assert_eq!(ui.search.reveal_on_load.as_ref().map(|(_,p)|p),Some(&file));
+            visits::finish_refresh(ui,&target,request,browser::scan_directory(&target,100).map_err(|e|e.to_string()));
+        });
+        draw(win,cx);
+        assert_eq!(entity.read(cx).selection(),[file.clone()]);
+        assert!(entity.read(cx).focus_handle.is_focused(win));
+    }).unwrap();
 }

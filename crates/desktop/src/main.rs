@@ -506,6 +506,7 @@ struct Explorer {
     pane_list_widths: HashMap<GroupId, [f32; 4]>,
     /// The item the last single click hit (see `is_double_click`).
     last_click: Option<PathBuf>,
+    blank_click: Option<(u64, PathBuf)>,
     /// Version stacks opened by the user: (folder, family key).
     open_stacks: HashSet<(PathBuf, String)>,
     /// Bumped when stacks open or close, or grouping is switched.
@@ -514,6 +515,7 @@ struct Explorer {
     stack_versions: bool,
     favorite_stars: bool,
     list_resize: Option<(GroupId, usize, Pixels, f32)>,
+    tab_wheel: Option<(GroupId, std::time::Instant, f32)>,
     tab_scroll: HashMap<GroupId, gpui::ScrollHandle>,
     tab_reveal: HashMap<GroupId, (usize, usize, u64, bool)>,
     dock_hover: Option<(GroupId, layout::DockZone)>,
@@ -818,8 +820,10 @@ impl Explorer {
                 .and_then(|text| layout::parse_list_widths(&text)).unwrap_or(layout::LIST_DEFAULT),
             pane_list_widths: HashMap::new(),
             last_click: None,
+            blank_click: None,
             open_stacks: HashSet::new(), stacks_rev: 0, stack_versions, favorite_stars,
             list_resize: None,
+            tab_wheel: None,
             tab_scroll: HashMap::new(),
             tab_reveal: HashMap::new(),
             dock_hover: None,
@@ -1068,6 +1072,18 @@ impl Explorer {
             Some(error) => format!("Не всё добавлено для переноса: {error}"),
             None => format!("Для переноса: {}", self.zone.items().len()),
         };
+        cx.notify();
+    }
+
+    fn background_tab(&mut self, side: GroupId, path: &std::path::Path, cx: &mut Context<Self>) {
+        if self.interface_modal() || self.renaming.is_some() || self.file_drag { return; }
+        match self.browser.background_tab(side,path) {
+            Ok(index) => {
+                self.motion.tab_opened(side,index);
+                self.status = format!("В фоновой вкладке · {}",browser::display_name(path));
+            }
+            Err(e) => self.status = format!("Не удалось открыть вкладку: {e}"),
+        }
         cx.notify();
     }
 
@@ -2889,10 +2905,10 @@ impl Explorer {
             return true;
         }
         if filemanager_core::path_utils::is_network_path(&candidate) {
-            return self.open_network_location(candidate, cx);
+            return self.open_network_address(candidate, true, cx);
         }
         self.network.invalidate_open();
-        let target = match browser::DirectoryTarget::resolve(&candidate) {
+        let (target,file) = match browser::DirectoryTarget::resolve_address(&candidate) {
             Ok(target) => target,
             Err(err) => {
                 self.status = format!("Не удалось открыть папку: {err}");
@@ -2910,8 +2926,13 @@ impl Explorer {
         self.reset_navigation_input();
         self.selected_history_event = None;
         self.confirm_recycle = None;
-        self.status = crate::messages::opened_folder(&candidate);
         self.close_search();
+        let folder = self.pane_path(active);
+        self.status = crate::messages::opened_folder(&folder);
+        if let Some(file) = file {
+            self.load_directory(folder, true, cx);
+            self.search.reveal_on_load = Some((self.browser.active_tab().id(),file));
+        }
         cx.notify();
         true
     }

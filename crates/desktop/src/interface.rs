@@ -944,6 +944,7 @@ pub(crate) struct Marquee {
     selected: Option<std::path::PathBuf>,
     marked: Vec<std::path::PathBuf>,
     anchor: Option<std::path::PathBuf>,
+    blank_press: usize,
     additive: bool,
     moved: bool,
 }
@@ -1036,6 +1037,8 @@ impl Explorer {
             selected,
             marked,
             anchor,
+            blank_press: if event.modifiers == gpui::Modifiers::default()
+                && event.position.x < bounds.right()-px(12.) { event.click_count } else { 0 },
             additive: event.modifiers.control,
             moved: false,
         });
@@ -1134,6 +1137,17 @@ impl Explorer {
         cx.stop_propagation();
         cx.notify();
     }
+    pub(crate) fn blank_release(&mut self, side: crate::GroupId, folder: &std::path::Path, count: usize, cx: &mut Context<Self>) {
+        if side != self.active_side() || self.pane_path(side) != folder || self.interface_modal()
+            || self.renaming.is_some() || self.search.active || self.file_drag { return; }
+        let key = (self.browser.active_tab().id(),folder.to_owned());
+        if count == 2 && self.blank_click.take().as_ref() == Some(&key) {
+            self.go_up(cx);
+        } else {
+            self.blank_click = (count == 1).then_some(key);
+        }
+    }
+
     pub(crate) fn finish_marquee(&mut self, cx: &mut Context<Self>) {
         if !self.validate_marquee(cx) {
             return;
@@ -1143,7 +1157,8 @@ impl Explorer {
             self.selected = None;
             self.marked.clear();
             self.anchor = None;
-        }
+            self.blank_release(m.side, &m.folder, m.blank_press, cx);
+        } else { self.blank_click = None; }
         cx.stop_propagation();
         cx.notify();
     }

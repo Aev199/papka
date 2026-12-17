@@ -90,6 +90,10 @@ impl Explorer {
     }
 
     pub(crate) fn open_network_location(&mut self,path:PathBuf,cx:&mut Context<Self>) -> bool {
+        self.open_network_address(path, false, cx)
+    }
+
+    pub(crate) fn open_network_address(&mut self,path:PathBuf, allow_file:bool, cx:&mut Context<Self>) -> bool {
         // UNC paths from the user address bar are validated lexically before
         // reaching Win32. Mapped drive paths keep their original aliases.
         let normalized=filemanager_core::path_utils::normalize_extended_path(&path);
@@ -112,7 +116,10 @@ impl Explorer {
         let tab=self.browser.active_tab().id();
         let from=self.pane_path(group);
         self.status=format!("Esc — отменить подключение к {}",path.display());
-        let task=cx.background_spawn(async move {DirectoryTarget::resolve(&path)});
+        let task=cx.background_spawn(async move {
+            if allow_file { DirectoryTarget::resolve_address(&path) }
+            else { DirectoryTarget::resolve(&path).map(|t| (t,None)) }
+        });
         cx.spawn(async move |weak,cx| {
             let result=task.await;
             let _=weak.update(cx, |this,cx| {
@@ -125,7 +132,7 @@ impl Explorer {
                     cx.notify();return;
                 }
                 match result {
-                    Ok(target)=>{
+                    Ok((target,file))=>{
                         this.leave_project_card(group,cx);
                         this.remember_navigation_view();
                         this.history_column_offset.remove(&group);
@@ -140,6 +147,7 @@ impl Explorer {
                         let folder=this.pane_path(group);
                         this.load_directory(folder.clone(),true,cx);
                         this.status=crate::messages::opened_folder(&folder);
+                        if let Some(file) = file { this.search.reveal_on_load = Some((tab,file)); }
                     }
                     Err(error)=>this.status=format!("Не удалось открыть сетевую папку: {error}"),
                 }

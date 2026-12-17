@@ -596,11 +596,35 @@ impl Explorer {
                     cx.notify();
                 }
             }))
-            .on_scroll_wheel(move |event,window,cx| {
+            .on_scroll_wheel(cx.listener(move |this,event: &gpui::ScrollWheelEvent,window,cx| {
+                cx.stop_propagation();
+                if this.interface_modal() || this.renaming.is_some() || cx.has_active_drag() { return; }
                 let delta=event.delta.pixel_delta(px(32.));
-                let x=(wheel.offset().x+delta.x+delta.y).min(px(0.)).max(-wheel.max_offset().x);
-                wheel.set_offset(gpui::point(x,px(0.))); window.refresh(); cx.stop_propagation();
-            })
+                if event.modifiers.shift || delta.x.abs() >= delta.y.abs() {
+                    let x=(wheel.offset().x+delta.x+delta.y).min(px(0.)).max(-wheel.max_offset().x);
+                    wheel.set_offset(gpui::point(x,px(0.))); window.refresh();
+                    return;
+                }
+                if event.modifiers.control || event.modifiers.alt || event.modifiers.platform { return; }
+                let Some(g) = this.browser.group(group) else { return };
+                let index = g.active_tab;
+                let len = g.tabs.len();
+                if len < 2 { return; }
+                if matches!(event.delta, gpui::ScrollDelta::Pixels(_)) {
+                    let now = std::time::Instant::now();
+                    let (owner,last,acc) = this.tab_wheel.get_or_insert((group,now,0.));
+                    let dy = f32::from(delta.y);
+                    if *owner != group || now.duration_since(*last).as_millis() > 250 || *acc * dy < 0. { *acc = 0.; }
+                    *owner = group; *last = now; *acc += dy;
+                    if acc.abs() < 32. { return; }
+                    *acc = 0.;
+                }
+                let next = if delta.y > px(0.) { index.saturating_sub(1) } else { (index+1).min(len-1) };
+                if next != index {
+                    this.switch_group_tab(group,next,cx);
+                    window.focus(&this.focus_handle,cx);
+                }
+            }))
             .on_mouse_down(MouseButton::Left,cx.listener(move |this,event: &MouseDownEvent,_,cx| {
                 if event.click_count==2 { this.focus_group(group,cx); this.add_tab(cx); }
             }))
@@ -1542,11 +1566,9 @@ impl Explorer {
                         else { this.open_ancestor(side, &path, cx); }
                         window.focus(&this.focus_handle, cx);
                     }}))
-                    .on_mouse_down(MouseButton::Middle, cx.listener({ let path = target.clone(); move |this, _, window, cx| {
+                    .on_mouse_down(MouseButton::Middle, cx.listener({ let path = target.clone(); move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.focus_group(side, cx);
-                        this.open_in_new_tab(&path, cx);
-                        window.focus(&this.focus_handle, cx);
+                        this.background_tab(side, &path, cx);
                     }}))
                     .on_mouse_down(MouseButton::Right, cx.listener({ let path = target.clone(); move |this, event: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
@@ -1678,10 +1700,9 @@ impl Explorer {
             else { this.navigate_side(this.active_side(), &path, None, cx); }
             window.focus(&this.focus_handle, cx);
         }))
-        .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, window, cx| {
+        .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
-            this.open_in_new_tab(&middle, cx);
-            window.focus(&this.focus_handle, cx);
+            this.background_tab(this.active_side(), &middle, cx);
         }))
     }
 
@@ -2512,6 +2533,15 @@ impl Explorer {
                 };
                 return column.child(
                     div().flex_1().min_w_0().min_h_0().px_2().flex().flex_col().items_center().justify_center().gap_2()
+                        .id(SharedString::from(format!("empty-background-{}-{}",side.0,folder.display())))
+                        .when(current && !retry, |body| body.on_click(cx.listener({
+                            let path = folder.clone();
+                            move |this, event: &ClickEvent, window, cx| {
+                                if event.modifiers() != gpui::Modifiers::default() { return; }
+                                this.blank_release(side,&path,event.click_count(),cx);
+                                window.focus(&this.focus_handle,cx);
+                            }
+                        })))
                         .text_color(rgb(TEXT_MUTED)).text_size(px(ui::SECONDARY_TEXT))
                         .child(glyph)
                         .child(div().max_w_full().text_center().text_size(px(ui::BODY_TEXT))
@@ -2871,6 +2901,10 @@ impl Explorer {
         tile.on_drag(FileDragInfo { paths: drag_paths, source: Some((side, folder.to_path_buf())) }, move |info: &FileDragInfo, position, _, cx| {
                 cx.new(|_| FileDragPreview::files(info, position, &target))
             })
+            .when(is_dir, |row| row.on_mouse_down(MouseButton::Middle, cx.listener({
+                let target = path.clone();
+                move |this,_,_,cx| { cx.stop_propagation(); this.background_tab(side,&target,cx); }
+            })))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
                 this.begin_right_press(side, &menu_folder, &menu_path, event.position);
@@ -3116,6 +3150,10 @@ impl Explorer {
             .on_drag(FileDragInfo { paths: drag_paths, source: Some((side, folder.to_path_buf())) }, move |info: &FileDragInfo, position, _, cx| {
                 cx.new(|_| FileDragPreview::files(info, position, &target))
             })
+            .when(is_dir, |row| row.on_mouse_down(MouseButton::Middle, cx.listener({
+                let target = path.clone();
+                move |this,_,_,cx| { cx.stop_propagation(); this.background_tab(side,&target,cx); }
+            })))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
                 this.begin_right_press(side, &menu_folder, &menu_path, event.position);
@@ -3235,6 +3273,15 @@ impl Explorer {
                             if !this.search.accepts_row(generation, index, &reveal) { return; }
                             this.reveal_search_hit(reveal.clone(), false, cx);
                         }})))
+                    .when(hit.is_dir, |row| row.on_mouse_down(MouseButton::Middle, cx.listener({
+                        let path = reveal.clone();
+                        move |this,_,_,cx| {
+                            cx.stop_propagation();
+                            if this.search.accepts_row(generation,index,&path) {
+                                this.background_tab(this.active_side(),&path,cx);
+                            }
+                        }
+                    })))
                     .on_click(cx.listener({ let reveal = reveal.clone(); move |this, event: &ClickEvent, window, cx| {
                         if !this.search.accepts_row(generation, index, &reveal) { return; }
                         this.leave_filter_input(window,cx);
@@ -5306,7 +5353,8 @@ impl Render for Explorer {
                 else if self.saving_workspace || self.creating_folder || self.renaming.is_some() { "PapkaNameDialog" }
                 else if self.context_menu.is_some() { "PapkaMenu" }
                 else if preview_frame.is_some() { "PapkaPreview" } else { "Filemanager" })
-            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                if event.button != MouseButton::Left || event.click_count != 2 { this.blank_click = None; }
                 this.smooth.clear();
                 for group in this.browser.leaves() {
                     if this.motion.interrupt_navigation(group) { cx.notify(); }
