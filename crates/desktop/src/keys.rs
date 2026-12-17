@@ -82,6 +82,18 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-shift-w", ClosePane, Some(CONTEXT)),
         KeyBinding::new("ctrl-shift-t", ReopenTab, Some(CONTEXT)),
         KeyBinding::new("shift-tab", PreviousPane, Some(CONTEXT)),
+        KeyBinding::new("alt-a", PaneLeft, Some(CONTEXT)),
+        KeyBinding::new("alt-ф", PaneLeft, Some(CONTEXT)),
+        KeyBinding::new("alt-Ф", PaneLeft, Some(CONTEXT)),
+        KeyBinding::new("alt-d", PaneRight, Some(CONTEXT)),
+        KeyBinding::new("alt-в", PaneRight, Some(CONTEXT)),
+        KeyBinding::new("alt-В", PaneRight, Some(CONTEXT)),
+        KeyBinding::new("alt-w", PaneUp, Some(CONTEXT)),
+        KeyBinding::new("alt-ц", PaneUp, Some(CONTEXT)),
+        KeyBinding::new("alt-Ц", PaneUp, Some(CONTEXT)),
+        KeyBinding::new("alt-s", PaneDown, Some(CONTEXT)),
+        KeyBinding::new("alt-ы", PaneDown, Some(CONTEXT)),
+        KeyBinding::new("alt-Ы", PaneDown, Some(CONTEXT)),
         KeyBinding::new("alt-shift-left", PaneLeft, Some(CONTEXT)),
         KeyBinding::new("alt-shift-right", PaneRight, Some(CONTEXT)),
         KeyBinding::new("alt-shift-up", PaneUp, Some(CONTEXT)),
@@ -1646,6 +1658,10 @@ impl Explorer {
             self.remember_navigation_view();
             let active = self.active_side();
             self.history_column_offset.remove(&active);
+            if self.expanded_pane == Some(active) {
+                self.expanded_pane = Some(id);
+                self.pane_bounds.clear();
+            }
             self.browser.focus(id);
             self.browser.active_pane_mut().request_saved_view();
             self.select_first_when_loaded=false;

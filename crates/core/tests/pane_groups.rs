@@ -218,3 +218,19 @@ fn different_ancestor_depths_do_not_produce_identical_tab_labels() {
     reversed.reverse();
     assert_eq!(tab_titles(&reversed), titles.into_iter().rev().collect::<Vec<_>>());
 }
+
+#[test]
+fn directional_focus_uses_the_shared_edge_in_uneven_layouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = Workspace::new(dir.path()).unwrap();
+    let left = w.active;
+    let right = w.split(left, Edge::Right, None).unwrap();
+    let lower = w.split(right, Edge::Bottom, None).unwrap();
+    w.set_ratio(&[true], 0.8);
+    let narrow = w.split(right, Edge::Left, None).unwrap();
+    w.set_ratio(&[true,false], 0.15);
+    assert_eq!(w.neighbour(left, Edge::Right), Some(narrow));
+    assert_eq!(w.neighbour(narrow, Edge::Right), Some(right));
+    assert_eq!(w.neighbour(lower, Edge::Top), Some(right));
+    assert_eq!(w.neighbour(right, Edge::Right), None);
+}

@@ -1196,6 +1196,33 @@ fn overlay_scroll() {
                 assert_eq!(ui.selection_volume(true,cx).as_deref(), Some("8 Б"));
             });
             assert!(rect("status-selection").size.width > px(0.));
+            send_key(win,cx,"shift-space");
+            assert_eq!(entity.read(cx).marked.len(),2);
+            assert!(entity.read(cx).sizes.known[&sub].is_none());
+            entity.update(cx, |ui,cx| ui.click_entry(ui.active_side(), &mixed, mixed.join("b"), Default::default(),cx));
+            send_key(win,cx,"shift-space");
+            assert!(entity.read(cx).status.contains("3 Б"));
+            entity.update(cx, |ui,cx| ui.click_entry(ui.active_side(), &mixed, sub.clone(), Default::default(),cx));
+            send_key(win,cx,"shift-space");
+            assert!(entity.read(cx).status.starts_with("Считаем размер папки"));
+            let first = entity.read(cx).active_side();
+            let (right, lower) = entity.update(cx, |ui,cx| {
+                let r = ui.browser.split(first, Edge::Right, None).unwrap();
+                let b = ui.browser.split(r, Edge::Bottom, None).unwrap();
+                ui.focus_group(first,cx);
+                (r,b)
+            });
+            draw(win,cx);
+            send_key(win,cx,"f11");
+            for (key, expected) in [("alt-d",right),("alt-s",lower),("alt-w",right),("alt-a",first),
+                ("alt-в",right),("alt-ы",lower),("alt-ц",right),("alt-ф",first),
+                ("alt-shift-right",right),("alt-shift-left",first),("tab",right),("shift-tab",first)] {
+                send_key(win,cx,key);
+                assert_eq!(entity.read(cx).active_side(),expected,"{key}");
+                assert_eq!(entity.read(cx).expanded_pane,Some(expected),"{key}");
+            }
+            send_key(win,cx,"f11");
+            assert!(entity.read(cx).expanded_pane.is_none());
         }).unwrap();
         cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
     });

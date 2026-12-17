@@ -246,9 +246,49 @@ impl Explorer {
             .map(|id| self.pane_path(id)).collect()
     }
 
+    pub(crate) fn measure_selection(&mut self, cx: &mut Context<Self>) {
+        if self.card_covers_list() { return; }
+        if self.marked.len() > 1 {
+            // Refresh completed totals, sharing pending walks with the list.
+            self.selection_volume(true, cx);
+            if let Some(sum) = &mut self.sizes.selection {
+                for path in &sum.folders {
+                    if !sum.pending.contains(path) { self.sizes.known.remove(path); }
+                }
+                sum.paths = Weak::new();
+            }
+            self.sizes.revision = self.sizes.revision.wrapping_add(1);
+            self.status = match self.selection_volume(true, cx) {
+                Some(_) if self.sizes.selection.as_ref().is_some_and(|s| !s.pending.is_empty()) => String::new(),
+                Some(size) => format!("Размер выделения · {size}"),
+                None => "Размер выделения недоступен".into(),
+            };
+        } else if let Some(path) = self.marked.first().or(self.selected.as_ref()).cloned() {
+            let info = if self.search.active {
+                self.search.hits.iter().find(|h| h.path == path).map(|h| (h.is_dir,h.size))
+            } else {
+                path.parent().and_then(|p| self.dirs.cache.get(p))
+                    .and_then(|listing| crate::keys::entry_at(listing,&path)).map(|e| (e.is_directory,e.size))
+            };
+            match info {
+                Some((true,_)) => { self.measure_folders(vec![path],cx); return; }
+                Some((false,n)) if n < 1024 => self.status = format!("Размер файла · {n} Б"),
+                Some((false,n)) => self.status = format!("Размер файла · {} ({n} Б)", filemanager_core::format::format_size(n)),
+                None => self.status = "Размер недоступен".into(),
+            }
+        } else { self.status = "Выберите файл или папку".into(); }
+        cx.notify();
+    }
+
     /// Measures paths explicitly, including network shares.
     pub(crate) fn measure_folders(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let paths: Vec<PathBuf> = paths.into_iter().filter(|path| !filemanager_core::archive::is_inside(path)).collect();
+        if paths.is_empty() {
+            self.status = "Размер папки внутри архива недоступен".into();
+            cx.notify();
+            return;
+        }
+        if let Some(sum) = &mut self.sizes.selection { sum.paths = Weak::new(); }
         for path in paths.iter().rev() { self.sizes.enqueue(path.clone(), true); }
         self.context_menu = None;
         self.status = if paths.len() == 1 { "Считаем размер папки…".into() } else { format!("Считаем размер папок: {}", paths.len()) };

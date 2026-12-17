@@ -502,15 +502,26 @@ impl Workspace {
         }
         let mut boxes = Vec::new(); rects(&self.root,[0.,0.,1.,1.],&mut boxes);
         let a = boxes.iter().find(|(group,_)| *group == id)?.1;
-        boxes.iter().filter(|(group,b)| *group != id && match edge {
-            Edge::Left => b[0]+b[2] <= a[0]+0.0001 && b[1] < a[1]+a[3] && b[1]+b[3] > a[1],
-            Edge::Right => b[0] >= a[0]+a[2]-0.0001 && b[1] < a[1]+a[3] && b[1]+b[3] > a[1],
-            Edge::Top => b[1]+b[3] <= a[1]+0.0001 && b[0] < a[0]+a[2] && b[0]+b[2] > a[0],
-            Edge::Bottom => b[1] >= a[1]+a[3]-0.0001 && b[0] < a[0]+a[2] && b[0]+b[2] > a[0],
-        }).min_by(|(_,b),(_,c)| {
-            let distance = |r: &[f32;4]| (r[0]+r[2]/2.-a[0]-a[2]/2.).powi(2)+(r[1]+r[3]/2.-a[1]-a[3]/2.).powi(2);
-            distance(b).total_cmp(&distance(c))
-        }).map(|(group,_)| *group)
+        // Only panes sharing the requested edge qualify. Prefer the longest
+        // shared segment, then the first pane in layout order on a tie.
+        let mut best = None;
+        let mut longest = 0.000001;
+        for (group,b) in boxes {
+            if group == id { continue; }
+            let (gap, axis) = match edge {
+                Edge::Left => (a[0] - (b[0]+b[2]), 1),
+                Edge::Right => (b[0] - (a[0]+a[2]), 1),
+                Edge::Top => (a[1] - (b[1]+b[3]), 0),
+                Edge::Bottom => (b[1] - (a[1]+a[3]), 0),
+            };
+            if gap.abs() > 0.000001 { continue; }
+            let overlap = (a[axis]+a[axis+2]).min(b[axis]+b[axis+2]) - a[axis].max(b[axis]);
+            if overlap > longest {
+                longest = overlap;
+                best = Some(group);
+            }
+        }
+        best
     }
     fn check(&self) {
         debug_assert!((1..=MAX_GROUPS).contains(&self.groups.len()));

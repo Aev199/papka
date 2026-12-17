@@ -3701,8 +3701,11 @@ impl Explorer {
             let (listing, _) = self.folder_view(self.browser.active, &folder)?;
             crate::keys::entry_at(&listing, &selected).map(|entry| {
                 let prefix = if compact || self.transfers.copying { "" } else { "Выбрано: " };
-                if entry.is_directory { format!("{prefix}{}", entry.name) }
-                else { format!("{prefix}{} · {}", entry.name, format_size(entry.size)) }
+                if entry.is_directory {
+                    let size = self.folder_size_label(&entry.path);
+                    if size.is_empty() { format!("{prefix}{}", entry.name) }
+                    else { format!("{prefix}{size} · {}", entry.name) }
+                } else { format!("{prefix}{} · {}", entry.name, format_size(entry.size)) }
             })
         }) };
         let filter_shown = !card && self.filter_open;
@@ -4679,7 +4682,7 @@ impl Explorer {
                         }).cloned().collect();
                         let n = folders.len();
                         list.child(Self::menu_item("m-measure", "fm/drive.svg",
-                            if n > 1 { format!("Посчитать размер ({n})") } else { "Посчитать размер".into() }, "", false, n > 0)
+                            if n > 1 { format!("Посчитать размер ({n})") } else { "Посчитать размер".into() }, "Shift+Пробел", false, n > 0)
                             .when(n > 0, |item| item.menu_action(menu, "m-measure", true, None, cx, move |this, _, _, cx| this.measure_folders(folders.clone(), cx))))
                     })
                     .child(Self::cascade_trigger(menu, CascadeKind::Labels, "m-labels", "fm/tag.svg",
@@ -5567,9 +5570,12 @@ impl Render for Explorer {
                     || modifiers.control || modifiers.alt || modifiers.platform {
                     return;
                 }
-                if event.keystroke.key == "space" && !modifiers.shift {
+                if event.keystroke.key == "space" {
                     // Toggle once per press, not once per OS repeat.
-                    if !event.is_held { this.toggle_quick_look(cx); }
+                    if !event.is_held {
+                        if modifiers.shift { this.measure_selection(cx); }
+                        else { this.toggle_quick_look(cx); }
+                    }
                     cx.stop_propagation();
                     return;
                 }
