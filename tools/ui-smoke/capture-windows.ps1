@@ -1068,27 +1068,43 @@ else:
         Send-Key '{ESC}'
         Send-Key '{F1}'
         Save-Window '58-shortcuts'
-        # RC5 showed the General page under the F1 title. Compare only the
-        # central body so different headers, footers and focus cannot mask it.
-        function Assert-HelpBodyChanged([string]$before, [string]$after) {
-            $a = [Drawing.Bitmap]::new((Join-Path $out "$before.png"))
-            $b = [Drawing.Bitmap]::new((Join-Path $out "$after.png"))
+        # RC5 showed the appearance palette under the F1 title. Its red
+        # and green swatches are absent from the monochrome shortcut list.
+        # Comparing raw RGB equality is unreliable while the backdrop fades.
+        function Test-HelpPalette([string]$name) {
+            $bitmap = [Drawing.Bitmap]::new((Join-Path $out "$name.png"))
             try {
-                $cx = [int]($a.Width / 2)
-                $cy = [int]($a.Height / 2)
-                $changed = 0
-                for ($y = $cy - 110; $y -lt $cy + 110; $y += 3) {
-                    for ($x = $cx - 180; $x -lt $cx + 180; $x += 3) {
-                        if ($a.GetPixel($x,$y).ToArgb() -ne $b.GetPixel($x,$y).ToArgb()) { $changed++ }
+                $cx = [int]($bitmap.Width / 2)
+                $cy = [int]($bitmap.Height / 2)
+                $red = 0
+                $green = 0
+                for ($y = $cy - 140; $y -lt $cy + 100; $y += 2) {
+                    for ($x = $cx; $x -lt $cx + 230; $x += 2) {
+                        $pixel = $bitmap.GetPixel($x,$y)
+                        if ($pixel.R - $pixel.G -gt 60 -and $pixel.R - $pixel.B -gt 40) { $red++ }
+                        if ($pixel.G - $pixel.R -gt 40 -and $pixel.G - $pixel.B -gt 25) { $green++ }
                     }
                 }
-                if ($changed -lt 80) { throw "Help body unchanged from $before to $after ($changed samples)" }
-            } finally { $a.Dispose(); $b.Dispose() }
+                return ($red -gt 40 -and $green -gt 40)
+            } finally { $bitmap.Dispose() }
         }
-        Assert-HelpBodyChanged '56-preferences' '58-shortcuts'
+        if (!(Test-HelpPalette '56-preferences')) { throw 'General appearance palette missing from test fixture' }
+        if (Test-HelpPalette '58-shortcuts') { throw 'General settings leaked into F1' }
         Send-Key '{END}'
         Save-Window '58b-shortcuts-end'
-        Assert-HelpBodyChanged '58-shortcuts' '58b-shortcuts-end'
+        $top = [Drawing.Bitmap]::new((Join-Path $out '58-shortcuts.png'))
+        $end = [Drawing.Bitmap]::new((Join-Path $out '58b-shortcuts-end.png'))
+        try {
+            $changed = 0
+            $cx = [int]($top.Width / 2)
+            $cy = [int]($top.Height / 2)
+            for ($y = $cy - 110; $y -lt $cy + 110; $y += 3) {
+                for ($x = $cx - 230; $x -lt $cx + 230; $x += 3) {
+                    if ([Math]::Abs([int]$top.GetPixel($x,$y).G - [int]$end.GetPixel($x,$y).G) -gt 45) { $changed++ }
+                }
+            }
+            if ($changed -lt 80) { throw "End did not scroll F1 ($changed samples)" }
+        } finally { $top.Dispose(); $end.Dispose() }
         Send-Key '{ESC}'
         $docDir = New-Item -ItemType Directory -Path (Join-Path $sample 'Markdown')
         $docName = Join-Path $docDir.FullName 'README.md'
