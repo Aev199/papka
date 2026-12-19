@@ -764,14 +764,16 @@ impl Explorer {
                 .child(div().flex_1().child("Цвет папок"))
                 .child(div().flex().gap_1p5().children(folder_swatches)));
             look = look.child(choices("tile-size", "Размер миниатюр", &crate::thumbs::SIZES, settings.tile_size, |s, i| s.tile_size = i, cx));
-            body = body.child(look)
-                .child(section("ФАЙЛЫ").child(check(3, cx)).child(check(4, cx)).child(check(5, cx))
-                    .child(self.version_rules_row(cx)).child(check(6, cx)).child(check(9, cx))
-                    .child(div().px_2().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
-                        .child("История хранится локально. При отключении новые изменения не записываются, прежние записи сохраняются.")));
+            if settings.page == 0 {
+                #[cfg(all(test, target_os = "linux"))]
+                let look = look.child(crate::layout_smoke::probe("settings-general-only"));
+                body = body.child(look)
+                    .child(section("ФАЙЛЫ").child(check(3, cx)).child(check(4, cx)).child(check(5, cx))
+                        .child(self.version_rules_row(cx)).child(check(6, cx)).child(check(9, cx))
+                        .child(div().px_2().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
+                            .child("История хранится локально. При отключении новые изменения не записываются, прежние записи сохраняются.")));
 
-            // Updates: daily checks and the channel.
-            {
+                // Updates: daily checks and the channel.
                 use filemanager_core::update::Channel;
                 let channel = settings.update_channel;
                 let chip = |id: &'static str, label: &'static str, chosen: bool| crate::view::choice_chip(id, label, chosen);
@@ -787,8 +789,7 @@ impl Explorer {
                         })))
                     .child(div().px_2().pb_1().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
                         .child("Если программе закрыт интернет, обновление берётся из файла Papka.exe, скачанного браузером в «Загрузки».")));
-            }
-            if settings.page == 1 {
+            } else if settings.page == 1 {
                 body = section("ГРУППЫ РАСШИРЕНИЙ")
                     .child(div().px_2().py_2().text_color(rgb(TEXT_MUTED))
                         .child("Задайте имя и расширения через запятую. Например, «Расчёты» и «p3d, p2dx, mgt». Очистите оба поля, чтобы удалить группу."))

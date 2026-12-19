@@ -413,7 +413,9 @@ impl Motion {
         if from == to { self.plate = previous; return; }
         let at = previous.as_ref().map_or(from as f32, |p| p.at);
         let distance = (to as f32 - at).abs();
-        if distance == 0. || distance > 3. { return; }
+        // Several adjacent keys can arrive between two paints. Dropping the
+        // slide here would snap the rail on the fourth key of every burst.
+        if distance == 0. || (distance > 3. && from.abs_diff(to) != 1) { return; }
         // Restarting smoothstep at zero speed on each repeat leaves the rail
         // many files behind. Keep the elapsed frame even if the next key
         // arrived just before paint. Isolated steps and reversals stay soft.
@@ -727,6 +729,21 @@ mod tests {
                 assert_eq!(last, to as f32);
             }
         }
+    }
+
+    #[test]
+    fn queued_neighbor_keys_keep_the_last_painted_position() {
+        let mut motion = Motion::default();
+        let folder = Path::new("/w");
+        let group = GroupId(1);
+        let now = Instant::now();
+        for from in 0..5 {
+            motion.plate_moved_at(group, folder, from, from + 1, now);
+        }
+        assert_eq!(motion.plate_at(group, folder), Some((0., 5)));
+        motion.sample_plate(now + Duration::from_millis(16));
+        let (at, target) = motion.plate_at(group, folder).unwrap();
+        assert!(at > 0. && at < 5. && target == 5);
     }
 
     #[test]

@@ -1068,6 +1068,27 @@ else:
         Send-Key '{ESC}'
         Send-Key '{F1}'
         Save-Window '58-shortcuts'
+        # RC5 showed the General page under the F1 title. Compare only the
+        # central body so different headers, footers and focus cannot mask it.
+        function Assert-HelpBodyChanged([string]$before, [string]$after) {
+            $a = [Drawing.Bitmap]::new((Join-Path $out "$before.png"))
+            $b = [Drawing.Bitmap]::new((Join-Path $out "$after.png"))
+            try {
+                $cx = [int]($a.Width / 2)
+                $cy = [int]($a.Height / 2)
+                $changed = 0
+                for ($y = $cy - 110; $y -lt $cy + 110; $y += 3) {
+                    for ($x = $cx - 180; $x -lt $cx + 180; $x += 3) {
+                        if ($a.GetPixel($x,$y).ToArgb() -ne $b.GetPixel($x,$y).ToArgb()) { $changed++ }
+                    }
+                }
+                if ($changed -lt 80) { throw "Help body unchanged from $before to $after ($changed samples)" }
+            } finally { $a.Dispose(); $b.Dispose() }
+        }
+        Assert-HelpBodyChanged '56-preferences' '58-shortcuts'
+        Send-Key '{END}'
+        Save-Window '58b-shortcuts-end'
+        Assert-HelpBodyChanged '58-shortcuts' '58b-shortcuts-end'
         Send-Key '{ESC}'
         $docDir = New-Item -ItemType Directory -Path (Join-Path $sample 'Markdown')
         $docName = Join-Path $docDir.FullName 'README.md'

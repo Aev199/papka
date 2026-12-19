@@ -38,6 +38,10 @@ pub(crate) fn button_probe(button: gpui::Stateful<gpui::Div>, id: &gpui::Element
     button
 }
 
+fn has_rect(key: &str) -> bool {
+    RECTS.with_borrow(|r| r.get(key).is_some_and(|rects| !rects.is_empty()))
+}
+
 fn rect(key: &str) -> Rect {
     RECTS.with_borrow(|r| *r.get(key).unwrap_or_else(|| panic!("missing {key}")).last().unwrap())
 }
@@ -566,6 +570,7 @@ fn check_search_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>) 
         assert_eq!(hits.offset(), original, "wheel reached search behind overlay");
     };
     send_key(win,cx,"f1");
+    assert!(!has_rect("settings-general-only"), "F1 appended general settings to shortcut help");
     let last = rect("shortcut-row");
     wheel(win,cx);
     let end = rect("shortcut-row");
@@ -595,6 +600,7 @@ fn check_search_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>) 
     send_key(win,cx,"ctrl-,");
     send_key(win,cx,"ctrl-shift-tab");
     send_key(win,cx,"end");
+    assert!(!has_rect("settings-general-only"), "shortcut tab appended general settings");
     let settings_end = rect("shortcut-row");
     send_key(win,cx,"ctrl-tab");
     let first = rect("setting-focus");

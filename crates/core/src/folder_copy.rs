@@ -13,7 +13,7 @@ use std::time::SystemTime;
 use tempfile::Builder;
 use walkdir::WalkDir;
 
-const MAX_ITEMS: usize = 100_000;
+pub(crate) const MAX_ITEMS: usize = 100_000;
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -21,6 +21,10 @@ fn invalid(message: &str) -> io::Error {
 
 /// Reject redirections, not ordinary data served by recognised storage filters.
 pub(crate) fn reject_link(path: &Path) -> io::Result<()> {
+    checked_metadata(path).map(|_| ())
+}
+
+pub(crate) fn checked_metadata(path: &Path) -> io::Result<Metadata> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
         return Err(invalid("Symbolic links are not supported in folder operations"));
@@ -30,7 +34,7 @@ pub(crate) fn reject_link(path: &Path) -> io::Result<()> {
     if !metadata.is_file() && !metadata.is_dir() {
         return Err(invalid("Unsupported file type in folder operation"));
     }
-    Ok(())
+    Ok(metadata)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,8 +69,7 @@ fn enumerate(source: &Path, control: &CopyControl) -> io::Result<Vec<Item>> {
     for entry in WalkDir::new(source).follow_links(false).into_iter() {
         control.check()?;
         let entry = entry.map_err(io::Error::other)?;
-        reject_link(entry.path())?;
-        let meta = fs::symlink_metadata(entry.path())?;
+        let meta = checked_metadata(entry.path())?;
         let relative = entry.path().strip_prefix(source)
             .map_err(|_| invalid("Folder path is outside source"))?
             .to_path_buf();

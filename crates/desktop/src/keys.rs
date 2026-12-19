@@ -810,7 +810,7 @@ impl Explorer {
         let Some(selected) = self.selected.clone() else { return };
         let Some(folder) = selected.parent().map(Path::to_path_buf) else { return };
         let Some((listing, indices)) = self.folder_view(self.browser.active, &folder) else { return };
-        if let Some(position) = position_of(&listing, &indices, &selected) {
+        if let Some(position) = position_of_hint(&listing, &indices, &selected, self.keyboard_row_hint) {
             // In tiles the list's items are rows of them.
             let side = self.browser.active;
             let item = if self.thumbs_view(side) { position / self.thumb_columns.get(&side).copied().unwrap_or(1).max(1) } else { position };
@@ -873,9 +873,12 @@ impl Explorer {
         if indices.is_empty() {
             return;
         }
+        // Keep this hint independent of animation clocks and view mode.
+        let hint = self.keyboard_row_hint;
         let current = self.selected.as_ref()
-            .and_then(|selected| position_of(&listing, &indices, selected));
+            .and_then(|selected| position_of_hint(&listing, &indices, selected, hint));
         let position = row_target(current, indices.len() - 1, delta, edge);
+        self.keyboard_row_hint = Some(position);
         let path = listing.entries[indices[position]].path.clone();
         // Keyboard steps use the same selection glide in rows and tiles.
         let animate=self.marked.len()<=1 && self.renaming.is_none() && !self.file_drag && self.marquee.is_none();
@@ -1844,8 +1847,44 @@ pub(crate) fn entry_at<'a>(listing: &'a browser::Listing, path: &Path) -> Option
 
 /// Where `path` stands among `indices` of `listing`.
 pub(crate) fn position_of(listing: &browser::Listing, indices: &[usize], path: &Path) -> Option<usize> {
+    position_of_hint(listing, indices, path, None)
+}
+
+/// Resolve a path with an optional displayed-row hint. The hint is always
+/// checked against the current indices and entry name before it is accepted.
+/// This makes keyboard auto-repeat constant time in the common case while
+/// retaining the full lookup when the view changed since the last key.
+fn position_of_hint(listing: &browser::Listing, indices: &[usize], path: &Path, hint: Option<usize>) -> Option<usize> {
     let name = listing_name(path)?;
+    if let Some(position) = hint.filter(|&position| position < indices.len()) {
+        let row = indices[position];
+        if listing.entries.get(row).is_some_and(|entry| is_entry(entry, &name)) {
+            return Some(position);
+        }
+    }
     indices.iter().position(|&i| is_entry(&listing.entries[i], &name))
+}
+
+#[cfg(test)]
+mod position_hint_tests {
+    use super::*;
+
+    fn entry(name: &str) -> browser::Entry {
+        browser::Entry {
+            path: PathBuf::from("/items").join(name), name: name.to_owned(),
+            is_directory: false, is_symlink: false, origin: None, hidden: false,
+            size: 0, modified: None,
+        }
+    }
+
+    #[test]
+    fn position_hint_is_verified_and_stale_hints_fall_back_to_lookup() {
+        let listing = browser::Listing { entries: vec![entry("a"), entry("b"), entry("c")], truncated: false };
+        let order = [2, 0, 1];
+        assert_eq!(position_of_hint(&listing, &order, Path::new("/items/c"), Some(0)), Some(0));
+        assert_eq!(position_of_hint(&listing, &order, Path::new("/items/a"), Some(0)), Some(1));
+        assert_eq!(position_of_hint(&listing, &order, Path::new("/items/missing"), Some(0)), None);
+    }
 }
 
 /// Plain navigation and range selection must land on the same row.

@@ -40,13 +40,19 @@ pub struct TransferProgress {
     /// Both byte counts refer to the current file or directory.
     pub item_bytes: u64,
     pub item_total: u64,
+    /// Bytes copied across the whole batch and the batch's known byte total.
+    pub batch_bytes: u64,
+    pub batch_total_bytes: u64,
 }
 
 impl TransferProgress {
-    /// How much of the batch is done, 0..=1: finished items plus the bytes
-    /// of the current one. None before the batch starts.
+    /// How much of the batch is done, 0..=1. Byte progress is used whenever
+    /// the copy backend has supplied a batch size; otherwise use item counts.
     pub fn fraction(&self) -> Option<f64> {
         if self.total == 0 { return None; }
+        if self.batch_total_bytes > 0 {
+            return Some((self.batch_bytes as f64 / self.batch_total_bytes as f64).min(1.0));
+        }
         let total = self.item_total;
         let current = if total == 0 { 0.0 } else {
             (self.item_bytes as f64 / total as f64).min(1.0)
@@ -66,6 +72,8 @@ pub struct CopyControl {
     total_bytes: AtomicU64,
     /// `copied_bytes` when the current item began.
     item_start: AtomicU64,
+    batch_start: AtomicU64,
+    batch_total_bytes: AtomicU64,
     phase: AtomicU8,
     progress: Mutex<TransferProgress>,
 }
@@ -76,6 +84,11 @@ impl CopyControl {
         let mut snapshot = progress.clone();
         snapshot.item_total = self.total_bytes();
         snapshot.item_bytes = self.bytes_copied().saturating_sub(self.item_start.load(Ordering::Relaxed));
+        snapshot.batch_bytes = self.bytes_copied().saturating_sub(self.batch_start.load(Ordering::Relaxed));
+        snapshot.batch_total_bytes = self.batch_total_bytes.load(Ordering::Relaxed);
+        if snapshot.batch_total_bytes == 0 && snapshot.total == 1 {
+            snapshot.batch_total_bytes = snapshot.item_total;
+        }
         snapshot
     }
     /// One logical extraction job, with byte progress across its entries.
@@ -86,9 +99,15 @@ impl CopyControl {
     }
     fn begin_batch(&self, total: usize) {
         let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        self.item_start.store(self.bytes_copied(), Ordering::Relaxed);
+        let start = self.bytes_copied();
+        self.item_start.store(start, Ordering::Relaxed);
+        self.batch_start.store(start, Ordering::Relaxed);
+        self.batch_total_bytes.store(0, Ordering::Relaxed);
         self.set_total_bytes(0);
         *progress = TransferProgress { total, ..Default::default() };
+    }
+    fn set_batch_total_bytes(&self, bytes: u64) {
+        self.batch_total_bytes.store(bytes, Ordering::Relaxed);
     }
     fn begin_item(&self, plan: &Plan) {
         let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
@@ -257,6 +276,7 @@ impl OperationQueue {
     ) -> Vec<(Plan, io::Result<Receipt>)> {
         let mut results = Vec::new();
         control.begin_batch(self.pending.len());
+        if let Some(total) = batch_size(&self.pending, control) { control.set_batch_total_bytes(total); }
         // Fail closed if another Filemanager process owns the executor lock.
         // Hold the lock for the entire batch, not one file at a time.
         let _executor_lock = match journal.lock_batch(self.pending.iter()) {
@@ -298,6 +318,7 @@ impl OperationQueue {
     ) -> Vec<(Plan, io::Result<Receipt>)> {
         let mut results = Vec::new();
         control.begin_batch(self.pending.len());
+        if let Some(total) = batch_size(&self.pending, control) { control.set_batch_total_bytes(total); }
         while let Some(plan) = self.pending.pop_front() {
             control.begin_item(&plan);
             // Never re-prepare a changed source. Cancellation also rejects
@@ -308,6 +329,31 @@ impl OperationQueue {
         }
         results
     }
+}
+
+/// Preflight a byte total across every queued source so the UI can show
+/// whole-batch progress from the first item. Unknown or redirected entries
+/// leave the total unset; the live per-item totals remain available.
+fn batch_size(plans: &VecDeque<Plan>, control: &CopyControl) -> Option<u64> {
+    use crate::folder_copy::{MAX_ITEMS, checked_metadata};
+    if plans.len() < 2 || plans.iter().any(|plan| plan.action != Action::Copy) { return None; }
+    let mut total = 0u64;
+    for plan in plans {
+        control.check().ok()?;
+        let metadata = checked_metadata(&plan.source).ok()?;
+        if metadata.is_file() {
+            total = total.checked_add(metadata.len())?;
+            continue;
+        }
+        let entries = walkdir::WalkDir::new(&plan.source).follow_links(false).follow_root_links(false);
+        for (index, entry) in entries.into_iter().enumerate() {
+            control.check().ok()?;
+            if index >= MAX_ITEMS { return None; }
+            let metadata = checked_metadata(entry.ok()?.path()).ok()?;
+            if metadata.is_file() { total = total.checked_add(metadata.len())?; }
+        }
+    }
+    Some(total)
 }
 
 fn occupied(path: &Path) -> io::Result<bool> {
@@ -1229,10 +1275,11 @@ mod tests {
     }
 
     #[test]
-    fn third_folder_shows_only_its_own_bytes_but_batch_percentage() {
+    fn batch_byte_progress_includes_completed_and_current_items() {
         let control = CopyControl::default();
         const MIB: u64 = 1 << 20;
         control.begin_batch(13);
+        control.set_batch_total_bytes(5288 * MIB);
         for size in [2400, 2300] {
             control.set_total_bytes(size * MIB);
             control.add_copied_bytes(size * MIB);
@@ -1245,12 +1292,33 @@ mod tests {
         let third = control.progress();
         assert_eq!((third.processed, third.total), (2, 13));
         assert_eq!((third.item_bytes, third.item_total), (441 * MIB, 588 * MIB));
-        assert_eq!(third.fraction(), Some(2.75 / 13.));
+        assert_eq!(third.batch_bytes, 5141 * MIB);
+        assert_eq!(third.batch_total_bytes, 5288 * MIB);
+        assert_eq!(third.fraction(), Some(5141. / 5288.));
         assert_eq!(control.bytes_copied(), 5141 * MIB);
         control.begin_archive(Path::new("next.zip"), 100);
         control.add_copied_bytes(10);
         assert_eq!(control.progress().item_bytes, 10);
         assert_eq!(control.fraction(), Some(0.1));
+    }
+
+    #[test]
+    fn mixed_file_and_folder_batch_has_one_cumulative_byte_total() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("folder");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("inside"), b"12345").unwrap();
+        let file = temp.path().join("single");
+        fs::write(&file, b"123").unwrap();
+        let mut queue = OperationQueue::default();
+        queue.submit(Plan::prepare(Action::Copy, &file, Some(&temp.path().join("copy-single"))).unwrap());
+        queue.submit(Plan::prepare(Action::Copy, &dir, Some(&temp.path().join("copy-folder"))).unwrap());
+        let control = CopyControl::default();
+        assert!(queue.run_all_with_control(&control).iter().all(|(_, result)| result.is_ok()));
+        let progress = control.progress();
+        assert_eq!(progress.batch_bytes, 8);
+        assert_eq!(progress.batch_total_bytes, 8);
+        assert_eq!(progress.fraction(), Some(1.0));
     }
 
     #[test]

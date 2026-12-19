@@ -49,13 +49,24 @@ const LIST_RIGHT: f32 = 20.;
 /// date cannot fit, move the metadata as a unit just past the viewport.
 /// The existing horizontal scroll still reaches every column and divider.
 #[derive(Clone, Copy)]
-struct ModifiedColumn { inset: f32, compact: bool, hidden: bool }
+struct ModifiedColumn { inset: f32, kind_inset: f32, size_inset: f32, compact: bool, hidden: bool }
 
 fn modified_column(pane: f32, widths: [f32;4]) -> ModifiedColumn {
     let room = (pane - LIST_LEFT - widths[0] - LIST_GAP).max(0.);
     let hidden = room < 56.;
+    // Keep the next metadata column whole at the initial scroll position.
+    // The spacer is part of the scrollable table, so horizontal scrolling
+    // still reveals each column at its saved width.
+    let date_width = widths[1];
+    let after_date = (room - date_width - LIST_GAP).max(0.);
+    let kind_inset = if room >= date_width + LIST_GAP && after_date < widths[2] { after_date } else { 0. };
+    let after_kind = (room - date_width - widths[2] - kind_inset - LIST_GAP * 2.).max(0.);
+    let size_inset = if room >= date_width + widths[2] + kind_inset + LIST_GAP * 2.
+        && after_kind < widths[3] { after_kind } else { 0. };
     ModifiedColumn {
         inset: if hidden { room } else { 0. },
+        kind_inset,
+        size_inset,
         compact: widths[1] < 112. || (!hidden && room < 112.),
         hidden,
     }
@@ -395,6 +406,25 @@ mod status_tests {
                 assert_eq!(date.hidden, spare < 56);
                 assert_eq!(date.compact, (56..112).contains(&spare));
                 assert_eq!(date.inset, if date.hidden {spare.max(0) as f32} else {0.});
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_tables_leave_partial_rightmost_metadata_columns_offscreen() {
+        let widths = [180., 140., 110., 90.];
+        let pane_start = super::LIST_LEFT + widths[0] + super::LIST_GAP;
+        for room in [150., 200., 260., 340., 450.] {
+            let columns = super::modified_column(pane_start + room, widths);
+            let kind_start = widths[1] + super::LIST_GAP + columns.kind_inset;
+            let size_start = kind_start + widths[2] + super::LIST_GAP + columns.size_inset;
+            if room >= widths[1] + super::LIST_GAP && room - widths[1] - super::LIST_GAP < widths[2] {
+                assert!(kind_start >= room, "partial kind column at {room}px");
+            }
+            if room >= widths[1] + widths[2] + columns.kind_inset + super::LIST_GAP * 2.
+                && room - widths[1] - widths[2] - columns.kind_inset - super::LIST_GAP * 2. < widths[3]
+            {
+                assert!(size_start >= room, "partial size column at {room}px");
             }
         }
     }
@@ -2257,8 +2287,9 @@ impl Explorer {
             // the pane scrolls sideways, header and rows together.
             let widths = self.list_widths_for(side);
             let scroll = self.list_scroll_handles.entry(side).or_default().clone();
-            let inset = modified_column(pane_width, widths).inset;
-            let table_width = px(LIST_LEFT + crate::layout::list_dividers(&widths)[3] + LIST_GAP * 4. + LIST_RIGHT + inset);
+            let columns = modified_column(pane_width, widths);
+            let table_width = px(LIST_LEFT + crate::layout::list_dividers(&widths)[3] + LIST_GAP * 4. + LIST_RIGHT + columns.inset
+                + columns.kind_inset + columns.size_inset);
             let track = horizontal_track(table_width, pane_width);
             let table = div().w(table_width).min_w_full().h_full().flex().flex_col()
                 .child(self.list_header(side, cx));
@@ -2383,7 +2414,9 @@ impl Explorer {
         // fits it to its contents.
         let grips = (0..4).map(|index| {
             let x = LIST_LEFT + dividers[index] + LIST_GAP * index as f32 + LIST_GAP / 2.
-                + if index==0 {0.} else {modified.inset};
+                + if index==0 {0.} else {modified.inset}
+                + if index>=2 {modified.kind_inset} else {0.}
+                + if index>=3 {modified.size_inset} else {0.};
             div().id(("list-resize", index)).absolute().top_0().bottom_0().left(px(x - grip)).w(px(grip * 2.))
                 .cursor_col_resize().flex().items_center().justify_center()
                 .child(div().w(px(1.)).h(px(12.)).bg(rgb(BORDER)))
@@ -2406,8 +2439,8 @@ impl Explorer {
             .child(cell(1, header("sort-modified", if modified.compact {"Дата"} else {"Изменён"}, SortKey::Modified, cx)
                 .ml(px(modified.inset)).when(modified.compact, |title| title.px_1()
                     .tooltip(|window,cx|Tooltip::new("Изменён · сортировка по дате и времени").build(window,cx)))))
-            .child(cell(2, header("sort-kind", "Тип", SortKey::Kind, cx)))
-            .child(cell(3, header("sort-size", "Размер", SortKey::Size, cx).justify_end()))
+            .child(cell(2, header("sort-kind", "Тип", SortKey::Kind, cx).ml(px(modified.kind_inset))))
+            .child(cell(3, header("sort-size", "Размер", SortKey::Size, cx).ml(px(modified.size_inset)).justify_end()))
             .children(grips)
     }
 
@@ -3099,9 +3132,9 @@ impl Explorer {
                     .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(metadata_text))
                     .when_some(entry.modified.filter(|_|date.compact),|cell,time|cell.tooltip(hint(time)))
                     .child(text))
-                .child(div().w(px(widths[2])).flex_none().px_2().truncate().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(metadata_text))
+                .child(div().w(px(widths[2])).flex_none().ml(px(date.kind_inset)).px_2().truncate().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(metadata_text))
                     .child(kind_label(entry)))
-                .child(div().w(px(widths[3])).flex_none().px_2().flex().justify_end().text_size(px(ui::SECONDARY_TEXT))
+                .child(div().w(px(widths[3])).flex_none().ml(px(date.size_inset)).px_2().flex().justify_end().text_size(px(ui::SECONDARY_TEXT))
                     .text_color(rgb(metadata_text))
                     .child(div().min_w_0().truncate()
                         .child(if is_dir { self.folder_size_label(&entry.path) } else { format_size(entry.size) })));

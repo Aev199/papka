@@ -55,7 +55,8 @@ impl PdfView {
     }
     fn range(&self) -> Option<std::ops::RangeInclusive<usize>> {
         let a = self.anchor?;
-        Some(a.min(self.head)..=a.max(self.head))
+        let end = a.max(self.head);
+        (end < self.page.as_ref()?.glyphs.len()).then_some(a.min(self.head)..=end)
     }
     pub fn selected(&self) -> Option<String> {
         let page = self.page.as_ref()?;
@@ -172,4 +173,24 @@ fn zoom_and_pan_share_the_selection_transform() {
     assert_eq!(view.selected().as_deref(), Some("Я А"));
     view.reset_page();
     assert!(view.expanded && view.selected().is_none());
+}
+
+#[test]
+fn stale_selection_does_not_index_a_replacement_page() {
+    let view = PdfView {
+        page: Some(Arc::new(Page {
+            aspect: 1.,
+            text: "x".into(),
+            glyphs: vec![Glyph {
+                rect: [0., 0., 1., 1.],
+                start: 0,
+                end: 1,
+            }],
+        })),
+        anchor: Some(4),
+        head: 6,
+        ..Default::default()
+    };
+    assert!(view.range().is_none());
+    assert!(view.selected().is_none());
 }

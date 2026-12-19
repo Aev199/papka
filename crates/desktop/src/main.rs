@@ -408,6 +408,7 @@ struct Explorer {
     settings: Option<interface::Settings>,
     browser: Workspace,
     selected: Option<PathBuf>,
+    keyboard_row_hint: Option<usize>,
     // Inspector data is loaded off the UI thread, never during Render.
     inspector: inspector::InspectorState,
     document_preview: Option<filemanager_core::preview_host::PreviewProcess>,
@@ -756,6 +757,7 @@ impl Explorer {
             interface_focus_pending:false,marquee:None,palette:None,settings:None,
             browser,
             selected: None,
+            keyboard_row_hint: None,
             inspector: Default::default(),
             document_preview: None,
             preview_launch_busy: false,
@@ -1666,7 +1668,7 @@ impl Explorer {
                         TransferPhase::Copying=>String::new(),
                     }};
                     job.live.processed=detail.processed;job.live.total=detail.total;
-                    job.live.bytes=detail.item_bytes;job.live.total_bytes=detail.item_total;
+                    job.live.bytes=detail.batch_bytes;job.live.total_bytes=detail.batch_total_bytes;
                     job.live.current=detail.source;
                     job.live.left=(fraction>0.02 && active.as_secs()>=3 && !progress.is_paused())
                         .then(||remaining(active.as_secs_f64()*(1.-fraction)/fraction));
@@ -1714,8 +1716,8 @@ impl Explorer {
                         live.phase = phase;
                         live.processed = detail.processed;
                         live.total = detail.total;
-                        live.bytes = detail.item_bytes;
-                        live.total_bytes = detail.item_total;
+                        live.bytes = detail.batch_bytes;
+                        live.total_bytes = detail.batch_total_bytes;
                         live.left = left;
                         live.current = detail.source.clone();
                     }
