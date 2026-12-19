@@ -90,7 +90,7 @@ function Assert-Disk([int]$copies) {
 }
 function Assert-Both([string]$case) {
     # Cancel need not activate the drag origin. Pick the left pane explicitly.
-    Send-Key '%+{LEFT}'
+    Send-Key '^+{LEFT}'
     Assert-ExactPaths $sourceFiles[0..2] "$case left"
     Send-Key '{TAB}'
     Assert-ExactPaths $rightGroup "$case right"
@@ -168,7 +168,7 @@ Assert-Disk 3
 Write-Host 'Selection: right-button copy preserved all sources and copied exactly three verified files'
 
 # Right-click an unmarked source; it must become the only clipboard path.
-Send-Key '%+{RIGHT}'
+Send-Key '^+{RIGHT}'
 Click-At 310 238 8
 Assert-MenuDepth 1
 Send-Key '{ESC}'

@@ -959,7 +959,7 @@ else:
     if ($restored.Count -ne 2 -or (Compare-Object $left $restored)) { throw 'Returning to the source pane lost its marked paths' }
     Send-Key '{TAB}'
     Send-Key '^%s'
-    Send-Key '%+{LEFT}'
+    Send-Key '^+{LEFT}'
     Send-Key '^%s'
     Save-Frame '03-four' 4
     # Explicit close is the only pane removal command. A plain split from
