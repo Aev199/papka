@@ -48,6 +48,7 @@ jobs:
 
       # The build number becomes the version the app compares when updating.
       - name: Stamp version
+        id: stamp
         env:
           STABLE_VERSION: ${{ inputs.stable_version || '' }}
           CHANNEL: ${{ inputs.channel || 'beta' }}
@@ -55,11 +56,17 @@ jobs:
           $commit = "${{ github.sha }}".Substring(0, 7)
           $version = "0.1.${{ github.run_number }}"
           if ("${{ github.event_name }}" -eq "push") {
-            $requested = @(Get-Content ".github/beta-release-request.txt" -Encoding UTF8 |
+            $request = Get-Content ".github/beta-release-request.txt" -Encoding UTF8
+            $publish = @($request | Where-Object { $_ -match '^publish=' })
+            if ($publish.Count -ne 1 -or $publish[0] -cnotmatch '^publish=(true|false)$') {
+              throw 'Specify exactly one publish=true or publish=false in the build request'
+            }
+            $publish[0] >> $env:GITHUB_OUTPUT
+            $requested = @($request |
               Where-Object { $_ -match '^version=0\.1\.[0-9]+$' } |
               ForEach-Object { $_.Substring(8) })
-            if ($requested.Count -gt 1) { throw "Ambiguous requested version" }
-            if ($requested.Count -eq 1) { $version = $requested[0] }
+            if ($requested.Count -ne 1) { throw "Missing or ambiguous requested version" }
+            $version = $requested[0]
           }
           if ($env:CHANNEL -eq 'stable') {
             if ($env:STABLE_VERSION -cnotmatch '^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$') {
@@ -228,7 +235,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Upload ZIP
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event_name == 'workflow_dispatch' || steps.stamp.outputs.publish == 'false' }}
         uses: actions/upload-artifact@v4
         with:
           name: Papka-Windows-x64
@@ -240,7 +247,7 @@ jobs:
       # version, SHA-256 and change list. A re-run of the same build number
       # does not publish twice.
       - name: Publish release for in-app updates
-        if: ${{ github.event_name == 'push' || inputs.publish }}
+        if: ${{ (github.event_name == 'push' && steps.stamp.outputs.publish == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
         env:
           GH_TOKEN: ${{ github.token }}
           CHANNEL: ${{ inputs.channel || 'beta' }}
