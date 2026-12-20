@@ -2006,6 +2006,9 @@ mod tests {
         let mut zone = DropZone::default();
         zone.add(&blocked).unwrap();
         zone.add(&copied).unwrap();
+        // DropZone stores canonical source names (verbatim paths on Windows).
+        let blocked = fs::canonicalize(blocked).unwrap();
+        let copied = fs::canonicalize(copied).unwrap();
         let results = zone.copy_to(&target);
 
         assert_eq!(results.len(), 2);
