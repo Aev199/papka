@@ -11,6 +11,10 @@ on:
         type: choice
         options: [beta, stable]
         default: beta
+      stable_version:
+        description: "Только для stable — номер принятой версии, например 0.2.0"
+        type: string
+        default: ""
       publish:
         description: "Опубликовать выпуск (обновление придёт в Papka)"
         type: boolean
@@ -44,6 +48,9 @@ jobs:
 
       # The build number becomes the version the app compares when updating.
       - name: Stamp version
+        env:
+          STABLE_VERSION: ${{ inputs.stable_version || '' }}
+          CHANNEL: ${{ inputs.channel || 'beta' }}
         run: |
           $commit = "${{ github.sha }}".Substring(0, 7)
           $version = "0.1.${{ github.run_number }}"
@@ -53,6 +60,22 @@ jobs:
               ForEach-Object { $_.Substring(8) })
             if ($requested.Count -gt 1) { throw "Ambiguous requested version" }
             if ($requested.Count -eq 1) { $version = $requested[0] }
+          }
+          if ($env:CHANNEL -eq 'stable') {
+            if ($env:STABLE_VERSION -cnotmatch '^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$') {
+              throw 'Provide an explicit three-part stable version'
+            }
+            $version = $env:STABLE_VERSION
+            foreach ($part in $version.Split('.')) {
+              if ([int]$part -gt 65535) { throw 'Version exceeds Windows file version range' }
+            }
+            foreach ($tag in (git tag --list 'v*')) {
+              if ($tag -match '^v[0-9]+\.[0-9]+\.[0-9]+$' -and [version]$tag.Substring(1) -ge [version]$version) {
+                throw "Stable version must exceed existing tag $tag"
+              }
+            }
+          } elseif ($env:STABLE_VERSION) {
+            throw 'stable_version is only valid for the stable channel'
           }
           "PAPKA_VERSION=$version" >> $env:GITHUB_ENV
           "PAPKA_COMMIT=$commit" >> $env:GITHUB_ENV
@@ -105,15 +128,16 @@ jobs:
           Compress-Archive -Path "dist/Papka.exe", "dist/SHA256.txt" -DestinationPath "Papka-win64.zip" -Force
 
       - name: Verify release executable in one, two and four panes
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || inputs.channel == 'stable'
         run: ./tools/ui-smoke/capture-windows.ps1 ./dist/Papka.exe -ProfileDirectory Papka
       - name: Upload verified release layouts
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || inputs.channel == 'stable'
         uses: actions/upload-artifact@v4
         with:
           name: Papka-release-layouts
           path: ui-captures/*.png
           retention-days: 3
+          if-no-files-found: error
 
       # Runs only on manually dispatched CI, not on every commit.
       # Some hosted runners do not expose a visible desktop; do not fail

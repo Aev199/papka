@@ -1993,6 +1993,43 @@ mod tests {
     }
 
     #[test]
+    fn drop_zone_partial_copy_failure_preserves_sources_and_successful_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let blocked = tmp.path().join("blocked.txt");
+        let copied = tmp.path().join("copied.txt");
+        fs::write(&blocked, b"source blocked").unwrap();
+        fs::write(&copied, b"copy me").unwrap();
+        fs::write(target.join("blocked.txt"), b"keep existing").unwrap();
+
+        let mut zone = DropZone::default();
+        zone.add(&blocked).unwrap();
+        zone.add(&copied).unwrap();
+        let results = zone.copy_to(&target);
+
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().find(|(path, _)| path == &blocked).unwrap().1.is_err());
+        assert!(results.iter().find(|(path, _)| path == &copied).unwrap().1.is_ok());
+        assert_eq!(fs::read(target.join("blocked.txt")).unwrap(), b"keep existing");
+        assert_eq!(fs::read(target.join("copied.txt")).unwrap(), b"copy me");
+        assert_eq!(zone.items(), std::slice::from_ref(&blocked));
+        assert_eq!(fs::read(&blocked).unwrap(), b"source blocked");
+        assert_eq!(fs::read(&copied).unwrap(), b"copy me");
+
+        // Resolve the conflict without overwriting the existing destination.
+        fs::rename(target.join("blocked.txt"), target.join("kept.txt")).unwrap();
+        let retry = zone.copy_to(&target);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].0, blocked);
+        assert!(retry[0].1.is_ok());
+        assert!(zone.items().is_empty());
+        assert_eq!(fs::read(target.join("blocked.txt")).unwrap(), b"source blocked");
+        assert_eq!(fs::read(target.join("kept.txt")).unwrap(), b"keep existing");
+        assert_eq!(fs::read(target.join("copied.txt")).unwrap(), b"copy me");
+    }
+
+    #[test]
     fn permanent_delete_removes_files_and_folders_without_undo() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("report.docx");

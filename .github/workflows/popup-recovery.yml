@@ -7,6 +7,7 @@ on:
       - '.github/workflows/popup-recovery.yml'
       - 'crates/desktop/src/**'
       - 'crates/core/src/**'
+      - 'crates/core/tests/**'
   workflow_dispatch:
 
 permissions:
@@ -34,6 +35,21 @@ jobs:
         run: cargo check --workspace --all-targets
       - name: Run all workspace tests
         run: cargo test --workspace --all-targets
+      - name: Check Windows cross-volume handling on disposable paths
+        run: |
+          $tempRoot = [IO.Path]::GetPathRoot([IO.Path]::GetTempPath())
+          $other = @($env:RUNNER_TEMP, $env:LOCALAPPDATA, $env:GITHUB_WORKSPACE) |
+            Where-Object { $_ -and [IO.Path]::GetPathRoot($_) -ne $tempRoot -and (Test-Path -LiteralPath $_ -PathType Container) } |
+            Select-Object -First 1
+          if (!$other) {
+            Write-Warning "No second runner volume. Cross-drive verification is still pending."
+          } else {
+            $env:PAPKA_TEST_OTHER_VOLUME = $other
+            cargo test --locked -p filemanager-core --lib operations::tests::cross_drive_file_requires_verified_transfer -- --exact --ignored
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo test --locked -p filemanager-core --lib separate_volumes_keep_source_on_late_cancel_and_checkpoint_error -- --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Test standalone motion, layout and colour policies
         run: |
           rustc --edition=2024 --test tools/motion-policy-harness.rs -o target/ui-column-reveal-tests.exe
