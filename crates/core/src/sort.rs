@@ -75,43 +75,38 @@ pub fn sorted_indices_with(entries: &[Entry], spec: SortSpec, size: &dyn Fn(&Ent
 
 /// Case-insensitive comparison that orders digit runs by numeric value.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut ai = a.chars().peekable();
-    let mut bi = b.chars().peekable();
-    loop {
-        match (ai.peek().copied(), bi.peek().copied()) {
-            (None, None) => return a.cmp(b),
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
-                let da = take_digits(&mut ai);
-                let db = take_digits(&mut bi);
-                let ta = da.trim_start_matches('0');
-                let tb = db.trim_start_matches('0');
-                let ordering = ta.len().cmp(&tb.len())
-                    .then_with(|| ta.cmp(tb))
-                    .then_with(|| da.len().cmp(&db.len()));
-                if ordering != Ordering::Equal {
-                    return ordering;
-                }
-            }
-            (Some(ca), Some(cb)) => {
+    let (mut left, mut right) = (a, b);
+    while !left.is_empty() && !right.is_empty() {
+        let (ca, cb) = (left.as_bytes()[0], right.as_bytes()[0]);
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            // Compare borrowed runs. No allocation or integer overflow even
+            // for long identifiers with many leading zeroes.
+            let da = digit_run(&mut left);
+            let db = digit_run(&mut right);
+            let ta = da.trim_start_matches('0');
+            let tb = db.trim_start_matches('0');
+            let ordering = ta.len().cmp(&tb.len())
+                .then_with(|| ta.cmp(tb))
+                .then_with(|| da.len().cmp(&db.len()));
+            if ordering != Ordering::Equal { return ordering; }
+        } else {
+            let ca = left.chars().next().unwrap();
+            let cb = right.chars().next().unwrap();
+            if ca != cb {
                 let ordering = ca.to_lowercase().cmp(cb.to_lowercase());
-                if ordering != Ordering::Equal {
-                    return ordering;
-                }
-                ai.next();
-                bi.next();
+                if ordering != Ordering::Equal { return ordering; }
             }
+            left = &left[ca.len_utf8()..];
+            right = &right[cb.len_utf8()..];
         }
     }
+    left.len().cmp(&right.len()).then_with(|| a.cmp(b))
 }
 
-fn take_digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
-    let mut digits = String::new();
-    while let Some(c) = chars.peek().copied().filter(char::is_ascii_digit) {
-        digits.push(c);
-        chars.next();
-    }
+fn digit_run<'a>(rest: &mut &'a str) -> &'a str {
+    let n = rest.as_bytes().iter().take_while(|c| c.is_ascii_digit()).count();
+    let (digits, tail) = rest.split_at(n);
+    *rest = tail;
     digits
 }
 
@@ -138,6 +133,17 @@ mod tests {
         let mut names = vec!["file10", "File2", "file1", "file02", "apple", "Банан", "абрикос"];
         names.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(names, ["apple", "file1", "File2", "file02", "file10", "абрикос", "Банан"]);
+    }
+
+    #[test]
+    fn numeric_runs_keep_unicode_and_leading_zero_order() {
+        for (a, b) in [("РД-2.9", "рд-2.10"), ("Ф0", "Ф00"), ("01a", "001a"),
+                       ("A9", "a10"), ("abc", "abc0"), ("💾2", "💾10"),
+                       ("99999999999999999999999", "100000000000000000000000")] {
+            assert_eq!(natural_cmp(a, b), Ordering::Less, "{a} / {b}");
+            assert_eq!(natural_cmp(b, a), Ordering::Greater);
+        }
+        assert_eq!(natural_cmp("А1", "а1"), "А1".cmp("а1"));
     }
 
     #[test]
