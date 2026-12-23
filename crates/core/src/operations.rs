@@ -187,6 +187,7 @@ pub struct Plan {
     stamp: SourceStamp,
     replacement: Option<crate::replacement::Guard>,
     new_file_data: Option<Arc<[u8]>>,
+    merge_target: Option<crate::browser::EntryOrigin>,
 }
 
 /// Best-effort protection against a file being replaced or edited after
@@ -218,6 +219,7 @@ pub struct Receipt {
     pub size: u64,
     /// Metadata of the published target; checked again before undo.
     completed_stamp: Option<SourceStamp>,
+    merged_directory: bool,
     created_snapshot: Option<crate::undo_snapshot::Snapshot>,
     recycled: Option<crate::recycle_bin::RecycleToken>,
     cross_move: Option<Arc<crate::cross_volume_move::UndoState>>,
@@ -339,6 +341,7 @@ fn batch_size(plans: &VecDeque<Plan>, control: &CopyControl) -> Option<u64> {
     if plans.len() < 2 || plans.iter().any(|plan| plan.action != Action::Copy) { return None; }
     let mut total = 0u64;
     for plan in plans {
+        if plan.merge_target.is_some() { continue; }
         control.check().ok()?;
         let metadata = checked_metadata(&plan.source).ok()?;
         if metadata.is_file() {
@@ -511,7 +514,7 @@ impl Plan {
             }
         };
         let stamp = SourceStamp::read(&fs::symlink_metadata(&source)?);
-        Ok(Self { action, source, destination: dest, stamp, replacement: None, new_file_data: None })
+        Ok(Self { action, source, destination: dest, stamp, replacement: None, new_file_data: None, merge_target: None })
     }
 
     /// Call only after an explicit user click / confirmation; prepare() performs no changes.
@@ -559,7 +562,31 @@ impl Plan {
         control.check()?;
         let meta = fs::symlink_metadata(&self.source)?;
         crate::folder_copy::reject_link(&self.source)?;
-        if SourceStamp::read(&meta) != self.stamp {
+        if let Some(target_origin) = &self.merge_target {
+            // This post-order step owns only the empty source directory.
+            // Never delete the destination or recursively remove a source.
+            let dest = self.destination.as_ref().unwrap();
+            let target = crate::folder_copy::checked_metadata(dest)?;
+            if !meta.is_dir() || !target.is_dir() || SourceStamp::read(&meta).origin != self.stamp.origin
+                || &crate::browser::EntryOrigin::read(&target) != target_origin {
+                return Err(invalid("Папка изменилась во время объединения"));
+            }
+            if self.action == Action::Move {
+                control.check()?;
+                fs::remove_dir(&self.source)?;
+            }
+            return Ok(Receipt {
+                action: self.action, source: self.source.clone(), destination: self.destination.clone(),
+                modified: None, size: 0, completed_stamp: None, merged_directory: true,
+                created_snapshot: None, recycled: None, cross_move: None, replacement: None,
+            });
+        }
+        // A sibling copy changes the parent's size and mtime. For creation
+        // check directory identity; create_new/create_dir still guard the leaf.
+        let current = SourceStamp::read(&meta);
+        let same_parent = self.action.creates() && current.is_dir
+            && (cfg!(unix) || meta.created().is_ok()) && current.origin == self.stamp.origin;
+        if !same_parent && current != self.stamp {
             return Err(io::Error::other(
                 "Source was changed/replaced since preparation; operation refused"
             ));
@@ -587,7 +614,7 @@ impl Plan {
                     return Ok(Receipt {
                         action: self.action, source: self.source.clone(),
                         destination, modified, size, completed_stamp,
-                        created_snapshot: Some(snapshot), recycled: None, cross_move: None, replacement: None,
+                        created_snapshot: Some(snapshot), recycled: None, cross_move: None, replacement: None, merged_directory: false,
                     });
                 }
                 if !meta.is_file() { return Err(invalid("Unsupported source type")); }
@@ -728,7 +755,7 @@ impl Plan {
             modified: last_metadata.as_ref().and_then(|m| m.modified().ok()),
             size: last_metadata.as_ref().map_or(size, |m| m.len()),
             completed_stamp: last_metadata.as_ref().map(SourceStamp::read),
-            created_snapshot, recycled, cross_move: None, replacement: None,
+            created_snapshot, recycled, cross_move: None, replacement: None, merged_directory: false,
         })
     }
 }
@@ -746,7 +773,11 @@ impl Receipt {
         self.replacement = Some(Arc::new(undo));
         self
     }
+    /// A directory shared by both trees was never created in the destination.
+    pub fn merged_directory(&self) -> bool { self.merged_directory }
+
     pub fn can_undo(&self) -> bool {
+        if self.merged_directory { return self.action == Action::Move; }
         if let Some(undo) = &self.replacement { return undo.can_undo(); }
         if let Some(undo) = &self.cross_move {
             return undo.can_undo() && self.created_snapshot.is_some();
@@ -780,6 +811,12 @@ impl Receipt {
     }
 
     pub(crate) fn undo_with_checkpoint(&self, checkpoint: &dyn Fn(&str) -> io::Result<()>) -> io::Result<UndoOutcome> {
+        if self.merged_directory {
+            if self.action != Action::Move { return Err(invalid("Нет изменений для отмены")); }
+            crate::folder_copy::reject_link(self.source.parent().ok_or_else(|| invalid("Нет родительской папки"))?)?;
+            fs::create_dir(&self.source)?;
+            return Ok(UndoOutcome { restored_path: Some(self.source.clone()), warning: None });
+        }
         if let Some(undo) = &self.replacement { return undo.undo(checkpoint); }
         if let Some(undo) = &self.cross_move {
             let target = self.destination.as_deref().ok_or_else(|| invalid("Missing destination"))?;
@@ -942,27 +979,23 @@ impl DropZone {
             .collect::<std::collections::HashMap<_,_>>());
         let mut queue = OperationQueue::default();
         let mut results = Vec::new();
+        // Expand merged trees before writing. Keep the top-level retry
+        // path so a failed child never gets retried in the wrong directory.
+        let mut roots = Vec::new();
         for source in std::mem::take(&mut self.sources) {
             let destination = target.join(source.file_name().unwrap_or_default());
-            let plan = match &approved {
-                None => Plan::prepare_replace(action,&source,&destination),
-                Some(rows) => match rows.get(source.as_path()) {
-                    None => Plan::prepare(action,&source,Some(&destination)),
-                    Some(shown) => Plan::prepare_replace(action,&source,&destination).and_then(|plan| {
-                        if !plan.replacement.as_ref().is_some_and(|guard| guard.matches_review(shown)) {
-                            return Err(io::Error::other("File changed since replace confirmation"));
-                        }
-                        Ok(plan)
-                    }),
-                },
-            };
-            match plan {
-                Ok(plan) => queue.submit(plan),
+            let mut plans = Vec::new();
+            match plan_merge(action, &source, &destination, approved.as_ref(), control, &mut plans, 0) {
+                Ok(()) => {
+                    let root = Arc::new(source);
+                    for plan in plans { queue.submit(plan); roots.push(root.clone()); }
+                }
                 Err(error) => { self.sources.push(source.clone()); results.push((source, Err(error))); }
             }
         }
-        for (plan, result) in queue.run_all_audited(control, journal) {
-            if result.is_err() { self.sources.push(plan.source.clone()); }
+        let mut failed = std::collections::HashSet::new();
+        for ((plan, result), root) in queue.run_all_audited(control, journal).into_iter().zip(roots) {
+            if result.is_err() && failed.insert(root.clone()) { self.sources.push((*root).clone()); }
             results.push((plan.source, result));
         }
         results
@@ -1065,7 +1098,28 @@ impl DropZone {
             let Some(name) = source.file_name() else { continue };
             let Ok(existing) = fs::symlink_metadata(target.join(name)) else { continue };
             let incoming = if found.len() < detailed { fs::metadata(source).ok() } else { None };
+            let nested = detailed == usize::MAX && existing.is_dir() && self.is_folder(source);
             found.push(Conflict::from_metadata(source,incoming,Some(existing)));
+            if nested {
+                let mut stack = vec![(source.clone(), target.join(name))];
+                let mut visited = 0;
+                while let Some((from, to)) = stack.pop() {
+                    if cancelled() { return None; }
+                    if crate::folder_copy::reject_link(&from).is_err() || crate::folder_copy::reject_link(&to).is_err() { continue; }
+                    let Ok(children) = fs::read_dir(from) else { continue };
+                    for child in children.flatten() {
+                        if cancelled() { return None; }
+                        visited += 1;
+                        if visited > crate::folder_copy::MAX_ITEMS { stack.clear(); break; }
+                        let src = child.path();
+                        let dst = to.join(child.file_name());
+                        let Ok(old) = fs::symlink_metadata(&dst) else { continue };
+                        let Ok(new) = fs::symlink_metadata(&src) else { continue };
+                        if new.is_dir() && old.is_dir() { stack.push((src.clone(),dst)); }
+                        found.push(Conflict::from_metadata(&src,Some(new),Some(old)));
+                    }
+                }
+            }
         }
         (!cancelled()).then_some(found)
     }
@@ -1131,6 +1185,61 @@ impl DropZone {
     }
 }
 
+/// Only explicit, reviewed folder pairs may merge. File replacement keeps
+/// its ordinary snapshot, journal, recycle and undo checks.
+fn plan_merge(action: Action, source: &Path, destination: &Path,
+    approved: Option<&std::collections::HashMap<&Path, &Conflict>>,
+    control: &CopyControl, plans: &mut Vec<Plan>, depth: usize) -> io::Result<()> {
+    if depth > 0 { control.check()?; }
+    if depth > 128 || plans.len() >= crate::folder_copy::MAX_ITEMS {
+        return Err(invalid("Слишком большая глубина или число объектов для объединения"));
+    }
+    let shown = approved.and_then(|rows| rows.get(source).copied());
+    if let Some(review) = shown {
+        let reviewed_metadata = |path: &Path| crate::folder_copy::checked_metadata(path).map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                io::Error::other("File changed since replace confirmation")
+            } else { err }
+        });
+        let incoming = reviewed_metadata(source)?;
+        let existing = reviewed_metadata(destination)?;
+        if incoming.is_dir() && existing.is_dir() {
+            if !matches!(action, Action::Copy | Action::Move)
+                || crate::path_utils::same_path(source, destination)
+                || crate::path_utils::is_inside(source, destination)
+                || crate::path_utils::is_inside(destination, source) {
+                return Err(invalid("Нельзя объединить папку с собой или вложенной папкой"));
+            }
+            if &Conflict::from_metadata(source,Some(incoming),Some(existing.clone())) != review {
+                return Err(invalid("Состав папок изменился. Повторите проверку совпадений"));
+            }
+            let mut marker = Plan::prepare_inner(action,source,Some(destination),true)?;
+            marker.merge_target = Some(crate::browser::EntryOrigin::read(&existing));
+            for child in fs::read_dir(source)? {
+                let child = child?;
+                plan_merge(action,&child.path(),&destination.join(child.file_name()),approved,control,plans,depth+1)?;
+            }
+            plans.push(marker);
+            return Ok(());
+        }
+        if incoming.is_dir() || existing.is_dir() {
+            return Err(invalid("Совпали имена файла и папки. Выберите «Сохранить оба»"));
+        }
+    }
+    let plan = if approved.is_none() || shown.is_some() {
+        Plan::prepare_replace(action,source,destination)?
+    } else {
+        Plan::prepare(action,source,Some(destination))?
+    };
+    if let Some(review) = shown {
+        if !plan.replacement.as_ref().is_some_and(|guard| guard.matches_review(review)) {
+            return Err(io::Error::other("File changed since replace confirmation"));
+        }
+    }
+    plans.push(plan);
+    Ok(())
+}
+
 /// `target/name`, or the first free "stem (N).ext" for N = 2, 3, …
 /// `reserved` holds names already planned in the same batch.
 pub fn free_destination(target: &Path, name: &Path, reserved: &[PathBuf]) -> PathBuf {
@@ -1187,6 +1296,61 @@ mod tests {
         let pruned = copying.prune_for(&target, false);
         assert!(pruned.in_place.is_empty());
         assert_eq!(copying.items().len(), 2);
+    }
+
+    #[test]
+    fn reviewed_folder_merge_preserves_destination_and_supports_undo() {
+        for action in [Action::Copy, Action::Move] {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("app");
+            let dest = tmp.path().join("out");
+            let app = dest.join("app");
+            fs::create_dir_all(src.join("nested")).unwrap();
+            fs::create_dir_all(app.join("nested")).unwrap();
+            fs::write(src.join("nested/new"), b"new").unwrap();
+            fs::write(app.join("nested/keep"), b"keep").unwrap();
+            let journal = crate::operation_journal::OperationJournal::open(tmp.path().join("audit")).unwrap();
+            let mut zone = DropZone::default();
+            zone.add(&src).unwrap();
+            let review = zone.conflict_details(&dest,usize::MAX);
+            let results = zone.transfer_with_replacements(action,&dest,&CopyControl::default(),&journal,Some(&review));
+            assert!(results.iter().all(|(_,r)| r.is_ok()), "{results:?}");
+            assert!(zone.items().is_empty());
+            assert_eq!(src.exists(), action==Action::Copy);
+            assert_eq!(fs::read(app.join("nested/new")).unwrap(), b"new");
+            assert_eq!(fs::read(app.join("nested/keep")).unwrap(), b"keep");
+            for (_,result) in results.into_iter().rev() {
+                let receipt = result.unwrap();
+                if receipt.can_undo() { receipt.undo().unwrap(); }
+            }
+            assert_eq!(fs::read(src.join("nested/new")).unwrap(), b"new");
+            assert_eq!(fs::read(app.join("nested/keep")).unwrap(), b"keep");
+            assert!(!app.join("nested/new").exists());
+        }
+    }
+
+    #[test]
+    fn changed_nested_collision_stops_merge_before_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("app");
+        let dest = tmp.path().join("out");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(dest.join("app")).unwrap();
+        fs::write(src.join("file"), "new").unwrap();
+        fs::write(src.join("other"), "other").unwrap();
+        let occupied = dest.join("app/file");
+        fs::write(&occupied, "old").unwrap();
+        let journal = crate::operation_journal::OperationJournal::open(tmp.path().join("audit")).unwrap();
+        let mut zone = DropZone::default();
+        zone.add(&src).unwrap();
+        let review = zone.conflict_details(&dest,usize::MAX);
+        assert_eq!(review.len(), 2);
+        fs::write(&occupied, "changed after review").unwrap();
+        let results = zone.transfer_with_replacements(Action::Move,&dest,&CopyControl::default(),&journal,Some(&review));
+        assert!(results[0].1.is_err());
+        assert_eq!(fs::read(&occupied).unwrap(), b"changed after review");
+        assert!(src.join("other").exists() && !dest.join("app/other").exists());
+        assert_eq!(zone.items(), &[fs::canonicalize(src).unwrap()]);
     }
 
     #[test]
@@ -2104,6 +2268,20 @@ mod parallel_transfer_tests {
         let mut conflict=OperationQueue::default();
         conflict.submit(Plan::prepare(Action::Move,&a,Some(&out.join("other.txt"))).unwrap());
         let blocked=conflict.run_all_audited(&CopyControl::default(),&session);
+        let mut edits = OperationQueue::default();
+        let sibling = out.join("notes");
+        edits.submit(Plan::prepare(Action::CreateFolder, &out, Some(&sibling)).unwrap());
+        edits.submit(Plan::prepare(Action::CreateFile, &out, Some(&out.join("draft"))).unwrap());
+        let edit_results = edits.run_all_audited(&CopyControl::default(), &session);
+        let mut rename = OperationQueue::default();
+        rename.submit(Plan::prepare(Action::Rename, &out.join("draft"), Some(&out.join("final"))).unwrap());
+        let renamed = rename.run_all_audited(&CopyControl::default(), &session);
+        let mut reserved = OperationQueue::default();
+        reserved.submit(Plan::prepare(Action::Rename, &a, Some(&out.join("forbidden"))).unwrap());
+        let rejected = reserved.run_all_audited(&CopyControl::default(), &session);
+        assert!(rejected[0].1.is_err() && a.exists());
+        assert!(edit_results.iter().all(|(_,r)|r.is_ok()) && sibling.is_dir());
+        assert!(renamed[0].1.is_ok() && out.join("final").is_file());
         let mut independent=OperationQueue::default();
         independent.submit(Plan::prepare(Action::Move,&b,Some(&out.join("b.txt"))).unwrap());
         let moved=independent.run_all_audited(&CopyControl::default(),&session);

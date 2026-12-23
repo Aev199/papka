@@ -1159,7 +1159,7 @@ impl Explorer {
 
     fn begin_new_item(&mut self, file: bool, template: Option<filemanager_core::shell_new::NewType>, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
-        if self.transfers.busy || self.transfers.copying {
+        if self.transfers.edit_busy() {
             self.status = "Дождитесь завершения текущей операции".into();
             cx.notify();
             return;

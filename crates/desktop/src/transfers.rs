@@ -241,15 +241,19 @@ impl Transfers {
     pub(crate) fn ask_conflicts(&mut self, transfer: Transfer, conflicts: Vec<Conflict>) {
         self.sequence = self.sequence.wrapping_add(1);
         let lines = Arc::new(conflicts.iter().map(|c| (
-            transfer.zone.is_folder(&c.source), filemanager_core::path_utils::normalize_extended_path(&c.source), conflict_note(c),
+            c.source_size.is_none(), filemanager_core::path_utils::normalize_extended_path(&c.source), conflict_note(c),
         )).collect());
         let recycle = filemanager_core::path_utils::has_recycle_bin(&transfer.target);
         self.pending = Some(ConflictPrompt { scroll: Default::default(), cursor: None, id: self.sequence, transfer, conflicts, lines, recycle });
     }
 
-    /// Activity that blocks commands requiring exclusive ownership (Undo, rename).
+    /// Activity that blocks commands requiring exclusive ownership.
     pub(crate) fn occupied(&self) -> bool {
         self.copying || self.busy || self.pending.is_some() || self.checking.is_some()
+    }
+
+    pub(crate) fn edit_busy(&self) -> bool {
+        self.busy || (self.copying && self.running.is_empty())
     }
 
     /// Deletion writes the entire selected tree. Protect running (including
@@ -686,6 +690,8 @@ mod parallel_tests {
         let a=temp.transfer("a","one",true);
         let id=state.start_job("Копирование",&a.zone,a.target.clone(),true,false,None,None);
         state.running[0].control.set_paused(true);
+        assert!(!state.edit_busy());
+        assert!(!state.deletion_conflicts(&[temp.0.join("one/new-folder")]));
         assert!(!state.deletion_conflicts(&[temp.0.join("unrelated")]));
         for path in [temp.0.join("a"),temp.0.join("one/a"),temp.0.join("one"),temp.0.clone()] {
             assert!(state.deletion_conflicts(&[path]));
@@ -698,6 +704,8 @@ mod parallel_tests {
         state.ask_conflicts(pending,Vec::new());
         assert!(state.deletion_conflicts(&[temp.0.join("pending")]));
         assert!(state.deletion_conflicts(&[temp.0.join("three/pending")]));
+        assert!(!state.edit_busy());
+        assert!(!state.deletion_conflicts(&[temp.0.join("one/new-folder")]));
         assert!(!state.deletion_conflicts(&[temp.0.join("unrelated")]));
         assert!(state.running[0].control.is_paused());
         assert!(!state.running[0].control.is_cancelled());

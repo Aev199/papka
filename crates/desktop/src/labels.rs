@@ -124,7 +124,7 @@ impl Explorer {
     /// them back (`undo` = true).
     pub(crate) fn follow_labels(&mut self, receipts: &[Receipt], undo: bool) {
         let moves: Vec<(PathBuf, PathBuf)> = receipts.iter()
-            .filter(|receipt| matches!(receipt.action, Action::Move | Action::Rename))
+            .filter(|receipt| !receipt.merged_directory() && matches!(receipt.action, Action::Move | Action::Rename))
             .filter_map(|receipt| receipt.destination.clone().map(|to| (receipt.source.clone(), to)))
             .map(|(from, to)| if undo { (to, from) } else { (from, to) })
             .filter(|(from, _)| {

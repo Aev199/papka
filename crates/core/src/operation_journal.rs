@@ -140,10 +140,11 @@ impl OperationJournal {
         };
         let mut accesses=Vec::new();
         for plan in plans {
-            if !matches!(plan.action,Action::Copy|Action::Move|Action::Recycle|Action::Delete) {
-                return Err(io::Error::other("This action requires exclusive executor ownership"));
+            // A create plan uses its parent as the source. Only the new
+            // leaf is written. Reserving the parent would block every sibling.
+            if !plan.action.creates() {
+                accesses.push(crate::transfer_access::Access::new(&plan.source,plan.action!=Action::Copy));
             }
-            accesses.push(crate::transfer_access::Access::new(&plan.source,plan.action!=Action::Copy));
             if let Some(target)=&plan.destination {accesses.push(crate::transfer_access::Access::new(target,true));}
         }
         let mut active=executor.active.lock().unwrap_or_else(|e|e.into_inner());

@@ -61,7 +61,7 @@ impl Guard {
         crate::folder_copy::reject_link(target)?;
         if !source.is_file() || !target.is_file() {
             return Err(io::Error::other(
-                "Replace supports files only; folders cannot be merged or replaced",
+                "Для замены нужны два файла. Для папок выберите объединение",
             ));
         }
         let source = Snapshot::capture(source)?;

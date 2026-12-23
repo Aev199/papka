@@ -1489,7 +1489,7 @@ impl Explorer {
 
     /// Checks a transfer before running it: copying into the items' own
     /// folder makes numbered copies (as Explorer does); occupied names
-    /// elsewhere ask the user. Nothing is ever replaced.
+    /// elsewhere require explicit confirmation before replacement.
     fn request_transfer(&mut self,transfer:Transfer,cx:&mut Context<Self>) {
         self.prepare_transfer(transfer,false,cx);
     }
@@ -1543,7 +1543,7 @@ impl Explorer {
             self.execute_transfer(transfer,cx);
             return;
         }
-        if transfer.zone.items().len() > 16 || filemanager_core::path_utils::is_network_path(&transfer.target)
+        if transfer.zone.items().iter().any(|p| transfer.zone.is_folder(p)) || transfer.zone.items().len() > 16 || filemanager_core::path_utils::is_network_path(&transfer.target)
             || transfer.zone.items().iter().any(|p| filemanager_core::path_utils::is_network_path(p)) {
             let zone = transfer.zone.clone();
             let target = transfer.target.clone();
@@ -1588,7 +1588,9 @@ impl Explorer {
                 self.status = "Отменено, файлы не изменены".into();
             }
             ConflictChoice::Skip => {
-                let conflicts: Vec<PathBuf> = conflicts.into_iter().map(|c| c.source).collect();
+                let selected: std::collections::HashSet<_> = transfer.zone.items().iter().collect();
+                let conflicts: Vec<PathBuf> = conflicts.into_iter().map(|c| c.source)
+                    .filter(|path| selected.contains(path)).collect();
                 transfer.zone.remove(&conflicts);
                 if transfer.restore_failed {
                     for path in &conflicts {
@@ -1779,7 +1781,7 @@ impl Explorer {
             let errors = results.len() - ok;
             let (failures, cancelled) = transfer_failures(&results, control.is_cancelled(), "Копирование", &target);
             let created: Vec<Receipt> = results.iter()
-                .filter_map(|(_, result)| result.as_ref().ok().cloned())
+                .filter_map(|(_, result)| result.as_ref().ok().filter(|r| !r.merged_directory()).cloned())
                 .collect();
             (zone, target, ok, errors, failures, cancelled, created)
         });
@@ -1900,7 +1902,7 @@ impl Explorer {
 
     fn create_folder(&mut self, cx: &mut Context<Self>) {
         if !self.creating_folder || self.creation_pending { return; }
-        if self.transfers.copying || self.transfers.busy {
+        if self.transfers.edit_busy() {
             self.report_creation_problem("Дождитесь завершения текущей операции".into(),cx);
             return;
         }
@@ -1913,11 +1915,15 @@ impl Explorer {
         }
         let parent = self.creation_parent.clone().unwrap_or_else(|| self.pane_path(self.active_side()));
         let destination = parent.join(name.trim());
+        if self.transfers.deletion_conflicts(std::slice::from_ref(&destination)) {
+            self.report_creation_problem("Этот путь занят передачей. Выберите другое имя или папку".into(), cx);
+            return;
+        }
         let template = self.creation_template.clone();
         let origin = (self.browser.active_tab().id(), self.selected.clone(), self.marked.drag_snapshot());
         let action = if file { Action::CreateFile } else { Action::CreateFolder };
         self.transfers.busy = true;
-        let Some(audit) = self.operation_journal.as_ref().cloned() else {
+        let Some(audit) = self.transfers.parallel.clone().or_else(|| self.operation_journal.clone()) else {
             self.transfers.busy = false;
             self.start_queued(cx);
             self.report_creation_problem("Операция отклонена: журнал SQLite недоступен".into(),cx);
@@ -2009,7 +2015,7 @@ impl Explorer {
     }
 
     fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.transfers.busy || self.transfers.copying {
+        if self.transfers.edit_busy() {
             self.status = "Дождитесь завершения текущей операции".into();
             cx.notify();
             return;
@@ -2057,7 +2063,7 @@ impl Explorer {
         self.dismiss_stale_rename(window,cx);
         let Some(edit) = &self.renaming else { cx.notify(); return };
         if edit.submitted { return; }
-        if self.transfers.copying || self.transfers.busy {
+        if self.transfers.edit_busy() {
             self.status = "Дождитесь завершения текущей операции".into();
             cx.notify();
             return;
@@ -2082,7 +2088,12 @@ impl Explorer {
             return;
         }
         let dest = source.with_file_name(name);
-        let Some(audit) = self.operation_journal.as_ref().cloned() else {
+        if self.transfers.deletion_conflicts(&[source.clone(), dest.clone()]) {
+            self.show_rename_issue("Исходный или новый путь занят передачей");
+            cx.notify();
+            return;
+        }
+        let Some(audit) = self.transfers.parallel.clone().or_else(|| self.operation_journal.clone()) else {
             self.show_rename_issue("Операция отклонена: журнал SQLite недоступен");
             cx.notify();
             return;
@@ -2220,7 +2231,14 @@ impl Explorer {
             let queue = OperationQueue::default();
             let mut remaining = Vec::new();
             let mut undone = Vec::new();
+            let mut blocked_folders = Vec::<PathBuf>::new();
             for receipt in undo.receipts.iter().rev() {
+                // A new object may have taken the original directory name.
+                // Never restore children into an unrelated tree on partial undo.
+                if blocked_folders.iter().any(|dir| receipt.source.starts_with(dir)) {
+                    remaining.push(receipt.clone());
+                    continue;
+                }
                 match queue.undo_completed_audited(receipt, &audit) {
                     Ok(outcome) => {
                         undone.push(receipt.clone());
@@ -2230,6 +2248,7 @@ impl Explorer {
                         warnings.extend(outcome.warning);
                     }
                     Err(error) => {
+                        if receipt.merged_directory() { blocked_folders.push(receipt.source.clone()); }
                         errors.push(format!("{}: {error}", browser::display_name(&receipt.source)));
                         remaining.push(receipt.clone());
                     }
@@ -2247,7 +2266,7 @@ impl Explorer {
                 this.start_queued(cx);
                 this.follow_labels(&undone, true);
                 let removed = |path: &std::path::Path| undone.iter().any(|receipt| {
-                    matches!(receipt.action, Action::Copy | Action::Move | Action::Rename | Action::CreateFile | Action::CreateFolder)
+                    !receipt.merged_directory() && matches!(receipt.action, Action::Copy | Action::Move | Action::Rename | Action::CreateFile | Action::CreateFolder)
                         && receipt.destination.as_ref().is_some_and(|destination|
                             filemanager_core::path_utils::same_path(path, destination)
                             || filemanager_core::path_utils::is_inside(path, destination))

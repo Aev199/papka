@@ -44,7 +44,7 @@ impl RenameFocus {
 
 impl Explorer {
     pub(crate) fn begin_bulk_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.transfers.copying || self.transfers.busy {
+        if self.transfers.edit_busy() {
             self.status = "Дождитесь завершения текущей операции".into();
             cx.notify();
             return;
@@ -144,7 +144,7 @@ impl Explorer {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
-        if self.transfers.busy || self.transfers.copying {
+        if self.transfers.edit_busy() {
             return;
         }
         let current = self.bulk_rename.as_ref().filter(|d| !d.loading).and_then(|d| d.preview.as_ref());
@@ -154,7 +154,14 @@ impl Explorer {
             cx.notify();
             return;
         }
-        let Some(audit) = self.operation_journal.as_ref().cloned() else {
+        let paths: Vec<_> = current.unwrap().entries.iter()
+            .flat_map(|row| [row.source.clone(), row.destination.clone()]).collect();
+        if self.transfers.deletion_conflicts(&paths) {
+            self.status = "Один из путей занят передачей".into();
+            cx.notify();
+            return;
+        }
+        let Some(audit) = self.transfers.parallel.clone().or_else(|| self.operation_journal.clone()) else {
             self.status = "Журнал операций недоступен".into();
             cx.notify();
             return;
@@ -171,18 +178,21 @@ impl Explorer {
         };
         self.bulk_rename_generation = self.bulk_rename_generation.wrapping_add(1);
         self.transfers.busy = true;
-        self.transfers.copying = true;
+        let standalone = self.transfers.running.is_empty();
         let control = Arc::new(CopyControl::default());
-        self.transfers.control = Some(Arc::clone(&control));
+        if standalone {
+            self.transfers.copying = true;
+            self.transfers.control = Some(Arc::clone(&control));
+        }
         let focus = RenameFocus::capture(self);
         let folder = self.browser.active().active().path.clone();
-        self.start_transfer_progress("Переименование", folder, cx);
+        if standalone { self.start_transfer_progress("Переименование", folder, cx); }
         let task = cx.background_spawn(async move { queue.run_all_audited(&control, &audit) });
         cx.spawn(async move |weak, cx| {
             let results = task.await;
             let _ = weak.update(cx, |this, cx| {
-                this.transfers.busy = false; this.transfers.copying = false; this.transfers.control = None;
-                this.transfers.live = None;
+                this.transfers.busy = false;
+                if standalone { this.transfers.refresh_running(); }
                 this.start_queued(cx);
                 for (plan, _) in &results {
                     this.refresh_parent_of(&plan.source, cx);
