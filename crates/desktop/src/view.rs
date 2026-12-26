@@ -5098,7 +5098,7 @@ impl Explorer {
                     let full = dir.display().to_string();
                     crate::messages::folder_tail(&full).unwrap_or(full)
                 }).unwrap_or_default();
-                div().id(("conflict-source",index))
+                div().id(("conflict-source",index)).w_full()
                     .when(cursor == Some(index), |row| row.bg(rgb(ACCENT_SOFT)))
                     .h(px(44.)).flex().items_center().gap_2().px_2()
                     .tooltip(move |window,cx| Tooltip::new(source.clone()).build(window,cx))

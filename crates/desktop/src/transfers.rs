@@ -49,7 +49,11 @@ impl ConflictSummary {
             return "Папки объединятся. Замена файлов не требуется.".into();
         }
         let mut text = if self.newer_at_destination > 0 {
-            format!("В месте назначения новее — {}. ", self.newer_at_destination)
+            if self.newer_at_destination == 1 {
+                "В папке назначения есть более новый файл. ".into()
+            } else {
+                format!("Более новых файлов в папке назначения — {}. ", self.newer_at_destination)
+            }
         } else { String::new() };
         if self.folders > 0 { text.push_str("Папки объединятся. "); }
         text.push_str(if recycle { "Заменённые файлы попадут в Корзину." }
@@ -189,29 +193,24 @@ pub(crate) fn is_cancellation(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::Interrupted || error.raw_os_error() == Some(1235)
 }
 
-/// What the conflict dialog says under a name: which side is newer and
-/// the two sizes, «источник новее · 10 Б, в папке 3 Б».
+/// Keep each date hint next to the size it describes. Matching metadata
+/// alone must never imply that the files have identical contents.
 pub(crate) fn conflict_note(conflict: &Conflict) -> String {
     use filemanager_core::format::format_size;
-    match (conflict.source_size, conflict.existing_size) {
+    let (incoming, existing) = match (conflict.source_size, conflict.existing_size) {
         (None, Some(_)) => return "Папка → файл · объединение невозможно".into(),
         (Some(_), None) => return "Файл → папка · замена невозможна".into(),
         (None, None) => return "Папки с одинаковым именем".into(),
-        _ => {}
-    }
-    let mut parts = Vec::new();
-    match conflict.incoming_newer() {
-        Some(true) => parts.push("источник новее".to_string()),
-        Some(false) => parts.push("в папке новее".to_string()),
-        None if conflict.source_modified.is_some() && conflict.existing_modified.is_some() => parts.push("даты совпадают".to_string()),
-        None => {}
-    }
-    match (conflict.source_size, conflict.existing_size) {
-        (Some(a), Some(b)) if a == b => parts.push(format!("оба {}", format_size(a))),
-        (Some(a), Some(b)) => parts.push(format!("{}, в папке {}", format_size(a), format_size(b))),
-        _ => {}
-    }
-    parts.join(" · ")
+        (Some(a), Some(b)) => (format_size(a), format_size(b)),
+    };
+    let (left, right) = match conflict.incoming_newer() {
+        Some(true) => (" (новее)", ""),
+        Some(false) => ("", " (новее)"),
+        None if conflict.source_modified.is_some() && conflict.existing_modified.is_some() =>
+            ("", "  ·  даты совпадают"),
+        None => ("", ""),
+    };
+    format!("Источник {incoming}{left}  ·  В папке {existing}{right}")
 }
 
 /// Status text for items a transfer left out, empty when none were.
@@ -541,14 +540,14 @@ mod tests {
 
     #[test]
     fn conflict_note_names_the_newer_side_and_sizes() {
-        let now = std::time::SystemTime::now();
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000);
         let mut c = conflict(Some(10), Some(3));
         c.source_modified = Some(now);
         c.existing_modified = Some(now - std::time::Duration::from_secs(60));
-        assert_eq!(conflict_note(&c), "источник новее · 10 Б, в папке 3 Б");
-        c.existing_modified = Some(now + std::time::Duration::from_secs(60));
+        assert_eq!(conflict_note(&c), "Источник 10 Б (новее)  ·  В папке 3 Б");
+        c.existing_modified = Some(now + std::time::Duration::from_millis(50));
         c.existing_size = Some(10);
-        assert_eq!(conflict_note(&c), "в папке новее · оба 10 Б");
+        assert_eq!(conflict_note(&c), "Источник 10 Б  ·  В папке 10 Б (новее)");
         assert_eq!(conflict_note(&conflict(None, None)), "Папки с одинаковым именем");
         let review = Review::prepare(vec![c, conflict(None,None)], || false).unwrap();
         assert_eq!(review.summary.newer_at_destination, 1);

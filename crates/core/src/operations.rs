@@ -924,11 +924,9 @@ impl Conflict {
     }
 
     /// Whether the incoming item is newer than the one in place; `None`
-    /// when either date is unknown or they match to the second.
+    /// when either date is unknown or both timestamps match.
     pub fn incoming_newer(&self) -> Option<bool> {
         let (a, b) = (self.source_modified?, self.existing_modified?);
-        let seconds = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let (a, b) = (seconds(a), seconds(b));
         if a == b { None } else { Some(a > b) }
     }
 }
