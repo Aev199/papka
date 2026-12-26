@@ -3555,8 +3555,11 @@ impl Explorer {
                 if !entry.is_directory {
                     props = props.child(property("Размер", format_size(entry.size)));
                 } else if let Some(Some(size)) = self.sizes.known.get(&entry.path) {
-                    props = props.child(property("Размер", format!("{}{}", if size.complete { "" } else { "не меньше " }, format_size(size.bytes))))
-                        .child(property("Всего", format!("Файлов {} · Папок {}", size.files, size.folders)));
+                    props = props.child(property("Размер", format!("{}{}", if size.complete { "" } else { "не меньше " }, format_size(size.bytes))));
+                    if !self.inspector.folder.as_ref().is_some_and(|brief| brief.repeats_total(size)) {
+                        let label = if size.complete { "Всего" } else { "Учтено" };
+                        props = props.child(property(label, format!("Файлов {} · Папок {}", size.files, size.folders)));
+                    }
                 } else if self.sizes.known.contains_key(&entry.path) {
                     props = props.child(property("Размер", "Считаем…".into()));
                 } else if entry.origin.is_some() && !entry.is_symlink {

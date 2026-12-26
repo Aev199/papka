@@ -48,6 +48,10 @@ pub(crate) fn file_types(counts: HashMap<String,usize>) -> String {
 }
 
 impl FolderBrief {
+    pub fn repeats_total(&self, size: &filemanager_core::folder_size::FolderSize) -> bool {
+        size.complete && !self.truncated && self.files as u64 == size.files && self.folders as u64 == size.folders
+    }
+
     pub fn from_listing(listing: browser::Listing, show_hidden: bool) -> Self {
         let mut folders = 0;
         let mut types = HashMap::new();
@@ -111,6 +115,19 @@ mod state_tests {
         assert!(brief.truncated);
         assert_eq!(brief.types,"DWG × 2 · PDF × 1 · XLSX × 1");
         assert_eq!(brief.latest.iter().map(|e|e.name.as_str()).collect::<Vec<_>>(), ["c.pdf","b.DWG","d.xlsx"]);
+    }
+
+    #[test]
+    fn only_matching_complete_totals_are_redundant() {
+        use filemanager_core::folder_size::FolderSize;
+        let mut brief = FolderBrief { files: 4, folders: 1, truncated: false,
+            latest: Vec::new(), types: String::new() };
+        let size = FolderSize { files: 4, folders: 1, bytes: 8, complete: true };
+        assert!(brief.repeats_total(&size));
+        assert!(!brief.repeats_total(&FolderSize { files: 6, ..size }));
+        assert!(!brief.repeats_total(&FolderSize { complete: false, ..size }));
+        brief.truncated = true;
+        assert!(!brief.repeats_total(&size));
     }
 
     #[test]
