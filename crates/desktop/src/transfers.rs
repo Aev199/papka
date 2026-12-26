@@ -22,6 +22,68 @@ pub(crate) struct Transfer {
     pub(crate) import: Option<Arc<filemanager_core::virtual_clipboard::StagedFiles>>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ConflictSummary {
+    pub folders: usize,
+    pub files: usize,
+    pub incompatible: usize,
+    pub newer_at_destination: usize,
+}
+
+impl ConflictSummary {
+    pub fn action(self, recycle: bool) -> Option<&'static str> {
+        match (self.incompatible, self.folders, self.files, recycle) {
+            (1.., _, _, _) => None,
+            (_, _, 0, _) => Some("Объединить папки"),
+            (_, 0, _, true) => Some("Заменить файлы"),
+            (_, 0, _, false) => Some("Заменить файлы безвозвратно"),
+            _ => Some("Объединить папки и заменить файлы"),
+        }
+    }
+
+    pub fn hint(self, recycle: bool) -> String {
+        if self.incompatible > 0 {
+            return format!("Файл и папка с одним именем — {}. Сохраните оба или пропустите совпадения.", self.incompatible);
+        }
+        if self.files == 0 {
+            return "Папки объединятся. Замена файлов не требуется.".into();
+        }
+        let mut text = if self.newer_at_destination > 0 {
+            format!("В месте назначения новее — {}. ", self.newer_at_destination)
+        } else { String::new() };
+        if self.folders > 0 { text.push_str("Папки объединятся. "); }
+        text.push_str(if recycle { "Заменённые файлы попадут в Корзину." }
+                      else { "Без Корзины замена необратима." });
+        text
+    }
+}
+
+pub(crate) struct Review {
+    pub conflicts: Vec<Conflict>,
+    lines: Arc<Vec<(bool, PathBuf, String)>>,
+    summary: ConflictSummary,
+}
+
+impl Review {
+    pub fn prepare(conflicts: Vec<Conflict>, cancelled: impl Fn() -> bool) -> Option<Self> {
+        let mut summary = ConflictSummary::default();
+        let mut lines = Vec::with_capacity(conflicts.len());
+        for c in &conflicts {
+            if cancelled() { return None; }
+            match (c.source_size, c.existing_size) {
+                (None, None) => summary.folders += 1,
+                (Some(_), Some(_)) => {
+                    summary.files += 1;
+                    if c.incoming_newer() == Some(false) { summary.newer_at_destination += 1; }
+                }
+                _ => summary.incompatible += 1,
+            }
+            lines.push((c.source_size.is_none(), filemanager_core::path_utils::normalize_extended_path(&c.source), conflict_note(c)));
+        }
+        Some(Self { conflicts, lines: Arc::new(lines), summary })
+    }
+}
+
 /// The dialog may be replaced by the next queued job during the same
 /// event. A click from an older frame must never decide the new job.
 pub(crate) struct ConflictPrompt {
@@ -32,6 +94,7 @@ pub(crate) struct ConflictPrompt {
     pub(crate) conflicts: Vec<Conflict>,
     pub(crate) lines: Arc<Vec<(bool, PathBuf, String)>>,
     pub(crate) recycle: bool,
+    pub(crate) summary: ConflictSummary,
 }
 
 /// A failed job retains its own destination and conflict policy.
@@ -130,6 +193,12 @@ pub(crate) fn is_cancellation(error: &std::io::Error) -> bool {
 /// the two sizes, «источник новее · 10 Б, в папке 3 Б».
 pub(crate) fn conflict_note(conflict: &Conflict) -> String {
     use filemanager_core::format::format_size;
+    match (conflict.source_size, conflict.existing_size) {
+        (None, Some(_)) => return "Папка → файл · объединение невозможно".into(),
+        (Some(_), None) => return "Файл → папка · замена невозможна".into(),
+        (None, None) => return "Папки с одинаковым именем".into(),
+        _ => {}
+    }
     let mut parts = Vec::new();
     match conflict.incoming_newer() {
         Some(true) => parts.push("источник новее".to_string()),
@@ -238,13 +307,16 @@ pub(crate) struct Transfers {
 }
 
 impl Transfers {
+    #[cfg(test)]
     pub(crate) fn ask_conflicts(&mut self, transfer: Transfer, conflicts: Vec<Conflict>) {
+        self.show_review(transfer, Review::prepare(conflicts, || false).unwrap());
+    }
+
+    pub(crate) fn show_review(&mut self, transfer: Transfer, review: Review) {
         self.sequence = self.sequence.wrapping_add(1);
-        let lines = Arc::new(conflicts.iter().map(|c| (
-            c.source_size.is_none(), filemanager_core::path_utils::normalize_extended_path(&c.source), conflict_note(c),
-        )).collect());
+        let Review { conflicts, lines, summary } = review;
         let recycle = filemanager_core::path_utils::has_recycle_bin(&transfer.target);
-        self.pending = Some(ConflictPrompt { scroll: Default::default(), cursor: None, id: self.sequence, transfer, conflicts, lines, recycle });
+        self.pending = Some(ConflictPrompt { scroll: Default::default(), cursor: None, id: self.sequence, transfer, conflicts, lines, recycle, summary });
     }
 
     /// Activity that blocks commands requiring exclusive ownership.
@@ -477,7 +549,23 @@ mod tests {
         c.existing_modified = Some(now + std::time::Duration::from_secs(60));
         c.existing_size = Some(10);
         assert_eq!(conflict_note(&c), "в папке новее · оба 10 Б");
-        assert_eq!(conflict_note(&conflict(None, None)), "");
+        assert_eq!(conflict_note(&conflict(None, None)), "Папки с одинаковым именем");
+        let review = Review::prepare(vec![c, conflict(None,None)], || false).unwrap();
+        assert_eq!(review.summary.newer_at_destination, 1);
+        assert!(review.summary.hint(false).contains("необратима"));
+        assert!(review.summary.action(true).unwrap().contains("заменить"));
+    }
+
+    #[test]
+    fn conflict_actions_follow_types_and_cancel_preparation() {
+        let only_folders = Review::prepare(vec![conflict(None,None)], || false).unwrap();
+        assert_eq!(only_folders.summary.action(false), Some("Объединить папки"));
+        for row in [conflict(Some(0), None), conflict(None, Some(1))] {
+            let mixed = Review::prepare(vec![row, conflict(Some(1),Some(2))], || false).unwrap();
+            assert_eq!(mixed.summary.action(true), None);
+            assert_eq!(mixed.summary.action(false), None);
+        }
+        assert!(Review::prepare(vec![conflict(None,None)], || true).is_none());
     }
 
     #[test]

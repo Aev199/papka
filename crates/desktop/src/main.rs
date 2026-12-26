@@ -1553,6 +1553,7 @@ impl Explorer {
             let worker = request.clone();
             let task = cx.background_spawn(async move {
                 zone.scan_conflicts(&target, usize::MAX, || worker.strong_count() == 0)
+                    .and_then(|rows| transfers::Review::prepare(rows, || worker.strong_count() == 0))
             });
             cx.spawn(async move |weak,cx| {
                 let Some(conflicts) = task.await else { return };
@@ -1565,21 +1566,22 @@ impl Explorer {
             return;
         }
         let conflicts = transfer.zone.conflict_details(&transfer.target,usize::MAX);
-        self.confirm_or_start(transfer,conflicts,cx);
+        self.confirm_or_start(transfer,transfers::Review::prepare(conflicts, || false).unwrap(),cx);
     }
 
-    fn confirm_or_start(&mut self, transfer: Transfer, conflicts: Vec<filemanager_core::operations::Conflict>, cx: &mut Context<Self>) {
-        if conflicts.is_empty() {
+    fn confirm_or_start(&mut self, transfer: Transfer, review: transfers::Review, cx: &mut Context<Self>) {
+        if review.conflicts.is_empty() {
             self.execute_transfer(transfer,cx);
         } else {
-            self.transfers.ask_conflicts(transfer, conflicts);
+            self.transfers.show_review(transfer, review);
             cx.notify();
         }
     }
 
     /// Answer from the name-conflict dialog.
     fn resolve_transfer(&mut self, id: u64, choice: ConflictChoice, cx: &mut Context<Self>) {
-        if !self.transfers.pending.as_ref().is_some_and(|prompt| prompt.id == id) { return; }
+        if !self.transfers.pending.as_ref().is_some_and(|prompt| prompt.id == id
+            && (!matches!(choice, ConflictChoice::Replace) || prompt.summary.action(prompt.recycle).is_some())) { return; }
         let Some(transfers::ConflictPrompt { mut transfer, conflicts, .. }) = self.transfers.pending.take() else { return };
         match choice {
             ConflictChoice::Cancel => {
@@ -1672,7 +1674,7 @@ impl Explorer {
                     job.live.processed=detail.processed;job.live.total=detail.total;
                     job.live.bytes=detail.batch_bytes;job.live.total_bytes=detail.batch_total_bytes;
                     job.live.current=detail.source;
-                    job.live.left=(fraction>0.02 && active.as_secs()>=3 && !progress.is_paused())
+                    job.live.left=(fraction>0.02 && fraction<1. && active.as_secs()>=3 && !progress.is_paused())
                         .then(||remaining(active.as_secs_f64()*(1.-fraction)/fraction));
                     this.transfers.refresh_running();
                     this.status=format!("Передачи: {}{}",this.transfers.running.len(),this.transfers.queue_note());
@@ -1709,7 +1711,7 @@ impl Explorer {
                         TransferPhase::Copying => String::new(),
                     } };
                     // An estimate only once there is something to go by.
-                    let left = (fraction > 0.02 && active.as_secs() >= 3 && !progress.is_paused())
+                    let left = (fraction > 0.02 && fraction < 1. && active.as_secs() >= 3 && !progress.is_paused())
                         .then(|| remaining(active.as_secs_f64() * (1.0 - fraction) / fraction));
                     // The line below stays short; the panel has the rest.
                     this.status = format!("{}… {}/{}{}", if phase.is_empty() { action } else { phase.trim_end_matches('…') },
@@ -1777,13 +1779,12 @@ impl Explorer {
             } else {
                 zone.copy_to_audited(&target, &control, &audit)
             };
-            let ok = results.iter().filter(|(_, r)| r.is_ok()).count();
-            let errors = results.len() - ok;
+            let errors = results.iter().filter(|(_, r)| r.is_err()).count();
             let (failures, cancelled) = transfer_failures(&results, control.is_cancelled(), "Копирование", &target);
             let created: Vec<Receipt> = results.iter()
                 .filter_map(|(_, result)| result.as_ref().ok().filter(|r| !r.merged_directory()).cloned())
                 .collect();
-            (zone, target, ok, errors, failures, cancelled, created)
+            (zone, target, created.len(), errors, failures, cancelled, created)
         });
         cx.spawn(async move |weak, cx| {
             let (zone, target, ok, errors, failures, cancelled, created) = task.await;
@@ -1799,7 +1800,7 @@ impl Explorer {
                 if errors > 0 && !zone.items().is_empty() {
                     this.transfers.retries.push(transfers::Retry { items: zone.items().to_vec(), target: target.clone(), copy: true, keep_both, replace, import:import.clone() });
                 }
-                this.load_directory(target.clone(), true, cx);
+                this.refresh_transfer_paths(&target, &[], &created, cx);
                 this.finish_transfer("Скопировано", ok, cancelled, target, failures, skipped_note, cx);
                 if !created.is_empty() {
                     this.motion.flash(created.iter().filter_map(|receipt| receipt.destination.clone()));
@@ -1864,10 +1865,7 @@ impl Explorer {
                 if failed > 0 && !zone.items().is_empty() {
                     this.transfers.retries.push(transfers::Retry { items: zone.items().to_vec(), target: target.clone(), copy: false, keep_both, replace, import:import.clone() });
                 }
-                this.load_directory(target.clone(), true, cx);
-                for source in &sources {
-                    this.refresh_parent_of(source, cx);
-                }
+                this.refresh_transfer_paths(&target, &sources, &receipts, cx);
                 this.finish_transfer("Перемещено", moved, cancelled, target, failures, skipped_note, cx);
                 if moved > 0 {
                     this.motion.flash(receipts.iter().filter_map(|receipt| receipt.destination.clone()));
@@ -2778,6 +2776,26 @@ impl Explorer {
         }).detach();
     }
 
+    fn refresh_transfer_paths(&mut self, target: &std::path::Path, sources: &[PathBuf],
+        receipts: &[Receipt], cx: &mut Context<Self>) {
+        use filemanager_core::path_utils::normalize_extended_path as plain;
+        // A nested merge can affect both the destination root and an
+        // already open descendant. Refresh each visible parent once.
+        let changed: HashSet<_> = sources.iter().chain(receipts.iter()
+            .filter_map(|r| r.destination.as_ref())).map(|p| plain(p)).collect();
+        let mut parents: HashSet<_> = changed.iter().filter_map(|p| p.parent().map(|dir| dir.to_owned())).collect();
+        self.sizes.invalidate_batch(&changed, &parents);
+        parents.insert(plain(target));
+        for folder in self.visible_directories() {
+            if parents.remove(&plain(&folder)) {
+                self.load_directory(folder, true, cx);
+            }
+        }
+        for folder in parents {
+            self.invalidate_hidden_directory(&folder, cx);
+        }
+    }
+
     fn refresh_parent_of(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
         // Operation receipts carry verbatim \\?\ paths (kept for long-path
         // Win32 calls); the listing cache is keyed by normal paths.
@@ -2994,13 +3012,18 @@ fn main() {
         // Fit small screens (laptops, remote sessions) instead of
         // opening a window larger than the display.
         let preferred = size(px(1360.), px(860.));
-        let window_size = cx.primary_display()
-            .map(|display| {
-                let area = display.visible_bounds().size;
-                size(preferred.width.min(area.width * 0.92), preferred.height.min(area.height * 0.92))
-            })
-            .unwrap_or(preferred);
-        let bounds = Bounds::centered(None, window_size, cx);
+        let default_min = size(px(760.), px(480.));
+        let (bounds, minimum) = if let Some(display) = cx.primary_display() {
+            let area = display.visible_bounds();
+            let (x, width, min_w) = ui_tokens::window_axis(area.size.width / px(1.), 1360., 760.);
+            let (y, height, min_h) = ui_tokens::window_axis(area.size.height / px(1.), 860., 480.);
+            (Bounds {
+                origin: gpui::point(area.origin.x + px(x), area.origin.y + px(y)),
+                size: size(px(width), px(height)),
+            }, size(px(min_w), px(min_h)))
+        } else {
+            (Bounds::centered(None, preferred, cx), default_min)
+        };
         // The title bar is drawn by the app (tabs live in it); the system
         // still provides resizing and, on Windows, the caption buttons.
         let options = WindowOptions {
@@ -3009,7 +3032,7 @@ fn main() {
                 title: Some("Papka".into()),
                 ..gpui_component::TitleBar::title_bar_options()
             }),
-            window_min_size: Some(size(px(760.), px(480.))),
+            window_min_size: Some(minimum),
             app_id: Some("filemanager".into()),
             ..gpui_component::TitleBar::window_options()
         };

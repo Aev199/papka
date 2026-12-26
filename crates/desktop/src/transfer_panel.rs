@@ -108,7 +108,8 @@ impl Explorer {
             let paused = live.paused;
             let fraction = live.fraction;
             let target = live.target.display().to_string();
-            let heading = if live.phase.is_empty() { format!("{}…", live.action) } else { live.phase.clone() };
+            let heading = if paused { format!("{} · на паузе", live.action) }
+                else if live.phase.is_empty() { format!("{}…", live.action) } else { live.phase.clone() };
             item = item.child(div().flex().items_center().gap_2()
                 .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(heading))
                 .child(div().flex_none().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child(format!("{}%", (fraction * 100.).floor() as u32))));
@@ -126,7 +127,7 @@ impl Explorer {
             let mut facts = if live.total > 0 { vec![format!("{} из {}", (live.processed + 1).min(live.total), live.total)] } else { Vec::new() };
             if live.total_bytes > 0 { facts.push(format!("{} из {}", format_size(live.bytes), format_size(live.total_bytes))); }
             else if live.bytes > 0 { facts.push(format_size(live.bytes)); }
-            if let Some(left) = &live.left { facts.push(format!("осталось {left}")); }
+            if let Some(left) = live.left.as_ref().filter(|_| !paused && fraction < 1.) { facts.push(format!("осталось {left}")); }
             let queued = live.queued;
             if queued > 0 { facts.push(format!("в очереди: {queued}")); }
             item = item.child(dim(facts.join(" · ")));
@@ -167,8 +168,9 @@ impl Explorer {
                             .child(route.clone()).tooltip(move |window,cx| Tooltip::new(route.clone()).build(window,cx)));
                     }
                     let full = failure.path.display().to_string();
+                    let label = crate::messages::folder_tail(&full).unwrap_or_else(|| browser::display_name(&failure.path));
                     list = list.child(div().flex().flex_col()
-                        .child(div().id(("transfer-error", index)).min_w_0().truncate().child(browser::display_name(&failure.path))
+                        .child(div().id(("transfer-error", index)).min_w_0().truncate().child(label)
                             .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx)))
                         .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child(failure.error.clone())));
                 }

@@ -125,6 +125,15 @@ pub(crate) fn status_layout(width: f32) -> StatusLayout {
     }
 }
 
+/// Offset relative to the work area, initial extent and resize floor.
+/// High DPI and remote sessions can leave less than the usual minimum.
+pub(crate) fn window_axis(available: f32, preferred: f32, minimum: f32) -> (f32, f32, f32) {
+    let available = available.max(1.);
+    let floor = minimum.min(available);
+    let extent = (available * 0.92).min(preferred).max(floor);
+    ((available - extent) * 0.5, extent, floor)
+}
+
 /// Modal card limits. Preserve space for its frame at every window size.
 pub(crate) fn dialog_geometry(width:f32,height:f32,wanted_width:f32,wanted_height:f32)->(f32,f32){
     ((width-POPUP_MARGIN*2.).max(0.).min(wanted_width),
@@ -145,6 +154,13 @@ pub(crate) fn palette_geometry(viewport_height: f32) -> (f32,f32,f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_geometry_stays_in_work_area_at_high_dpi() {
+        assert_eq!(window_axis(420.,860.,480.),(0.,420.,420.));
+        assert_eq!(window_axis(500.,860.,480.),(10.,480.,480.));
+        assert_eq!(window_axis(1920.,1360.,760.),(280.,1360.,760.));
+    }
 
     #[test]
     fn shared_controls_keep_beta_105_geometry() {

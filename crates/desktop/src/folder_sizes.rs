@@ -159,15 +159,23 @@ impl FolderSizes {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Process a batch in one pass over cached sizes, including ancestors
+    /// of edited files and descendants of moved trees.
+    pub(crate) fn invalidate_batch(&mut self, changed: &HashSet<PathBuf>, parents: &HashSet<PathBuf>) {
+        if changed.is_empty() || (self.known.is_empty() && self.running.is_empty()) { return; }
+        let ancestors: HashSet<_> = parents.iter().flat_map(|p| p.ancestors()).collect();
+        self.invalidate(|p| ancestors.contains(p) || p.ancestors().any(|a| changed.contains(a)));
+    }
+
     fn invalidate(&mut self, changed: impl Fn(&Path) -> bool) {
-        let paths: Vec<_> = self.known.keys().chain(self.running.keys())
-            .filter(|path| changed(path)).cloned().collect::<HashSet<_>>().into_iter().collect();
+        let paths: HashSet<_> = self.known.keys().chain(self.running.keys())
+            .filter(|path| changed(path)).cloned().collect();
         if paths.is_empty() { return; }
         if let Some(s) = &mut self.selection { s.paths = Weak::new(); }
+        self.queue.retain(|p| !paths.contains(p));
         for path in paths {
             if let Some(parent) = path.parent() { self.scheduled.remove(parent); }
             self.known.remove(&path);
-            self.queue.retain(|p| p != &path);
             if let Some(token) = self.running.get(&path) {
                 token.store(true, Ordering::Relaxed);
             }
@@ -370,6 +378,21 @@ impl Explorer {
 mod tests {
     use super::*;
     fn path(name: &str) -> PathBuf { PathBuf::from("root").join(name) }
+
+    #[test]
+    fn transfer_batch_invalidates_ancestors_and_moved_trees_once() {
+        let mut state = FolderSizes::default();
+        for name in ["A", "A/sub", "A/sibling", "B/inner", "other"] {
+            state.known.insert(path(name), None);
+            state.queue.push_back(path(name));
+        }
+        let changed = HashSet::from([path("A/sub/file"), path("A/sub/other"), path("B")]);
+        let parents = changed.iter().map(|p| p.parent().unwrap().to_owned()).collect();
+        state.invalidate_batch(&changed, &parents);
+        assert_eq!(state.revision, 1);
+        assert_eq!(state.queue, VecDeque::from([path("A/sibling"), path("other")]));
+        assert_eq!(state.known.len(), 2);
+    }
 
     #[test]
     fn inspector_distinguishes_empty_files_from_uncounted_folders() {

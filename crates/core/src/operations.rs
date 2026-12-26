@@ -277,7 +277,7 @@ impl OperationQueue {
         journal: &crate::operation_journal::OperationJournal,
     ) -> Vec<(Plan, io::Result<Receipt>)> {
         let mut results = Vec::new();
-        control.begin_batch(self.pending.len());
+        control.begin_batch(self.pending.iter().filter(|p| p.counts_for_progress()).count());
         if let Some(total) = batch_size(&self.pending, control) { control.set_batch_total_bytes(total); }
         // Fail closed if another Filemanager process owns the executor lock.
         // Hold the lock for the entire batch, not one file at a time.
@@ -291,7 +291,7 @@ impl OperationQueue {
             }
         };
         while let Some(plan) = self.pending.pop_front() {
-            control.begin_item(&plan);
+            if plan.counts_for_progress() { control.begin_item(&plan); }
             let result = match journal.queue(&plan) {
                 Ok(id) => match journal.start(id) {
                     Ok(()) => {
@@ -309,7 +309,7 @@ impl OperationQueue {
                 },
                 Err(error) => Err(error),
             };
-            control.finish_item();
+            if plan.counts_for_progress() { control.finish_item(); }
             results.push((plan, result));
         }
         results
@@ -319,14 +319,14 @@ impl OperationQueue {
         &mut self, control: &CopyControl
     ) -> Vec<(Plan, io::Result<Receipt>)> {
         let mut results = Vec::new();
-        control.begin_batch(self.pending.len());
+        control.begin_batch(self.pending.iter().filter(|p| p.counts_for_progress()).count());
         if let Some(total) = batch_size(&self.pending, control) { control.set_batch_total_bytes(total); }
         while let Some(plan) = self.pending.pop_front() {
-            control.begin_item(&plan);
+            if plan.counts_for_progress() { control.begin_item(&plan); }
             // Never re-prepare a changed source. Cancellation also rejects
             // remaining queued items; the Drop Zone preserves failures.
             let result = control.check().and_then(|_| plan.execute_with_control(control));
-            control.finish_item();
+            if plan.counts_for_progress() { control.finish_item(); }
             results.push((plan, result));
         }
         results
@@ -453,6 +453,12 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 impl Plan {
+    // A copy merge marker only verifies a pair of existing directories.
+    // A move marker actually removes an emptied source directory.
+    fn counts_for_progress(&self) -> bool {
+        self.action != Action::Copy || self.merge_target.is_none()
+    }
+
     pub fn prepare(action: Action, source: &Path, destination: Option<&Path>) -> io::Result<Self> {
         Self::prepare_inner(action, source, destination, false)
     }
@@ -1425,7 +1431,11 @@ mod tests {
             let mut zone = DropZone::default();
             zone.add(&src).unwrap();
             let review = zone.conflict_details(&out, usize::MAX);
-            let results = zone.transfer_with_replacements(Action::Copy, &out, &CopyControl::default(), &journal, Some(&review));
+            let control = CopyControl::default();
+            let results = zone.transfer_with_replacements(Action::Copy, &out, &control, &journal, Some(&review));
+            let progress = control.progress();
+            assert_eq!((progress.processed, progress.total), (1, 1));
+            assert_eq!((progress.batch_bytes, progress.batch_total_bytes), (3, 3));
             for (_, result) in results {
                 let receipt = result.unwrap();
                 if !receipt.merged_directory() { undo.push(receipt); }

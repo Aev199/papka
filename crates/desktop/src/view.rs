@@ -5078,27 +5078,36 @@ impl Explorer {
             recycle: prompt.recycle,
             total: conflicts.len(),
             lines: prompt.lines.clone(),
+            summary: prompt.summary,
         })
     }
     fn conflict_dialog(&self,state:&crate::popup_motion::Conflict,phase:crate::popup_motion::Phase,window:&Window,cx:&mut Context<Self>)->AnyElement {
-        let (card_width,card_height)=ui::dialog_geometry(window.viewport_size().width/px(1.),window.viewport_size().height/px(1.),460.,f32::MAX);
+        let (card_width,card_height)=ui::dialog_geometry(window.viewport_size().width/px(1.),window.viewport_size().height/px(1.),540.,f32::MAX);
         let id=state.id;
         let recycle=state.recycle;
         let target = state.target.clone();
         let cursor = state.cursor;
         let lines = state.lines.clone();
-        let merging = lines.iter().any(|line| line.0);
+        let summary = state.summary;
+        let warning = summary.incompatible > 0 || summary.newer_at_destination > 0 || (!recycle && summary.files > 0);
         let list = uniform_list(("conflict-lines", id as usize), state.total, move |range,_,_| {
             range.map(|index| {
                 let (folder,path,note) = &lines[index];
                 let source = path.display().to_string();
+                let parent = path.parent().map(|dir| {
+                    let full = dir.display().to_string();
+                    crate::messages::folder_tail(&full).unwrap_or(full)
+                }).unwrap_or_default();
                 div().id(("conflict-source",index))
                     .when(cursor == Some(index), |row| row.bg(rgb(ACCENT_SOFT)))
                     .h(px(44.)).flex().items_center().gap_2().px_2()
                     .tooltip(move |window,cx| Tooltip::new(source.clone()).build(window,cx))
                     .child(small_icon(if *folder{"fm/folder-fill.svg"}else{"fm/file.svg"},TEXT_MUTED))
-                    .child(div().flex().flex_col().min_w_0().child(div().truncate().child(browser::display_name(path)))
-                        .when(!note.is_empty(),|d|d.child(div().truncate().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).child(note.clone()))))
+                    .child(div().flex().flex_col().flex_1().min_w_0()
+                        .child(div().flex().items_center().gap_2().min_w_0()
+                            .child(div().min_w_0().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(browser::display_name(path)))
+                            .child(div().max_w(px(card_width * 0.42)).min_w_0().truncate().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_MUTED)).child(parent)))
+                        .when(!note.is_empty(),|d|d.child(div().truncate().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_MUTED)).child(note.clone()))))
             }).collect::<Vec<_>>()
         }).track_scroll(&state.scroll).flex_1().min_h_0().w_full().pr(px(12.)).bg(rgb(SURFACE))
             .text_size(px(ui::SECONDARY_TEXT));
@@ -5116,16 +5125,12 @@ impl Explorer {
                 .child(div().id("conflict-destination").truncate().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT))
                     .child(format!("Куда: {destination}"))
                     .tooltip(move |window,cx| Tooltip::new(target.clone()).build(window,cx))))
-            .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(if recycle {TEXT_MUTED} else {DANGER})).child(
-                match (merging,recycle) {
-                    (true,true) => "Папки объединятся. Заменённые файлы попадут в Корзину. Остальные сохранятся.",
-                    (true,false) => "Папки объединятся. Совпавшие файлы заменятся безвозвратно. Остальные сохранятся.",
-                    (false,true) => "Прежние файлы попадут в Корзину.",
-                    (false,false) => "Здесь нет Корзины. Прежние файлы заменятся безвозвратно.",
-                }))
+            .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(if warning {DANGER} else {TEXT_MUTED}))
+                .child(summary.hint(recycle)))
             .child(list)
-            .child(text_button("conflict-replace",if merging { "Объединить папки и заменить файлы" } else if recycle{"Заменить файлы"}else{"Заменить файлы безвозвратно"},if recycle {ButtonKind::Ghost} else {ButtonKind::Danger})
-                .on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::Replace,cx))))
+            .when_some(summary.action(recycle), |dialog, label| dialog.child(
+                text_button("conflict-replace",label,if warning {ButtonKind::Danger} else {ButtonKind::Ghost})
+                    .on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::Replace,cx)))))
             .child(div().flex().justify_end().gap_2()
                 .child(text_button("conflict-cancel","Отмена",ButtonKind::Ghost).on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::Cancel,cx))))
                 .child(text_button("conflict-skip","Пропустить",ButtonKind::Ghost).on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::Skip,cx))))
@@ -5720,6 +5725,11 @@ impl Render for Explorer {
         let tips = self.name_tips.clone();
         root = root.child(gpui::canvas(move |_, window, _| tips.finish(window), |_, _, _, _| {}).absolute().size_0());
         let now=std::time::Instant::now();let animate=crate::theme::animations();
+        // Background jobs remain visible below every modal and context menu.
+        let transfer=self.transfer_panel_presentation(self.motion.surfaces.transfer.last());
+        if let Some((state,phase))=self.motion.surfaces.transfer.sample(transfer,now,animate) {
+            if phase.active {window.request_animation_frame();}root=root.child(self.transfer_panel(&state,phase,cx));
+        }
         if self.context_menu.is_none() && (self.palette.is_some() || self.settings.is_some() || self.dialog_content().is_some() || self.tour.is_some() || self.comparison.is_some() || self.about_open || self.bulk_rename.is_some() || !self.bulk_rename_errors.is_empty() || self.transfers.pending.is_some() || self.updates.dialog || self.version_editing.is_some()) {
             self.motion.surfaces.menu=Default::default();
         }
@@ -5756,10 +5766,6 @@ impl Render for Explorer {
         if let Some((_,phase))=self.motion.surfaces.about.sample(self.about_open.then_some(()),now,animate) {
             if phase.active {window.request_animation_frame();}
             root=root.child(self.about_panel(phase,cx));
-        }
-        let transfer=self.transfer_panel_presentation(self.motion.surfaces.transfer.last());
-        if let Some((state,phase))=self.motion.surfaces.transfer.sample(transfer,now,animate) {
-            if phase.active {window.request_animation_frame();}root=root.child(self.transfer_panel(&state,phase,cx));
         }
         let update=(self.updates.dialog && !matches!(self.updates.phase,crate::updates::Phase::Idle|crate::updates::Phase::Checking)).then(||self.updates.phase.clone());
         if let Some((state,phase))=self.motion.surfaces.update.sample(update,now,animate) {
