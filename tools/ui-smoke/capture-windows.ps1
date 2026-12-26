@@ -233,6 +233,45 @@ while True:
         @([Windows.Forms.Clipboard]::GetFileDropList() | Sort-Object)
     }
     if ($ProfileDirectory -eq 'Papka-Test') {
+        # Exercise the actual Windows file-drop clipboard, conflict overlay
+        # and keyboard cancellation. Use only this job's temporary fixtures.
+        $incoming = Join-Path $sample 'Incoming'
+        New-Item -ItemType Directory -Path $incoming | Out-Null
+        $leaf = 'План ограждения.dwg'
+        $newFile = Join-Path $incoming $leaf
+        $existingFile = Join-Path $folder $leaf
+        [IO.File]::WriteAllText($newFile, 'incoming')
+        [IO.File]::SetLastWriteTimeUtc($newFile, [DateTime]::UtcNow.AddDays(-2))
+        $drop = [Collections.Specialized.StringCollection]::new()
+        [void]$drop.Add($newFile)
+        [Windows.Forms.Clipboard]::SetFileDropList($drop)
+        Save-Window '47-before-review'
+        Send-Key '^v'
+        Send-Key '{END}'
+        Save-Frame '48-review-newer' 1
+        Send-Key '{ESC}'
+        Save-Window '49-after-review'
+        $before = [Drawing.Bitmap]::new((Join-Path $out '47-before-review.png'))
+        $during = [Drawing.Bitmap]::new((Join-Path $out '48-review-newer.png'))
+        $after = [Drawing.Bitmap]::new((Join-Path $out '49-after-review.png'))
+        try {
+            $overlayPixels = 0
+            $cx = [int]($before.Width / 2)
+            $cy = [int]($before.Height / 2)
+            for ($x = $cx - 200; $x -lt $cx + 200; $x += 5) {
+                for ($y = $cy - 90; $y -lt $cy + 90; $y += 5) {
+                    $a = $before.GetPixel($x,$y).ToArgb()
+                    if ($a -eq $after.GetPixel($x,$y).ToArgb() -and $a -ne $during.GetPixel($x,$y).ToArgb()) {
+                        $overlayPixels++
+                    }
+                }
+            }
+            if ($overlayPixels -lt 100) { throw 'Conflict dialog did not open and close on Escape' }
+        } finally { $before.Dispose(); $during.Dispose(); $after.Dispose() }
+        if ((Get-Item $existingFile).Length -ne 0 -or [IO.File]::ReadAllText($newFile) -ne 'incoming') {
+            throw 'Conflict review changed an unconfirmed file'
+        }
+        [Windows.Forms.Clipboard]::Clear()
         # Only touch the disposable profile. Verify the actual clipboard paths
         # after virtual scrolling, refresh and reversing the selection direction.
         $large = Join-Path $folder 'focus-b'
