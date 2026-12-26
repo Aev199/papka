@@ -379,8 +379,28 @@ fn is_cross_volume_error(error: &io::Error) -> bool {
 pub(crate) fn safe_rename(source: &Path, destination: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-    let from = source.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>();
-    let to = destination.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>();
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        use std::path::{Component, Prefix};
+        let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if name.contains(&0) { return Err(invalid("Path contains a NUL character")); }
+        // MoveFileExW does not get Rust's automatic long-path handling.
+        // Preserve verbatim paths and do not resolve mapped drives or DFS.
+        if name.len() >= 260 {
+            let absolute = std::path::absolute(path)?;
+            let raw = absolute.as_os_str().encode_wide();
+            if let Some(Component::Prefix(prefix)) = absolute.components().next() {
+                name = match prefix.kind() {
+                    Prefix::Disk(_) => r"\\?\".encode_utf16().chain(raw).collect(),
+                    Prefix::UNC(_, _) => r"\\?\UNC\".encode_utf16().chain(raw.skip(2)).collect(),
+                    _ => raw.collect(),
+                };
+            }
+        }
+        name.push(0);
+        Ok(name)
+    }
+    let from = wide(source)?;
+    let to = wide(destination)?;
     if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
         Err(io::Error::last_os_error())
     } else { Ok(()) }
@@ -1284,7 +1304,21 @@ pub fn free_destination(target: &Path, name: &Path, reserved: &[PathBuf]) -> Pat
     }
     let stem = name.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let extension = name.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    (2..).map(|n| target.join(format!("{stem} ({n}){extension}")))
+    (2..).map(|n| {
+        // Leave room for the suffix without splitting a UTF-16 pair.
+        let suffix = format!(" ({n})");
+        let mut base = stem.as_str();
+        let mut ext = extension.as_str();
+        let units = |text: &str| if cfg!(windows) { text.encode_utf16().count() } else { text.len() };
+        while units(base) + suffix.len() + units(ext) > 255 {
+            if let Some((end, _)) = base.char_indices().next_back().filter(|(i, _)| *i > 0) {
+                base = &base[..end];
+            } else if let Some((end, _)) = ext.char_indices().next_back() {
+                ext = if end <= 1 { "" } else { &ext[..end] };
+            } else { break; }
+        }
+        target.join(format!("{base}{suffix}{ext}"))
+    })
         .find(|candidate| !taken(candidate))
         .expect("an unbounded range always yields a free name")
 }
@@ -1329,6 +1363,15 @@ mod tests {
         let pruned = copying.prune_for(&target, false);
         assert!(pruned.in_place.is_empty());
         assert_eq!(copying.items().len(), 2);
+    }
+
+    #[test]
+    fn numbered_copy_fits_the_component_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = format!("{}.txt", "a".repeat(251));
+        let full = tmp.path().join(&name);
+        let numbered = free_destination(tmp.path(), Path::new(&name), &[full]);
+        assert_eq!(numbered, tmp.path().join(format!("{} (2).txt", "a".repeat(247))));
     }
 
     #[test]
