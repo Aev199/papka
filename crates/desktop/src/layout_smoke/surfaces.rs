@@ -80,7 +80,7 @@ fn check_inspector_target(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,f
         ui.marked=paths.to_vec().into();
         ui.selected=paths.last().cloned();
     });
-    for action in ["group-stage","choose-label","group-recycle","group-rename"] {
+    for action in ["group-stage","choose-label","group-paths","group-rename"] {
         select(cx,files);
         draw(win,cx);
         let hit=rect(action).center();

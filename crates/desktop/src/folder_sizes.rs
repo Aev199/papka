@@ -34,6 +34,7 @@ struct SelectionSize {
     listing: Weak<filemanager_core::browser::Listing>,
     search: Option<(u64, usize)>,
     folders: HashSet<PathBuf>,
+    breakdown: Option<(usize,usize,String)>,
     pending: HashSet<PathBuf>,
     bytes: u64,
     partial: bool,
@@ -82,6 +83,10 @@ impl FolderSizes {
                 if self.requested.contains(p) { 0 } else if selected(p) { 1 } else { 2 }
             });
         }
+    }
+
+    pub(crate) fn breakdown(&self) -> Option<&(usize,usize,String)> {
+        self.selection.as_ref()?.breakdown.as_ref()
     }
 
     pub(crate) fn selected_details(
@@ -221,13 +226,23 @@ impl Explorer {
         } else { None };
         let paths = Arc::downgrade(&self.marked.drag_snapshot());
         let snapshot = listing.map(Arc::downgrade).unwrap_or_default();
-        if let Some(s) = &self.sizes.selection && s.paths.ptr_eq(&paths)
+        let details = self.show_inspector && !self.operation_review;
+        if let Some(s) = &self.sizes.selection && (!details || s.breakdown.is_some()) && s.paths.ptr_eq(&paths)
             && s.listing.ptr_eq(&snapshot) && s.search == search { return Some(s.label()); }
         let mut sum = SelectionSize { paths, listing: snapshot, search, ..Default::default() };
         let mut found = 0;
+        let mut folders = 0;
+        let mut types = HashMap::new();
         let mut include = |path: &Path, directory: bool, link: bool, bytes: u64| {
             if !self.marked.contains(path) { return; }
             found += 1;
+            if details {
+                if directory { folders += 1; }
+                else {
+                    let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+                    *types.entry(ext).or_insert(0) += 1;
+                }
+            }
             // Search results can include a selected folder and its descendants.
             if search.is_some() && path.ancestors().skip(1).any(|p| self.marked.contains(p)) { return; }
             if !directory { sum.bytes = sum.bytes.saturating_add(bytes); }
@@ -247,6 +262,7 @@ impl Explorer {
             self.sizes.replace_selection(None);
             return None;
         }
+        if details { sum.breakdown = Some((found - folders, folders, crate::inspector::file_types(types))); }
         let label = sum.label();
         self.sizes.replace_selection(Some(sum));
         self.run_size_queue(cx);

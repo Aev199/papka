@@ -31,7 +31,7 @@ pub(crate) fn button_probe(button: gpui::Stateful<gpui::Div>, id: &gpui::Element
     if let gpui::ElementId::Name(name) = id {
         for key in ["empty-action","dialog-cancel","dialog-confirm","card-add","card-cancel","card-save","transfer-copy-errors","transfer-retry","conflict-keep","conflict-replace","conflict-cancel","comparison-left","comparison-right",
                     "comparison-cancel","comparison-overwrite","comparison-close","comparison-again","bulk-apply","bulk-cancel",
-                    "group-stage","group-recycle","group-rename","cancel-settings"] {
+                    "group-stage","group-paths","group-rename","cancel-settings"] {
             if name.as_ref() == key { return button.child(probe(key)); }
         }
     }

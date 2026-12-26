@@ -17,9 +17,53 @@ pub(crate) struct InspectorState {
     pub(crate) details_busy: bool,
     pub(crate) thumbnail_busy: bool,
     thumbnail_owner: Arc<()>,
-    pub(crate) history: Vec<Event>,
+    pub(crate) details_visible: bool,
+    pub(crate) show_changes: bool,
+    pub(crate) include_hidden: bool,
+    pub(crate) folder: Option<FolderBrief>,
     /// Other files that are versions of the selected document, newest first.
     pub(crate) versions: Vec<filemanager_core::versions::Member>,
+}
+
+/// The folder preview samples only immediate local children. A sample
+/// never supplies a recursive size or claims to cover a larger folder.
+pub(crate) struct FolderBrief {
+    pub files: usize,
+    pub folders: usize,
+    pub truncated: bool,
+    pub latest: Vec<browser::Entry>,
+    pub types: String,
+}
+
+pub(crate) fn file_types(counts: HashMap<String,usize>) -> String {
+    let mut counts: Vec<_> = counts.into_iter().collect();
+    counts.sort_unstable_by(|a,b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let rest: usize = counts.iter().skip(3).map(|(_,n)| n).sum();
+    let mut labels: Vec<_> = counts.into_iter().take(3).map(|(ext,n)| {
+        let ext = if ext.is_empty() { "без расширения".into() } else { ext.to_uppercase() };
+        format!("{ext} × {n}")
+    }).collect();
+    if rest > 0 { labels.push(format!("ещё {rest}")); }
+    labels.join(" · ")
+}
+
+impl FolderBrief {
+    pub fn from_listing(listing: browser::Listing, show_hidden: bool) -> Self {
+        let mut folders = 0;
+        let mut types = HashMap::new();
+        let mut files = Vec::new();
+        for e in listing.entries {
+            if e.hidden && !show_hidden { continue; }
+            if e.is_directory { folders += 1; continue; }
+            *types.entry(e.extension().unwrap_or_default()).or_insert(0) += 1;
+            files.push(e);
+        }
+        let total = files.len();
+        files.retain(|e| e.modified.is_some() && !e.is_symlink);
+        files.sort_by_key(|e| std::cmp::Reverse(e.modified));
+        files.truncate(3);
+        Self { files: total, folders, truncated: listing.truncated, latest: files, types: file_types(types) }
+    }
 }
 
 impl InspectorState {
@@ -37,7 +81,7 @@ impl InspectorState {
         self.selection.clear();
         self.preview=None;self.thumbnail=None;
         self.thumbnail_ready=false;self.thumbnail_failed=false;
-        self.history.clear();self.versions.clear();
+        self.folder=None;self.versions.clear();
         self.loading=self.path.is_some();
         true
     }
@@ -53,6 +97,22 @@ impl InspectorState {
 #[cfg(test)]
 mod state_tests {
     use super::*;
+    #[test]
+    fn folder_brief_is_bounded_and_respects_hidden_files() {
+        let entry = |name: &str, n: u64| browser::Entry {
+            path: name.into(), name: name.into(), hidden: n == 9, is_directory: n == 0,
+            size: n, modified: Some(std::time::UNIX_EPOCH + Duration::from_secs(n)),
+            is_symlink: false, origin: None,
+        };
+        let brief = FolderBrief::from_listing(browser::Listing { truncated: true,
+            entries: vec![entry("child",0),entry("a.dwg",1),entry("b.DWG",3),entry("c.pdf",4),
+                          entry("d.xlsx",2),entry("secret.xlsx",9)] }, false);
+        assert_eq!((brief.files,brief.folders), (4,1));
+        assert!(brief.truncated);
+        assert_eq!(brief.types,"DWG × 2 · PDF × 1 · XLSX × 1");
+        assert_eq!(brief.latest.iter().map(|e|e.name.as_str()).collect::<Vec<_>>(), ["c.pdf","b.DWG","d.xlsx"]);
+    }
+
     #[test]
     fn retiring_an_inspector_thumbnail_cancels_it_without_releasing_its_slot_early() {
         let mut state = InspectorState::default();
@@ -100,7 +160,7 @@ mod state_tests {
 
 impl Explorer {
     pub(crate) fn load_selected_thumbnail(&mut self, cx: &mut Context<Self>) {
-        if self.inspector.path != self.selected || self.inspector.thumbnail_busy || self.inspector.thumbnail.is_some() || self.inspector.thumbnail_failed {
+        if !self.inspector.details_visible || self.inspector.path != self.selected || self.inspector.thumbnail_busy || self.inspector.thumbnail.is_some() || self.inspector.thumbnail_failed {
             return;
         }
         let Some(path) = self.selected.clone().filter(|p| wants_shell_thumbnail(p) && !filemanager_core::archive::is_inside(p)) else {

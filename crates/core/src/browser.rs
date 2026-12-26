@@ -458,6 +458,22 @@ pub fn list_directory(dir: &Path, limit: usize) -> io::Result<Listing> {
     Ok(Listing { entries, truncated })
 }
 
+/// A bounded first-level sample for the inspector. Avoid resolving links
+/// to other volumes and shares while browsing a local folder.
+pub fn inspector_sample(dir: &Path) -> io::Result<Listing> {
+    crate::folder_copy::reject_link(dir)?;
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    for (i, item) in fs::read_dir(dir)?.enumerate() {
+        if i == 256 { truncated = true; break; }
+        let Ok(item) = item else { truncated = true; continue };
+        let Ok(meta) = item.metadata() else { truncated = true; continue };
+        if meta.file_type().is_symlink() { truncated = true; continue; }
+        entries.push(Entry::from_metadata(&item, &meta));
+    }
+    Ok(Listing { entries, truncated })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

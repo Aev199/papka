@@ -97,7 +97,8 @@ impl Feed {
 impl Explorer {
     /// Reads the feed for the active pane's folder when it is out of date.
     pub(crate) fn load_feed(&mut self, cx: &mut Context<Self>) {
-        if !self.show_inspector || self.feed.loading { return; }
+        if !self.show_inspector || self.operation_review || self.feed.loading || self.marked.len() > 1
+            || (self.selected.is_some() && !self.inspector.show_changes && self.feed.editing.is_none()) { return; }
         let Some(journal) = self.journal.clone() else { return };
         let folder = self.pane_path(self.active_side());
         let period = self.feed.period;

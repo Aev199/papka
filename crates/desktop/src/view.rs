@@ -3422,15 +3422,19 @@ impl Explorer {
         }
 
         if self.marked.len() > 1 {
-            let summary = self.marked[0].parent()
-                .and_then(|folder| self.dirs.cache.get(folder))
-                .and_then(|listing| self.sizes.selected_details(listing,&self.marked));
-            let (files,folders,size) = summary.map(|(f,d,s)|(f.to_string(),d.to_string(),s))
-                .unwrap_or_else(|| ("—".into(),"—".into(),"—".into()));
-            let incomplete = size == "—" || size.starts_with('≥');
+            let size = self.selection_volume(true, cx);
+            let (files, folders, size, types) = if let (Some(size),Some((f,d,types))) = (size,self.sizes.breakdown()) {
+                (f.to_string(),d.to_string(),size,types.clone())
+            } else {
+                let summary = self.marked[0].parent().and_then(|folder| self.dirs.cache.get(folder))
+                    .and_then(|listing| self.sizes.selected_details(listing,&self.marked));
+                summary.map(|(f,d,s)|(f.to_string(),d.to_string(),s,String::new()))
+                    .unwrap_or_else(|| ("—".into(),"—".into(),"—".into(),String::new()))
+            };
+            let incomplete = size == "—" || size.starts_with('≥') || size == "Считаем…";
             let tab = self.browser.active_tab().id();
             let stage = self.marked.drag_snapshot();
-            let recycle = stage.clone();
+            let paths = stage.clone();
             let rename = stage.clone();
             let labels = stage.clone();
             return panel
@@ -3438,8 +3442,8 @@ impl Explorer {
                     .child(icon("fm/layers.svg", TEXT_MUTED))
                     .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(format!("Выбрано: {}", self.marked.len()))))
                 .child(div().flex().flex_col().gap_1p5()
-                    .child(property("Файлов", files))
-                    .child(property("Папок", folders))
+                    .child(property("Состав", format!("Файлов {files} · Папок {folders}")))
+                    .when(!types.is_empty(), |d| d.child(property("Типы", types)))
                     .child(chrome_control("group-size").child(property("Размер",size))
                         .when(incomplete,|row|row.tooltip(|window,cx|
                             Tooltip::new("Размер известен не для всех элементов. Знак ≥ означает нижнюю границу.").build(window,cx))))
@@ -3451,10 +3455,9 @@ impl Explorer {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.inspector_targets(tab,&stage) { this.stage(cx); }
                         })))
-                    .child(text_button("group-recycle", "Удалить…", ButtonKind::Ghost)
-                        .tooltip(|window,cx| Tooltip::new("Сначала появится подтверждение. Если Корзина недоступна, удаление будет безвозвратным.").build(window,cx))
+                    .child(text_button("group-paths", if width < 260. { "Пути" } else { "Копировать пути" }, ButtonKind::Ghost)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.inspector_targets(tab,&recycle) { this.recycle(cx); }
+                            if this.inspector_targets(tab,&paths) { this.copy_paths(&paths,crate::CopyAs::Path,cx); }
                         }))))
                 .child(text_button("group-rename", "Переименовать…", ButtonKind::Ghost).w_full()
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -3491,16 +3494,75 @@ impl Explorer {
         );
         match &selected_entry {
             Some(entry) => {
+                let tab = self.browser.active_tab().id();
+                let selected = entry.path.clone();
+                let other = selected.clone();
+                if entry.is_directory {
+                    if let Some(brief) = self.inspector.folder.as_ref().filter(|_| self.inspector.path.as_ref() == Some(&entry.path)) {
+                        let mut contents = div().flex().flex_col().gap_1().flex_none()
+                            .child(property("Внутри", format!("Файлов {} · Папок {}", brief.files, brief.folders)))
+                            .when(!brief.types.is_empty(), |d| d.child(property("Типы", brief.types.clone())));
+                        if brief.truncated {
+                            contents = contents.child(div().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_MUTED))
+                                .child("Показана часть содержимого"));
+                        }
+                        if !brief.latest.is_empty() {
+                            contents = contents.child(div().pt_1().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
+                                .child(if brief.truncated { "Файлы из папки" } else { "Недавно изменены" }));
+                        }
+                        for (index, child) in brief.latest.iter().enumerate() {
+                            let folder = entry.path.clone();
+                            let path = child.path.clone();
+                            let (symbol, tint) = entry_icon(child);
+                            let name = child.name.clone();
+                            contents = contents.child(div().id(("inspector-child",index)).flex().items_center().gap_1()
+                                .min_w_0().h(px(26.)).rounded_sm().cursor_pointer().hover(|s|s.bg(rgb(HOVER)))
+                                .tooltip(move |window,cx|Tooltip::new(name.clone()).build(window,cx))
+                                .child(small_icon(symbol,tint))
+                                .child(div().flex_1().min_w_0().truncate().text_size(px(ui::SECONDARY_TEXT)).child(child.name.clone()))
+                                .child(div().text_color(rgb(TEXT_MUTED)).text_size(px(ui::CAPTION_TEXT)).child(format_size(child.size)))
+                                .on_click(cx.listener(move |this,_,_,cx| {
+                                    if this.inspector_targets(tab,std::slice::from_ref(&folder)) {
+                                        this.navigate_side(this.active_side(), &folder, Some(path.clone()), cx);
+                                    }
+                                })));
+                        }
+                        panel = panel.child(contents);
+                    }
+                    panel = panel.child(div().flex().gap_1()
+                        .child(text_button("inspect-tab","Во вкладке",ButtonKind::Ghost).flex_1()
+                            .on_click(cx.listener(move |this,_,_,cx| {
+                                if this.inspector_targets(tab,std::slice::from_ref(&selected)) { this.open_in_new_tab(&selected,cx); }
+                            })))
+                        .child(text_button("inspect-beside",if width < 260. { "Рядом" } else { "Открыть рядом" },ButtonKind::Ghost).flex_1()
+                            .on_click(cx.listener(move |this,_,_,cx| {
+                                if this.inspector_targets(tab,std::slice::from_ref(&other)) { this.open_in_other_pane(&other,cx); }
+                            }))));
+                } else {
+                    panel = panel.child(self.preview_section(entry))
+                        .child(div().flex().gap_1()
+                            .child(text_button("inspect-expand","Просмотр",ButtonKind::Ghost).flex_1()
+                                .tooltip(|window,cx| Tooltip::new("Расширенный просмотр · Пробел").build(window,cx))
+                                .on_click(cx.listener(move |this,_,_,cx| {
+                                    if this.inspector_targets(tab,std::slice::from_ref(&selected)) { this.toggle_quick_look(cx); }
+                                })))
+                            .child(text_button("inspect-open","Открыть",ButtonKind::Ghost).flex_1()
+                                .on_click(cx.listener(move |this,_,_,cx| {
+                                    if this.inspector_targets(tab,std::slice::from_ref(&other)) { this.open_entry(other.clone(),false,this.active_side(),cx); }
+                                }))));
+                }
                 let mut props = div().flex().flex_col().gap_1p5();
                 if !entry.is_directory {
                     props = props.child(property("Размер", format_size(entry.size)));
                 } else if let Some(Some(size)) = self.sizes.known.get(&entry.path) {
                     props = props.child(property("Размер", format!("{}{}", if size.complete { "" } else { "не меньше " }, format_size(size.bytes))))
-                        .child(property("Содержит", format!("файлов: {}, папок: {}", size.files, size.folders)));
-                } else if entry.origin.is_some() {
+                        .child(property("Всего", format!("Файлов {} · Папок {}", size.files, size.folders)));
+                } else if self.sizes.known.contains_key(&entry.path) {
+                    props = props.child(property("Размер", "Считаем…".into()));
+                } else if entry.origin.is_some() && !entry.is_symlink {
                     let target = vec![entry.path.clone()];
                     props = props.child(div().child(text_button("inspector-measure", "Посчитать размер", ButtonKind::Ghost)
-                        .on_click(cx.listener(move |this,_,_,cx| this.measure_folders(target.clone(), cx)))));
+                        .on_click(cx.listener(move |this,_,_,cx| { if this.inspector_targets(tab,&target) { this.measure_folders(target.clone(), cx); } }))));
                 }
                 if let Some(modified) = entry.modified {
                     props = props.child(property("Изменён", format_time(modified)));
@@ -3514,23 +3576,12 @@ impl Explorer {
                     .child(div().id("inspector-path").flex_1().min_w_0().truncate().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
                         .child(tip.clone()).tooltip(move |window,cx|Tooltip::new(tip.clone()).build(window,cx)))
                     .child(icon_button("inspector-copy-path","fm/copy.svg","Копировать путь",false,true)
-                        .on_click(cx.listener(move |this,_,_,cx|this.copy_path(&copy_target,cx)))));
-                if let Some(label) = self.undo_stack.last().and_then(crate::Undo::command_label) {
-                    let tip = format!("{label} (Ctrl+Z)");
-                    panel = panel.child(
-                        text_button("undo-last", label, ButtonKind::Ghost).min_w_0()
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                            .on_click(cx.listener(|this, _, _, cx| this.undo_last(cx)))
-                    );
-                }
-                panel = panel.child(self.preview_section(entry));
-                if filemanager_core::preview_host::supports_document(&entry.path) {
+                        .on_click(cx.listener(move |this,_,_,cx| { if this.inspector_targets(tab,std::slice::from_ref(&copy_target)) { this.copy_path(&copy_target,cx); } }))));
+                if !entry.is_directory && filemanager_core::preview_host::supports_document(&entry.path) && !entry.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
                     let path = entry.path.clone();
-                    panel = panel.child(text_button("document-preview-open", "Просмотреть документ", ButtonKind::Ghost)
+                    panel = panel.child(text_button("document-preview-open", "Просмотр Windows", ButtonKind::Ghost)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if path.extension().is_some_and(|e|e.eq_ignore_ascii_case("pdf")) {
-                                this.expand_pdf(&path,cx);
-                            } else {this.open_document_preview(path.clone(), cx);}
+                            if this.inspector_targets(tab,std::slice::from_ref(&path)) { this.open_document_preview(path.clone(), cx); }
                         })));
                 }
             }
@@ -3554,7 +3605,17 @@ impl Explorer {
             }
         }
         panel = panel.child(self.versions_section(cx));
-        panel = panel.child(self.feed_section(cx));
+        if self.selected.is_some() && self.feed.editing.is_none() {
+            let open = self.inspector.show_changes;
+            panel = panel.child(div().id("inspect-changes").flex().items_center().gap_1().h(px(28.)).cursor_pointer()
+                .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
+                .child(small_icon(if open { "fm/chevron-down.svg" } else { "fm/chevron-right.svg" }, TEXT_MUTED))
+                .child("Изменения в папке")
+                .on_click(cx.listener(|this,_,_,cx| { this.inspector.show_changes = !this.inspector.show_changes; cx.notify(); })));
+        }
+        if self.selected.is_none() || self.inspector.show_changes || self.feed.editing.is_some() {
+            panel = panel.child(self.feed_section(cx));
+        }
         panel.into_any_element()
     }
 
@@ -3599,6 +3660,9 @@ impl Explorer {
         let current = self.inspector.path.as_ref() == Some(&entry.path);
         let visual = !entry.is_directory && crate::wants_shell_thumbnail(&entry.path)
             && entry.origin.is_some();
+        if current && !entry.is_directory && entry.size == 0 && entry.origin.is_some() {
+            return div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child("Файл пуст").into_any_element();
+        }
         if visual && current {
             let mut frame = div().w_full().h(px(ui::INSPECTOR_PREVIEW_HEIGHT)).p_1().flex_none()
                 .rounded(px(ui::PANEL_RADIUS)).bg(rgb(SURFACE)).border_1().border_color(rgb(BORDER))
@@ -3662,7 +3726,7 @@ impl Explorer {
         use crate::feed::PERIODS;
         let current = self.pane_path(self.active_side());
         let mut section = div().flex().flex_col().gap_1().pt_2().border_t_1().border_color(rgb(BORDER))
-            .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child(format!("Изменения в «{}»", browser::display_name(&current))))
+            .when(self.selected.is_none() || self.feed.editing.is_some(), |d| d.child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child(format!("Изменения в «{}»", browser::display_name(&current)))))
             .child(div().flex().flex_wrap().gap_1().children(PERIODS.iter().enumerate().map(|(index, (label, _))| {
                 let chosen = index == self.feed.period;
                 div().id(("feed-period", index)).h(px(22.)).px_2().flex().items_center().rounded(px(ui::CONTROL_RADIUS)).cursor_pointer()
