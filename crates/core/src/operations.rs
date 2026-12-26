@@ -982,10 +982,18 @@ impl DropZone {
         // Expand merged trees before writing. Keep the top-level retry
         // path so a failed child never gets retried in the wrong directory.
         let mut roots = Vec::new();
+        let mut names = BatchNames::new(target, &self.sources);
         for source in std::mem::take(&mut self.sources) {
-            let destination = target.join(source.file_name().unwrap_or_default());
+            let (destination, numbered) = names.allocate(target, &source, false);
             let mut plans = Vec::new();
-            match plan_merge(action, &source, &destination, approved.as_ref(), control, &mut plans, 0) {
+            // Approval for the original name never authorizes overwriting
+            // a newly allocated name, even if a late writer claims it.
+            let prepared = if numbered {
+                Plan::prepare(action, &source, Some(&destination)).map(|plan| plans.push(plan))
+            } else {
+                plan_merge(action, &source, &destination, approved.as_ref(), control, &mut plans, 0)
+            };
+            match prepared {
                 Ok(()) => {
                     let root = Arc::new(source);
                     for plan in plans { queue.submit(plan); roots.push(root.clone()); }
@@ -1156,15 +1164,9 @@ impl DropZone {
         let mut results = Vec::new();
         let sources = std::mem::take(&mut self.sources);
         let mut queue = OperationQueue::default();
-        let mut reserved: Vec<PathBuf> = Vec::new();
+        let mut names = BatchNames::new(target, &sources);
         for source in &sources {
-            let name = source.file_name().unwrap_or_default();
-            let destination = if keep_both {
-                free_destination(target, Path::new(name), &reserved)
-            } else {
-                target.join(name)
-            };
-            reserved.push(destination.clone());
+            let (destination, _) = names.allocate(target, source, keep_both);
             match Plan::prepare(action, source, Some(&destination)) {
                 Ok(plan) => queue.submit(plan),
                 Err(error) => {
@@ -1182,6 +1184,37 @@ impl DropZone {
             results.push((plan.source, result));
         }
         results
+    }
+}
+
+// Two staged sources from different folders can have the same leaf.
+// Reserve all original names before numbering so a duplicate of a.txt
+// cannot take a later source's literal name "a (2).txt".
+struct BatchNames {
+    assigned: std::collections::HashSet<PathBuf>,
+    reserved: Vec<PathBuf>,
+}
+
+impl BatchNames {
+    fn new(target: &Path, sources: &[PathBuf]) -> Self {
+        Self {
+            assigned: Default::default(),
+            reserved: sources.iter().map(|p| target.join(p.file_name().unwrap_or_default())).collect(),
+        }
+    }
+
+    fn allocate(&mut self, target: &Path, source: &Path, keep_both: bool) -> (PathBuf, bool) {
+        let leaf = Path::new(source.file_name().unwrap_or_default());
+        let original = target.join(leaf);
+        let key = if cfg!(windows) {
+            PathBuf::from(leaf.to_string_lossy().to_lowercase())
+        } else { leaf.to_owned() };
+        if self.assigned.insert(key) && (!keep_both || fs::symlink_metadata(&original).is_err()) {
+            return (original, false);
+        }
+        let numbered = free_destination(target, leaf, &self.reserved);
+        self.reserved.push(numbered.clone());
+        (numbered, true)
     }
 }
 
@@ -1296,6 +1329,71 @@ mod tests {
         let pruned = copying.prune_for(&target, false);
         assert!(pruned.in_place.is_empty());
         assert_eq!(copying.items().len(), 2);
+    }
+
+    #[test]
+    fn duplicate_batch_names_preserve_both_sources_and_literal_numbered_names() {
+        for existing in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let out = tmp.path().join("out");
+            fs::create_dir(&out).unwrap();
+            let mut zone = DropZone::default();
+            for (dir, name) in [("first","a.txt"), ("second","a.txt"), ("third","a (2).txt")] {
+                let parent = tmp.path().join(dir);
+                fs::create_dir(&parent).unwrap();
+                let file = parent.join(name);
+                fs::write(&file, dir).unwrap();
+                zone.add(&file).unwrap();
+            }
+            let journal = crate::operation_journal::OperationJournal::open(tmp.path().join("audit")).unwrap();
+            let control = CopyControl::default();
+            let results = if existing {
+                fs::write(out.join("a.txt"), "original").unwrap();
+                let review = zone.conflict_details(&out, usize::MAX);
+                zone.transfer_with_replacements(Action::Copy, &out, &control, &journal, Some(&review))
+            } else {
+                zone.copy_to_audited(&out, &control, &journal)
+            };
+            assert_eq!(results.len(), 3);
+            assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+            for (name, data) in [("a.txt","first"), ("a (2).txt","third"), ("a (3).txt","second")] {
+                assert_eq!(fs::read_to_string(out.join(name)).unwrap(), data);
+            }
+            for (_, result) in results.into_iter().rev() { result.unwrap().undo().unwrap(); }
+            if existing { assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"original"); }
+            assert_eq!(fs::read_dir(&out).unwrap().count(), usize::from(existing));
+        }
+    }
+
+    #[test]
+    fn reviewed_nested_file_replacement_survives_repeat_and_undo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("app");
+        let out = tmp.path().join("out");
+        let dest = out.join("app");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::create_dir_all(dest.join("nested")).unwrap();
+        let name = "nested/смета.txt";
+        fs::write(src.join(name), b"new").unwrap();
+        fs::write(dest.join(name), b"old").unwrap();
+        let journal = crate::operation_journal::OperationJournal::open(tmp.path().join("audit")).unwrap();
+        let mut undo = Vec::new();
+        for _ in 0..2 {
+            let mut zone = DropZone::default();
+            zone.add(&src).unwrap();
+            let review = zone.conflict_details(&out, usize::MAX);
+            let results = zone.transfer_with_replacements(Action::Copy, &out, &CopyControl::default(), &journal, Some(&review));
+            for (_, result) in results {
+                let receipt = result.unwrap();
+                if !receipt.merged_directory() { undo.push(receipt); }
+            }
+            assert_eq!(fs::read(dest.join(name)).unwrap(), b"new");
+        }
+        assert_eq!(undo.len(), 2);
+        undo.pop().unwrap().undo().unwrap();
+        assert_eq!(fs::read(dest.join(name)).unwrap(), b"new");
+        undo.pop().unwrap().undo().unwrap();
+        assert_eq!(fs::read(dest.join(name)).unwrap(), b"old");
     }
 
     #[test]

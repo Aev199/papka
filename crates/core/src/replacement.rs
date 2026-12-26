@@ -93,56 +93,64 @@ pub(crate) fn execute(
     control.check()?;
     guard.source.verify(&plan.source)?;
     guard.target.verify(target)?;
-    checkpoint("replace_recycling_old")?;
-    guard.source.verify(&plan.source)?;
-    guard.target.verify(target)?;
-    control.check()?;
-    // No Recycle Bin there (network share, removable drive): Explorer
-    // replaces for good, and so do we, carefully.
     if !crate::path_utils::has_recycle_bin(target) {
         return replace_in_place(plan, guard, target, control, checkpoint);
     }
-    let old = crate::recycle_bin::recycle(target)?;
-    let incoming = (|| {
-        let old = old.clone().ok_or_else(|| {
-            io::Error::other("Exact old-file recycle identity unavailable; replacement refused")
-        })?;
-        checkpoint("replace_incoming")?;
+
+    // Only release the destination name once the copy has been verified.
+    // Keep the exact Shell receipt if publication subsequently fails.
+    let recycled = std::cell::RefCell::new(None);
+    let release_name = || -> io::Result<()> {
+        checkpoint("replace_recycling_old")?;
         guard.source.verify(&plan.source)?;
+        guard.target.verify(target)?;
         control.check()?;
-        let incoming = plan
-            .without_replacement()
-            .execute_with_checkpoint(control, checkpoint)?;
-        if plan.action == crate::operations::Action::Copy {
+        let old = crate::recycle_bin::recycle(target)?;
+        let captured = old.is_some();
+        recycled.replace(Some(old));
+        if !captured {
+            return Err(io::Error::other("Exact old-file recycle identity unavailable; replacement refused"));
+        }
+        checkpoint("replace_incoming")?;
+        control.check()
+    };
+    let incoming = plan.without_replacement();
+    let copying = plan.action == crate::operations::Action::Copy;
+    let result = if copying {
+        incoming.execute_with_copy_check(control, checkpoint, &|staged| {
             checkpoint("replace_verifying_copy")?;
             control.set_phase(crate::operations::TransferPhase::Verifying);
-            let copied = Snapshot::capture(target)?;
+            let copied = Snapshot::capture(staged)?;
+            crate::copy_verification::verify(&plan.source, staged, control)?;
+            copied.verify(staged)?;
+            release_name()
+        })
+    } else {
+        release_name().and_then(|()| {
             guard.source.verify(&plan.source)?;
-            crate::copy_verification::verify(&plan.source, target, control)?;
-            guard.source.verify(&plan.source)?;
-            copied.verify(target)?;
-        }
-        Ok(incoming.clone().with_replacement(UndoState {
+            incoming.execute_with_checkpoint(control, checkpoint)
+        })
+    };
+    let Some(old) = recycled.into_inner() else { return result };
+    match result {
+        Ok(incoming) => Ok(incoming.clone().with_replacement(UndoState {
             incoming,
-            old,
+            old: old.expect("release_name requires a recycle receipt"),
             incoming_undone: Mutex::new(None),
-        }))
-    })();
-    incoming.map_err(|error: io::Error| {
-        // Even after cancellation, the old file is in the Recycle Bin.
-        // Show the recovery details instead of counting a clean cancellation.
-        io::Error::other(
-            RecoveryError {
+        })),
+        Err(error) => {
+            // restore() refuses an occupied name. Never touch a late writer.
+            if copying && old.as_ref().is_some_and(|token| crate::recycle_bin::restore(token).is_ok()) {
+                return Err(error);
+            }
+            Err(io::Error::other(RecoveryError {
                 incoming: None,
                 old,
                 target: target.clone(),
-                detail: format!(
-                    "Replacement did not complete; source {}. {error}.",
-                    plan.source.display()
-                ),
-            },
-        )
-    })
+                detail: format!("Replacement did not complete; source {}. {error}.", plan.source.display()),
+            }))
+        }
+    }
 }
 
 /// Replacement where nothing can be recycled. The old file waits under a
@@ -157,7 +165,15 @@ fn replace_in_place(
     checkpoint: &dyn Fn(&str) -> io::Result<()>,
 ) -> io::Result<Receipt> {
     let name = target.file_name().ok_or_else(|| io::Error::other("Missing replacement name"))?;
-    let backup = target.with_file_name(format!(".papka-replacing-{}-{}", std::process::id(), name.to_string_lossy()));
+    let backup_name = format!(".papka-replacing-{}-{}", std::process::id(), name.to_string_lossy());
+    // A valid leaf may already use the entire filesystem component limit.
+    let backup = if backup_name.len() > 255 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        target.with_file_name(format!(".papka-replacing-{}-{n}.tmp", std::process::id()))
+    } else {
+        target.with_file_name(backup_name)
+    };
     checkpoint("replace_setting_old_aside")?;
     control.check()?;
     guard.target.verify(target)?;
@@ -572,14 +588,51 @@ mod tests {
     }
 
     #[test]
-    fn replacement_cancellation_after_old_recycle_keeps_source() {
+    fn copy_keeps_old_target_until_verified_and_restores_on_cancel() {
+        for stop in ["replace_verifying_copy", "replace_incoming"] {
+            let temp = tempfile::tempdir().unwrap();
+            let source = temp.path().join("source");
+            let target = temp.path().join("target");
+            fs::write(&source, b"new").unwrap();
+            fs::write(&target, b"old").unwrap();
+            let control = CopyControl::default();
+            let plan = Plan::prepare_replace(Action::Copy, &source, &target).unwrap();
+            let error = plan.execute_with_checkpoint(&control, &|phase| {
+                if phase == "replace_verifying_copy" {
+                    assert_eq!(fs::read(&target)?, b"old");
+                }
+                if phase == stop { control.cancel(); }
+                Ok(())
+            }).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}");
+            assert_eq!(fs::read(&target).unwrap(), b"old");
+            assert_eq!(fs::read(&source).unwrap(), b"new");
+        }
+    }
+
+    #[test]
+    fn long_name_can_be_replaced_without_a_recycle_bin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("x".repeat(246));
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        let plan = Plan::prepare_replace(Action::Copy, &source, &target).unwrap();
+        let guard = super::Guard::prepare(&source, &target).unwrap();
+        super::replace_in_place(&plan, &guard, &target, &CopyControl::default(), &|_| Ok(())).unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"new");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn move_cancellation_after_old_recycle_keeps_source() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
         let target = temp.path().join("target");
         fs::write(&source, b"new").unwrap();
         fs::write(&target, b"old").unwrap();
         let control = CopyControl::default();
-        let plan = Plan::prepare_replace(Action::Copy, &source, &target).unwrap();
+        let plan = Plan::prepare_replace(Action::Move, &source, &target).unwrap();
         let error = plan
             .execute_with_checkpoint(&control, &|phase| {
                 if phase == "replace_incoming" {
