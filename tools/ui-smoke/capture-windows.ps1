@@ -1215,7 +1215,7 @@ with sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri()+"?mode=ro", ur
 '@
         foreach ($compact in @("1", "0")) {
             Send-Key '^,'
-            Send-Key '{DOWN 4}'
+            Send-Key '{DOWN 3}'
             Send-Key ' '
             Send-Key '{ENTER}'
             Start-Sleep -Seconds 2
