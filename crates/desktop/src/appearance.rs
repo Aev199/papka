@@ -1,12 +1,14 @@
 //! Appearance is loaded once, then committed together with general settings.
 //! Applying a saved look at startup must never write back to the profile.
 
-use gpui::{Context, Window, WindowAppearance};
+use std::sync::Arc;
+use gpui::{App, Context, Div, Image, ImageFormat, ObjectFit, Window, WindowAppearance, div, img, prelude::*};
 use gpui_component::theme::{Theme, ThemeMode};
 
 use crate::{theme, Explorer};
 
 pub(crate) const COMPACT_KEY: &str = "compact_panels";
+pub(crate) const WINDOW_GLASS_KEY: &str = "window_glass";
 pub(crate) const SYSTEM_THEME_KEY: &str = "theme_system";
 pub(crate) const DENSITY_KEY: &str = "row_density";
 pub(crate) const TILE_SIZE_KEY: &str = "tile_size";
@@ -23,10 +25,63 @@ pub(crate) fn density() -> usize { DENSITY.load(std::sync::atomic::Ordering::Rel
 pub(crate) struct Look {
     pub system_theme: bool,
     pub compact_panels: bool,
+    pub window_glass: bool,
     pub density: usize,
     pub folder_color: usize,
     pub tile_size: usize,
     pub animations: bool,
+}
+
+/// Tracks the OS window material (native Win11 Mica Alt or Win10 wallpaper Mica)
+/// so system calls and wallpaper reads never repeat on unchanged frames.
+#[derive(Default)]
+pub(crate) struct WindowMaterial {
+    applied: Option<(bool, bool)>,
+    wallpaper: Option<Arc<Image>>,
+    wallpaper_loaded: bool,
+    wallpaper_loading: bool,
+}
+
+impl WindowMaterial {
+    pub(crate) fn sync(&mut self, hwnd: Option<isize>, window: &Window) {
+        let state = (theme::native_mica_active(), theme::is_light());
+        if self.applied == Some(state) { return; }
+        self.applied = Some(state);
+        let (native_mica, light) = state;
+        window.set_background_appearance(if native_mica {
+            gpui::WindowBackgroundAppearance::MicaAltBackdrop
+        } else {
+            gpui::WindowBackgroundAppearance::Opaque
+        });
+        if let Some(hwnd) = hwnd {
+            filemanager_core::path_utils::sync_dwm_appearance(hwnd, !light, native_mica);
+        }
+    }
+
+    /// Screen-aligned blurred wallpaper + theme tint for Windows 10 soft Mica.
+    /// The window itself stays `Opaque` so dragging and resizing remain 60/120+ FPS.
+    pub(crate) fn soft_mica_layer(&self, window: &Window, cx: &App) -> Option<Div> {
+        if !theme::soft_mica_active() { return None; }
+        let wallpaper = self.wallpaper.clone()?;
+        let win = window.bounds();
+        let display = window.display(cx).map(|d| d.bounds()).unwrap_or(win);
+        let left = display.origin.x - win.origin.x;
+        let top = display.origin.y - win.origin.y;
+        let active = window.is_window_active();
+        let alpha: u8 = match (theme::is_light(), active) {
+            (false, true) => 0xCC,
+            (true, true) => 0xC8,
+            (_, false) => 0xEE,
+        };
+        let tint = gpui::rgba((theme::themed(theme::WINDOW) << 8) | alpha as u32);
+        Some(
+            div().absolute().inset_0().overflow_hidden()
+                .child(img(wallpaper).absolute().left(left).top(top)
+                    .w(display.size.width).h(display.size.height)
+                    .object_fit(ObjectFit::Cover))
+                .child(div().absolute().inset_0().bg(tint))
+        )
+    }
 }
 
 fn is_light(appearance: WindowAppearance) -> bool {
@@ -34,12 +89,43 @@ fn is_light(appearance: WindowAppearance) -> bool {
 }
 
 impl Explorer {
+    /// Loads the blurred desktop wallpaper once off the UI thread on Windows 10.
+    pub(crate) fn ensure_soft_mica(&mut self, cx: &mut Context<Self>) {
+        if !theme::window_glass()
+            || filemanager_core::path_utils::supports_mica_backdrop()
+            || self.window_material.wallpaper_loaded
+            || self.window_material.wallpaper_loading
+        {
+            return;
+        }
+        self.window_material.wallpaper_loading = true;
+        let task = cx.background_spawn(async {
+            if let Some(path) = std::env::var_os("PAPKA_TEST_WALLPAPER") {
+                filemanager_core::wallpaper::load_mica_wallpaper_png_from(std::path::Path::new(&path))
+            } else {
+                filemanager_core::wallpaper::load_mica_wallpaper_png()
+            }
+        });
+        cx.spawn(async move |weak, cx| {
+            let png = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.window_material.wallpaper_loading = false;
+                this.window_material.wallpaper_loaded = true;
+                if let Some(bytes) = png {
+                    this.window_material.wallpaper = Some(Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
+                    theme::set_soft_mica_ready(true);
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
     /// At start: the saved look, and the theme following Windows from now on.
     pub(crate) fn load_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = |key| self.workspaces.as_ref().and_then(|s| s.value(key).ok().flatten());
         let index = |key, len: usize, default| value(key).and_then(|v| v.parse::<usize>().ok()).filter(|v| *v < len).unwrap_or(default);
         let look = Look {
             compact_panels: value(COMPACT_KEY).as_deref() == Some("1"),
+            window_glass: value(WINDOW_GLASS_KEY).is_none_or(|flag| flag != "0"),
             system_theme: value(SYSTEM_THEME_KEY).is_some_and(|flag| flag == "1"),
             density: index(DENSITY_KEY, DENSITIES.len(), 1),
             folder_color: index(theme::FOLDER_COLOR_KEY, theme::FOLDER_COLORS.len(), 0),
@@ -59,6 +145,7 @@ impl Explorer {
     pub(crate) fn set_look(&mut self, look: Look) {
         self.system_theme = look.system_theme;
         self.compact_panels = look.compact_panels;
+        theme::set_window_glass(look.window_glass);
         DENSITY.store(look.density, std::sync::atomic::Ordering::Relaxed);
         crate::layout::set_density(look.density);
         theme::set_folder_color(look.folder_color);

@@ -286,6 +286,79 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Windows 11 22H2+ (build 22621) supports DWMWA_SYSTEMBACKDROP_TYPE (Mica Alt).
+/// Windows 10 and non-Windows platforms stay opaque without transparency artifacts.
+pub(crate) fn is_mica_supported_build(build: u32) -> bool { build >= 22621 }
+
+#[cfg(windows)]
+fn windows_build_number() -> Option<u32> {
+    #[repr(C)]
+    struct OsVersionInfoW {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform_id: u32,
+        csd_version: [u16; 128],
+    }
+    type RtlGetVersion = unsafe extern "system" fn(*mut OsVersionInfoW) -> i32;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows::core::PCSTR;
+    unsafe {
+        let ntdll = GetModuleHandleA(PCSTR(c"ntdll.dll".as_ptr().cast())).ok()?;
+        let proc = GetProcAddress(ntdll, PCSTR(c"RtlGetVersion".as_ptr().cast()))?;
+        let rtl_get_version: RtlGetVersion = std::mem::transmute(proc);
+        let mut info = OsVersionInfoW {
+            size: std::mem::size_of::<OsVersionInfoW>() as u32,
+            major: 0, minor: 0, build: 0, platform_id: 0, csd_version: [0; 128],
+        };
+        (rtl_get_version(&mut info) == 0).then_some(info.build)
+    }
+}
+
+pub fn supports_mica_backdrop() -> bool {
+    #[cfg(windows)]
+    {
+        static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SUPPORTED.get_or_init(|| windows_build_number().is_some_and(is_mica_supported_build))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Keeps Windows DWM title/frame dark mode aligned with Papka's chosen theme,
+/// and explicitly clears DWMWA_SYSTEMBACKDROP_TYPE when switching back to opaque.
+pub fn sync_dwm_appearance(hwnd: isize, dark: bool, mica_alt: bool) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
+        use windows::core::PCSTR;
+        type DwmSetWindowAttribute = unsafe extern "system" fn(isize, u32, *const core::ffi::c_void, u32) -> i32;
+        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+        const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+        const DWMSBT_NONE: u32 = 1;
+        unsafe {
+            let dwm = GetModuleHandleA(PCSTR(c"dwmapi.dll".as_ptr().cast()))
+                .or_else(|_| LoadLibraryA(PCSTR(c"dwmapi.dll".as_ptr().cast())));
+            let Ok(dwm) = dwm else { return };
+            let Some(proc) = GetProcAddress(dwm, PCSTR(c"DwmSetWindowAttribute".as_ptr().cast())) else { return };
+            let set_attr: DwmSetWindowAttribute = std::mem::transmute(proc);
+            let dark_flag: i32 = i32::from(dark);
+            let _ = set_attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark_flag as *const i32).cast(), 4);
+            if supports_mica_backdrop() && !mica_alt {
+                let none: u32 = DWMSBT_NONE;
+                let _ = set_attr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&none as *const u32).cast(), 4);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, dark, mica_alt);
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn mentions(text: &str, path: &Path) -> bool {
     let text = text.replace(r"\\?\", "");
@@ -302,6 +375,14 @@ pub(crate) fn same_place(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mica_backdrop_requires_windows_11_22h2() {
+        assert!(!is_mica_supported_build(19045));
+        assert!(!is_mica_supported_build(22000));
+        assert!(!is_mica_supported_build(22620));
+        assert!(is_mica_supported_build(22621));
+        assert!(is_mica_supported_build(26100));
+    }
     #[test]
     fn test_profile_never_migrates_normal_or_legacy_settings() {
         let base = tempfile::tempdir().unwrap();

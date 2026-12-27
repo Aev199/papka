@@ -4,6 +4,8 @@
 pub(crate) const SIDEBAR_WIDTH: f32 = 220.;
 pub(crate) const CONTROL_RADIUS: f32 = 4.;
 pub(crate) const PANEL_RADIUS: f32 = 6.;
+/// Floating overlays (menus, palette, modals, Quick Look) get a gentle 8 px corner.
+pub(crate) const OVERLAY_RADIUS: f32 = 8.;
 pub(crate) const ICON_SIZE: f32 = 16.;
 pub(crate) const SMALL_ICON_SIZE: f32 = 14.;
 pub(crate) const TOOLBAR_BUTTON_SIZE: f32 = 30.;

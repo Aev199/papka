@@ -24,14 +24,34 @@ impl Row {
 pub(crate) struct Keyboard {
     rows: Rc<RefCell<Vec<Row>>>,
     pub focused: Option<String>,
+    pub filter: String,
     pub scroll: ScrollHandle,
     child_scrolls: Rc<RefCell<HashMap<Kind, ScrollHandle>>>,
 }
 
 impl Default for Keyboard {
     fn default() -> Self {
-        Self { rows: Default::default(), focused: None, scroll: ScrollHandle::new(), child_scrolls: Default::default() }
+        Self {
+            rows: Default::default(),
+            focused: None,
+            filter: String::new(),
+            scroll: ScrollHandle::new(),
+            child_scrolls: Default::default(),
+        }
     }
+}
+
+/// Case-insensitive multi-word match with automatic English-QWERTY to Russian
+/// layout fallback (e.g. typing "rjg" matches "Копировать").
+pub(crate) fn matches_filter(text: &str, query: &str) -> bool {
+    let query = query.trim();
+    if query.is_empty() { return true; }
+    let haystack = text.to_lowercase();
+    query.split_whitespace().all(|word| {
+        let lower = word.to_lowercase();
+        haystack.contains(&lower)
+            || haystack.contains(&filemanager_core::interface::to_russian_layout(&lower))
+    })
 }
 
 fn next_index(count: usize, current: Option<usize>, direction: isize) -> Option<usize> {
@@ -46,6 +66,40 @@ fn next_index(count: usize, current: Option<usize>, direction: isize) -> Option<
 
 impl Keyboard {
     pub fn begin_render(&self) { self.rows.borrow_mut().clear(); }
+    pub fn filter_active(&self) -> bool { !self.filter.is_empty() }
+    pub fn accepts(&self, text: &str) -> bool { matches_filter(text, &self.filter) }
+    pub fn row_count(&self) -> usize { self.rows.borrow().len() }
+    pub fn push_filter(&mut self, text: &str) -> bool {
+        if self.filter.chars().count() >= 64 { return false; }
+        let mut added = false;
+        for ch in text.chars() {
+            if !ch.is_control() && self.filter.chars().count() < 64 {
+                self.filter.push(ch);
+                added = true;
+            }
+        }
+        if added {
+            self.focused = None;
+            self.scroll.set_offset(Default::default());
+        }
+        added
+    }
+    pub fn pop_filter(&mut self) -> bool {
+        if self.filter.pop().is_some() {
+            self.focused = None;
+            self.scroll.set_offset(Default::default());
+            true
+        } else {
+            false
+        }
+    }
+    pub fn clear_filter(&mut self) -> bool {
+        if self.filter.is_empty() { return false; }
+        self.filter.clear();
+        self.focused = None;
+        self.scroll.set_offset(Default::default());
+        true
+    }
     pub fn child_scroll(&self, kind: Kind) -> ScrollHandle {
         self.child_scrolls.borrow_mut().entry(kind).or_insert_with(ScrollHandle::new).clone()
     }
@@ -61,7 +115,7 @@ impl Keyboard {
     pub fn selected(&self) -> Option<Row> {
         let rows = self.rows.borrow();
         match &self.focused {
-            Some(key) => rows.iter().find(|row| &row.key == key).cloned(),
+            Some(key) => rows.iter().find(|row| &row.key == key).cloned().or_else(|| rows.first().cloned()),
             None => rows.first().cloned(),
         }
     }
@@ -92,8 +146,13 @@ impl MenuRow for Stateful<Div> {
         let action: Action = Rc::new(action);
         let bounds = Rc::new(Cell::new(None));
         let row = Row { key: key.clone(), kind, bounds: bounds.clone(), action: action.clone() };
-        menu.keyboard.rows.borrow_mut().push(row);
-        let chosen = menu.keyboard.focused.as_ref() == Some(&key);
+        let first = {
+            let mut rows = menu.keyboard.rows.borrow_mut();
+            rows.push(row);
+            rows.len() == 1
+        };
+        let chosen = menu.keyboard.focused.as_ref() == Some(&key)
+            || (menu.keyboard.filter_active() && menu.keyboard.focused.is_none() && first);
         let serial = menu.serial;
         let hover_key = key.clone();
         let anchors = menu.cascade.anchors.clone();
@@ -132,5 +191,15 @@ mod tests {
         assert_eq!(next_index(4, None, -1), Some(3));
         assert_eq!(next_index(4, Some(3), 1), Some(0));
         assert_eq!(next_index(4, Some(0), -1), Some(3));
+    }
+    #[test]
+    fn context_menu_filter_matches_case_multiword_and_qwerty_layout() {
+        assert!(matches_filter("Копировать путь", ""));
+        assert!(matches_filter("Копировать путь", "  "));
+        assert!(matches_filter("Копировать путь", "путь"));
+        assert!(matches_filter("Копировать путь", "коп пут"));
+        assert!(matches_filter("Копировать путь", "rjg"));
+        assert!(matches_filter("Свойства", "cdjq"));
+        assert!(!matches_filter("Удалить в Корзину", "свойства"));
     }
 }

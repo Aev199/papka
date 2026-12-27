@@ -52,6 +52,7 @@ mod labels;
 mod jump;
 mod archives;
 mod cut;
+mod code_highlight;
 mod markdown_preview;
 mod preview_selection;
 mod pdf_view;
@@ -553,6 +554,7 @@ struct Explorer {
     /// The theme follows Windows; what Windows uses now; the user's own choice.
     system_theme: bool,
     compact_panels: bool,
+    window_material: appearance::WindowMaterial,
     system_light: bool,
     light_preference: bool,
     /// Tiles per row of each pane in the thumbnails view, as last drawn.
@@ -878,6 +880,7 @@ impl Explorer {
             thumbs: Default::default(),
             system_theme: false,
             compact_panels: false,
+            window_material: Default::default(),
             system_light: false,
             light_preference: false,
             thumb_columns: HashMap::new(),

@@ -20,7 +20,7 @@ pub(crate) struct Palette {
     pub folders: Option<crate::jump::Folders>,
 }
 /// Keyboard rows of the settings window, in the order arrows walk them.
-const SETTING_FLAGS: [&str; 10] = [
+const SETTING_FLAGS: [&str; 11] = [
     "Тема",
     "Боковая панель",
     "Панель сведений",
@@ -31,9 +31,10 @@ const SETTING_FLAGS: [&str; 10] = [
     "Проверять обновления раз в день",
     "Записывать историю изменений файлов",
     "Компактные панели",
+    "Стекло окна (Mica)",
 ];
 /// The order arrows walk the rows in, as they are shown.
-const SETTING_ORDER: [usize; 10] = [0, 1, 2, 9, 3, 4, 5, 6, 8, 7];
+const SETTING_ORDER: [usize; 11] = [0, 10, 1, 2, 9, 3, 4, 5, 6, 8, 7];
 
 fn flag_value(s: &Settings, index: usize) -> bool {
     match index {
@@ -46,6 +47,7 @@ fn flag_value(s: &Settings, index: usize) -> bool {
         6 => s.favorite_stars,
         8 => s.history_recording,
         9 => s.compact_panels,
+        10 => s.window_glass,
         _ => s.update_auto,
     }
 }
@@ -68,6 +70,7 @@ fn toggle_flag(s: &mut Settings, index: usize) {
         6 => &mut s.favorite_stars,
         8 => &mut s.history_recording,
         9 => &mut s.compact_panels,
+        10 => &mut s.window_glass,
         _ => &mut s.update_auto,
     };
     *flag = !*flag;
@@ -93,10 +96,11 @@ pub(crate) struct Settings {
     pub stack_versions: bool,
     pub favorite_stars: bool,
     pub history_recording: bool,
-    /// «Оформление»: theme by Windows, row density, folder colour, tile size.
+    /// «Оформление»: theme by Windows, glass frame, row density, folder colour, tile size.
     pub system_theme: bool,
     pub density: usize,
     pub compact_panels: bool,
+    pub window_glass: bool,
     pub folder_color: usize,
     pub tile_size: usize,
     /// «Анимации»: index into `appearance::ANIMATION_CHOICES` (0: on).
@@ -444,6 +448,7 @@ impl Explorer {
             system_theme: self.system_theme,
             density: crate::appearance::density(),
             compact_panels: self.compact_panels,
+            window_glass: theme::window_glass(),
             folder_color: theme::folder_color(),
             tile_size: crate::thumbs::size(),
             animations: if theme::animations() { 0 } else { 1 },
@@ -535,7 +540,7 @@ impl Explorer {
         let history_recording = settings.history_recording;
         let recording = self.history_recording.clone();
         let look = crate::appearance::Look { system_theme: settings.system_theme, density: settings.density,
-            compact_panels: settings.compact_panels,
+            compact_panels: settings.compact_panels, window_glass: settings.window_glass,
             folder_color: settings.folder_color, tile_size: settings.tile_size, animations: settings.animations == 0 };
         cx.spawn(async move |weak, cx| {
             let result = cx
@@ -549,6 +554,7 @@ impl Explorer {
                         ("history_recording", if history_recording { "1" } else { "0" }),
                         (crate::kind_filter::CUSTOM_KEY, &encoded),
                         (crate::appearance::COMPACT_KEY, if look.compact_panels { "1" } else { "0" }),
+                        (crate::appearance::WINDOW_GLASS_KEY, if look.window_glass { "1" } else { "0" }),
                         (crate::appearance::ANIMATIONS_KEY, if look.animations { "1" } else { "0" }),
                         (crate::appearance::SYSTEM_THEME_KEY, if look.system_theme { "1" } else { "0" }),
                         (crate::appearance::DENSITY_KEY, &look.density.to_string()),
@@ -659,7 +665,8 @@ impl Explorer {
                             .text_color(rgb(if chosen { ACCENT } else { TEXT_MUTED })))
                         .child(div().flex_1().min_w_0().truncate().child(command.label))
                         .when(!command.shortcut.is_empty(), |row| row.child(
-                            div().flex_none()
+                            div().flex_none().px_1p5().py(px(1.)).rounded(px(ui::CONTROL_RADIUS))
+                                .bg(rgb(PANEL)).border_1().border_color(rgb(BORDER))
                                 .text_size(px(ui::CAPTION_TEXT))
                                 .text_color(rgb(TEXT_MUTED))
                                 .child(command.shortcut)))
@@ -687,12 +694,22 @@ impl Explorer {
                         .child("Esc закрыть"),
                 )
         } else if let Some(settings) = settings {
-            // A check box row; arrows walk them, Space toggles.
+            let kbd = |text: &'static str| div().flex_none().px_1p5().py(px(1.)).rounded(px(ui::CONTROL_RADIUS))
+                .bg(rgb(PANEL)).border_1().border_color(rgb(BORDER))
+                .text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_MUTED)).child(text);
+            let switch = |on: bool| {
+                div().w(px(30.)).h(px(16.)).flex_none().rounded_full().px(px(2.)).flex().items_center()
+                    .when(on, |track| track.justify_end().bg(rgb(SELECTED))
+                        .child(div().size(px(12.)).rounded_full().bg(rgb(SELECTION_TEXT))))
+                    .when(!on, |track| track.justify_start().bg(rgb(PANEL)).border_1().border_color(rgb(BORDER_STRONG))
+                        .child(div().size(px(10.)).rounded_full().bg(rgb(TEXT_MUTED))))
+            };
+            // A toggle switch row; arrows walk them, Space toggles.
             let check = |index: usize, cx: &mut Context<Self>| {
                 let on = flag_value(settings, index);
                 let bounds = settings.flag_bounds.clone();
                 let scroll = settings.scroll[0].clone();
-                let row = div().id(("preference", index)).relative().h(px(ui::SETTINGS_ROW_HEIGHT)).px_2().rounded(px(ui::CONTROL_RADIUS)).cursor_pointer()
+                let row = div().id(("preference", index)).relative().h(px(ui::SETTINGS_ROW_HEIGHT)).px_2p5().rounded(px(ui::CONTROL_RADIUS)).cursor_pointer()
                     .flex().items_center().gap_2();
                 #[cfg(all(test, target_os = "linux"))]
                 let row = row.when(index == settings.selected, |row| row.child(crate::layout_smoke::probe("setting-focus")));
@@ -702,11 +719,9 @@ impl Explorer {
                 })
                     .when(index == settings.selected, |row| row.bg(rgb(ACCENT_SOFT)).child(crate::view::focus_mark()))
                     .when(index != settings.selected, |row| row.hover(|row| row.bg(rgb(HOVER))))
-                    .child(div().size(px(ui::CHECKBOX_SIZE)).flex_none().rounded_sm().flex().items_center().justify_center()
-                        .when(on, |b| b.bg(rgb(SELECTED)).child(gpui::svg().path("fm/check.svg").size(px(ui::CHECKMARK_SIZE)).text_color(rgb(SELECTION_TEXT))))
-                        .when(!on, |b| b.border_1().border_color(rgb(BORDER_STRONG))))
                     .child(div().flex_1().min_w_0().truncate().child(SETTING_FLAGS[index]))
-                    .when(index==3,|row|row.child(div().flex_none().text_color(rgb(TEXT_MUTED)).child("Ctrl+H")))
+                    .when(index==3,|row|row.child(kbd("Ctrl+H")))
+                    .child(switch(on))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(s) = this.settings.as_mut().filter(|s| !s.saving && !s.help_only) {
                             s.selected = index;
@@ -715,15 +730,16 @@ impl Explorer {
                         }
                     }))
             };
-            // Plain groups under a heading, not cards inside the dialog.
-            let section = |title: &'static str| div().flex().flex_col().gap_0p5()
-                .child(div().px_2().pt_1().pb_0p5().text_size(px(ui::CAPTION_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT_DIM)).child(title));
+            // Calm elevated section groups: uppercase caption above a crisp surface card.
+            let group = |title: &'static str, card: gpui::Div| div().flex().flex_col().gap_1()
+                .child(div().px_1().text_size(px(ui::CAPTION_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(TEXT_DIM)).child(title))
+                .child(card.p_1().rounded(px(ui::PANEL_RADIUS)).bg(rgb(SURFACE)).border_1().border_color(rgb(BORDER)));
             let mut body = div().flex().flex_col().gap_3().text_size(px(ui::BODY_TEXT));
 
             // Appearance, with the accent colours chosen separately for each theme.
             let choices = |id: &'static str, label: &'static str, names: &[&'static str], chosen: usize, pick: fn(&mut Settings, usize), cx: &mut Context<Self>| {
-                div().h(px(ui::SETTINGS_ROW_HEIGHT)).px_2().flex().items_center().gap_1()
+                div().h(px(ui::SETTINGS_ROW_HEIGHT)).px_2p5().flex().items_center().gap_1()
                     .child(div().flex_1().child(label))
                     .children(names.iter().enumerate().map(|(index, name)| {
                         let on = index == chosen;
@@ -742,21 +758,29 @@ impl Explorer {
                     s.system_theme = i == 0;
                     if i != 0 { s.draft.light = i == 1; }
                 }, cx).id("theme-preference").relative().rounded(px(ui::CONTROL_RADIUS))
-                .when(settings.selected == 0, |row| row.child(crate::view::focus_mark()))
+                .when(settings.selected == 0, |row| row.bg(rgb(HOVER)).child(crate::view::focus_mark()))
                 .on_prepaint(move |rect, _, _| {
                     let origin = scroll.bounds().top() + scroll.offset().y;
                     bounds[0].set((rect.top() - origin, rect.bottom() - origin));
                 });
             #[cfg(all(test, target_os = "linux"))]
             let theme_row = theme_row.when(settings.selected == 0, |row| row.child(crate::layout_smoke::probe("setting-focus")));
-            let mut look = section("ОФОРМЛЕНИЕ").child(theme_row).child(check(1, cx)).child(check(2, cx)).child(check(9, cx));
+            let mut look = div().flex().flex_col().gap_0p5()
+                .child(theme_row)
+                .child(check(10, cx))
+                .child(div().px_2p5().pb_1().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
+                    .child("На Windows 11 — системный Mica Alt, на Windows 10 — мягкая подсветка обоями рабочего стола. Список файлов остаётся плотным."))
+                .child(check(1, cx)).child(check(2, cx)).child(check(9, cx));
             for (light, label, chosen) in [(false, "Акцент тёмной темы", settings.accent_dark), (true, "Акцент светлой темы", settings.accent_light)] {
                 let swatches = theme::ACCENT_SCHEMES.iter().enumerate().map(|(index, scheme)| {
                     let colour = if light { scheme.light[0] } else { scheme.dark[0] };
+                    let active = index == chosen;
                     div().id((if light { "accent-light" } else { "accent-dark" }, index))
-                        .size(px(20.)).flex_none().rounded_full().cursor_pointer()
-                        .bg(gpui::rgb(colour))
-                        .when(index == chosen, |dot| dot.border_2().border_color(rgb(TEXT)))
+                        .size(px(22.)).flex_none().rounded_full().cursor_pointer()
+                        .flex().items_center().justify_center()
+                        .when(active, |ring| ring.border_2().border_color(rgb(TEXT)))
+                        .when(!active, |ring| ring.hover(|s| s.bg(rgb(HOVER))))
+                        .child(div().size(px(14.)).rounded_full().bg(gpui::rgb(colour)))
                         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(scheme.label).build(window, cx))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(s) = this.settings.as_mut().filter(|s| !s.saving && !s.help_only) {
@@ -765,44 +789,46 @@ impl Explorer {
                             }
                         }))
                 });
-                look = look.child(div().h(px(ui::SETTINGS_ROW_HEIGHT)).px_2().flex().items_center().gap_2()
+                look = look.child(div().h(px(ui::SETTINGS_ROW_HEIGHT)).px_2p5().flex().items_center().gap_2()
                     .child(div().flex_1().child(label))
-                    .child(div().flex().gap_1p5().children(swatches)));
+                    .child(div().flex().gap_1().children(swatches)));
             }
             // Row density and tile size: a row of choices each.
             look = look.child(choices("density", "Плотность строк", &crate::appearance::DENSITIES, settings.density, |s, i| s.density = i, cx));
             look = look.child(choices("animations", "Анимации", &crate::appearance::ANIMATION_CHOICES, settings.animations, |s, i| s.animations = i, cx));
             let folder_swatches = theme::FOLDER_COLORS.iter().enumerate().map(|(index, (name, dark, light))| {
                 let colour = if theme::is_light() { *light } else { *dark };
-                div().id(("folder-color", index)).size(px(20.)).flex_none().rounded_full().cursor_pointer()
+                let active = index == settings.folder_color;
+                div().id(("folder-color", index)).size(px(22.)).flex_none().rounded_full().cursor_pointer()
                     .flex().items_center().justify_center()
-                    .when(index == settings.folder_color, |dot| dot.border_2().border_color(rgb(TEXT)))
+                    .when(active, |dot| dot.border_2().border_color(rgb(TEXT)))
+                    .when(!active, |dot| dot.hover(|s| s.bg(rgb(HOVER))))
                     .child(gpui::svg().path("fm/folder-fill.svg").size(px(ui::SMALL_ICON_SIZE)).text_color(gpui::rgb(colour)))
                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(*name).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(s) = this.settings.as_mut().filter(|s| !s.saving && !s.help_only) { s.folder_color = index; cx.notify(); }
                     }))
             });
-            look = look.child(div().h(px(ui::SETTINGS_ROW_HEIGHT)).px_2().flex().items_center().gap_2()
+            look = look.child(div().h(px(ui::SETTINGS_ROW_HEIGHT)).px_2p5().flex().items_center().gap_2()
                 .child(div().flex_1().child("Цвет папок"))
-                .child(div().flex().gap_1p5().children(folder_swatches)));
+                .child(div().flex().gap_1().children(folder_swatches)));
             look = look.child(choices("tile-size", "Размер миниатюр", &crate::thumbs::SIZES, settings.tile_size, |s, i| s.tile_size = i, cx));
             if settings.page == 0 {
                 #[cfg(all(test, target_os = "linux"))]
                 let look = look.child(crate::layout_smoke::probe("settings-general-only"));
-                body = body.child(look)
-                    .child(section("ФАЙЛЫ").child(check(3, cx)).child(check(4, cx)).child(check(5, cx))
-                        .child(self.version_rules_row(cx)).child(check(6, cx)).child(check(8, cx))
-                        .child(div().px_2().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
-                            .child("История хранится локально. При отключении новые изменения не записываются, прежние записи сохраняются.")));
+                let files_card = div().flex().flex_col().gap_0p5()
+                    .child(check(3, cx)).child(check(4, cx)).child(check(5, cx))
+                    .child(self.version_rules_row(cx)).child(check(6, cx)).child(check(8, cx))
+                    .child(div().px_2p5().pb_1().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
+                        .child("История хранится локально. При отключении новые изменения не записываются, прежние записи сохраняются."));
 
                 // Updates: daily checks and the channel.
                 use filemanager_core::update::Channel;
                 let channel = settings.update_channel;
                 let chip = |id: &'static str, label: &'static str, chosen: bool| crate::view::choice_chip(id, label, chosen);
-                body = body.child(section("ОБНОВЛЕНИЯ")
+                let updates_card = div().flex().flex_col().gap_0p5()
                     .child(check(7, cx))
-                    .child(div().h(px(ui::SETTINGS_ROW_HEIGHT)).px_2().flex().items_center().gap_2()
+                    .child(div().h(px(ui::SETTINGS_ROW_HEIGHT)).px_2p5().flex().items_center().gap_2()
                         .child(div().flex_1().child("Канал"))
                         .children([Channel::Stable, Channel::Beta].into_iter().map(|option| {
                             chip(option.key(), option.label(), option == channel)
@@ -810,35 +836,47 @@ impl Explorer {
                                     if let Some(s) = this.settings.as_mut().filter(|s| !s.saving && !s.help_only) { s.update_channel = option; cx.notify(); }
                                 }))
                         })))
-                    .child(div().px_2().pb_1().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
-                        .child("Если программе закрыт интернет, обновление берётся из файла Papka.exe, скачанного браузером в «Загрузки».")));
+                    .child(div().px_2p5().pb_1().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
+                        .child("Если программе закрыт интернет, обновление берётся из файла Papka.exe, скачанного браузером в «Загрузки»."));
+                body = body.child(group("ОФОРМЛЕНИЕ", look))
+                    .child(group("ФАЙЛЫ", files_card))
+                    .child(group("ОБНОВЛЕНИЯ", updates_card));
             } else if settings.page == 1 {
-                body = section("ГРУППЫ РАСШИРЕНИЙ")
-                    .child(div().px_2().py_2().text_color(rgb(TEXT_MUTED))
+                let filters_card = div().flex().flex_col().gap_1().p_2()
+                    .child(div().pb_1().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
                         .child("Задайте имя и расширения через запятую. Например, «Расчёты» и «p3d, p2dx, mgt». Очистите оба поля, чтобы удалить группу."))
                     .children(settings.filters.iter().enumerate().map(|(index, (name, values))| {
-                        div().flex().items_center().gap_2().py_1().flex_none()
-                            .child(div().text_color(rgb(TEXT_DIM)).child((index + 1).to_string()))
+                        div().flex().items_center().gap_2().py_0p5().flex_none()
+                            .child(div().w(px(14.)).text_color(rgb(TEXT_DIM)).child((index + 1).to_string()))
                             .child(div().w(px(155.)).flex_none().child(Input::new(name).readonly(settings.saving)))
                             .child(div().flex_1().min_w_0().child(Input::new(values).readonly(settings.saving)))
                     }))
-                    .child(div().px_2().pt_2().text_color(rgb(TEXT_MUTED))
+                    .child(div().pt_2().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
                         .child("Выбор группы — кнопка фильтра внизу окна. Папки остаются видимыми. Изменённый фильтр нужно выбрать заново."));
+                body = body.child(group("ГРУППЫ РАСШИРЕНИЙ", filters_card));
             } else if settings.page == 2 {
                 let row = |label: &'static str, keys: &'static str| {
-                    let line = div().flex().flex_none().items_center().gap_2().px_2().py_1();
+                    let line = div().flex().flex_none().items_center().gap_2().px_2p5().py_1();
                     #[cfg(all(test, target_os = "linux"))]
                     let line = line.relative().child(crate::layout_smoke::probe("shortcut-row"));
                     line.child(div().flex_1().min_w_0().child(label))
-                        .child(div().flex_none().px_2().rounded_sm().bg(rgb(HOVER)).child(keys))
+                        .child(kbd(keys))
                 };
                 for (title, rows) in filemanager_core::interface::shortcut_help() {
-                    body = body.child(section(title).children(rows.into_iter().map(|(label, keys)| row(label, keys))));
+                    let card = div().flex().flex_col().children(rows.into_iter().map(|(label, keys)| row(label, keys)));
+                    body = body.child(group(title, card));
                 }
             }
             let scroll = &settings.scroll[settings.page];
             let tabs = ["Общие", "Фильтры", "Клавиши"].into_iter().enumerate().map(|(page, title)| {
-                crate::view::choice_chip(("settings-tab", page), title, settings.page == page)
+                let active = settings.page == page;
+                div().id(("settings-tab", page)).h(px(ui::CHOICE_HEIGHT)).px_2p5().flex().items_center()
+                    .rounded(px(ui::CONTROL_RADIUS)).cursor_pointer().text_size(px(ui::SECONDARY_TEXT))
+                    .when(active, |tab| tab.bg(rgb(SURFACE)).border_1().border_color(rgb(BORDER_STRONG))
+                        .font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(TEXT)))
+                    .when(!active, |tab| tab.text_color(rgb(TEXT_MUTED))
+                        .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT))))
+                    .child(title)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(s) = this.settings.as_mut().filter(|s| !s.saving && !s.help_only) {
                             s.page = page;
@@ -850,14 +888,16 @@ impl Explorer {
             div().flex().flex_col().gap_3().min_h_0().text_size(px(ui::BODY_TEXT))
                 .child(div().flex().items_center().gap_2().flex_none()
                     .child(div().flex_1().text_size(px(ui::DIALOG_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).child(if settings.help_only { "Горячие клавиши" } else { "Настройки" }))
-                    .when(!settings.help_only, |bar| bar.children(tabs)))
+                    .when(!settings.help_only, |bar| bar.child(
+                        div().p(px(2.)).rounded(px(ui::PANEL_RADIUS)).bg(rgb(PANEL)).border_1().border_color(rgb(BORDER))
+                            .flex().items_center().gap_0p5().children(tabs))))
                 .child(div().id(("settings-options", settings.page)).relative().flex_1().min_h_0()
                     .child(div().id("settings-viewport").size_full().flex().flex_col()
                         .overflow_y_scroll().track_scroll(scroll).lock_scroll_axis()
                         .pr(px(12.)).child(body.flex_none()))
                     .vertical_scrollbar(scroll))
                 .when_some(settings.error.clone(), |body, error| body.child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER)).child(error)))
-                .child(div().flex().flex_none().items_center().gap_2()
+                .child(div().pt_1().border_t_1().border_color(rgb(BORDER)).flex().flex_none().items_center().gap_2()
                     .child(div().flex_1().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
                         .child(match settings.page { 1 => "Фильтры применяются после сохранения", 2 => "↑ ↓ · PgUp/PgDn · Home/End · Esc закрыть", _ => "↑ ↓ выбор · Пробел переключить · Enter сохранить" }))
                     .child(crate::view::text_button("cancel-settings", if settings.help_only { "Закрыть" } else { "Отмена" }, crate::view::ButtonKind::Ghost)
@@ -901,15 +941,16 @@ impl Explorer {
                     cx.listener(|_, _, _, cx| cx.stop_propagation()),
                 )
                 .child(
-                    body.id("interface-body").w(px(if palette.is_some() { 560. } else { 570. }))
+                    body.id("interface-body").w(px(if palette.is_some() { 560. } else { 580. }))
                         .max_w_full()
                         // The settings scroll on a small screen.
                         .when(palette.is_none(), |body| body.p_4().h(px(available.min(620.))).flex().flex_col())
                         .when(palette.is_some(), |body| body.max_h(px(available)).overflow_hidden())
-                        .rounded(px(ui::PANEL_RADIUS))
-                        .bg(rgb(RAISED))
+                        .rounded(px(ui::OVERLAY_RADIUS))
+                        .bg(rgb(if palette.is_none() && theme::is_light() { PANEL } else { RAISED }))
                         .border_1()
                         .border_color(rgb(BORDER_STRONG))
+                        .shadow(crate::theme::overlay_shadow(true))
                         .mt(px(-6.*(1.-phase.alpha))),
                 )
                 .when(phase.closing,|overlay|overlay.child(crate::popup_motion::shield()))

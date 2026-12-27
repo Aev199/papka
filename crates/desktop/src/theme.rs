@@ -98,6 +98,61 @@ pub fn danger_alpha(alpha: u8) -> gpui::Rgba {
 pub fn accent_alpha(alpha: u8) -> gpui::Rgba {
     gpui::rgba((themed(ACCENT) << 8) | alpha as u32)
 }
+
+static WINDOW_GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static SOFT_MICA_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// User preference for subtle Mica glass on the window frame (native Mica Alt on
+/// Windows 11, wallpaper-based soft Mica on Windows 10).
+pub fn window_glass() -> bool { WINDOW_GLASS.load(std::sync::atomic::Ordering::Relaxed) }
+pub fn set_window_glass(on: bool) { WINDOW_GLASS.store(on, std::sync::atomic::Ordering::Relaxed); }
+pub fn set_soft_mica_ready(ready: bool) { SOFT_MICA_READY.store(ready, std::sync::atomic::Ordering::Relaxed); }
+pub fn native_mica_active() -> bool {
+    window_glass() && filemanager_core::path_utils::supports_mica_backdrop()
+}
+pub fn soft_mica_active() -> bool {
+    window_glass() && !filemanager_core::path_utils::supports_mica_backdrop()
+        && SOFT_MICA_READY.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn glass_active() -> bool {
+    native_mica_active() || soft_mica_active()
+}
+
+/// Root chrome / title bar / tab rail background: transparent when Mica is active
+/// (native on Win11 or wallpaper-based on Win10), opaque `WINDOW` otherwise.
+pub fn window_chrome_bg() -> gpui::Rgba {
+    if glass_active() { gpui::rgba(0x00000000) } else { rgb(WINDOW) }
+}
+
+/// Sidebar background: gently tinted over Mica to preserve text contrast,
+/// fully opaque `PANEL` when glass is off.
+pub fn sidebar_bg() -> gpui::Rgba {
+    if glass_active() {
+        gpui::rgba((themed(PANEL) << 8) | if is_light() { 0x82 } else { 0x6C })
+    } else {
+        rgb(PANEL)
+    }
+}
+
+/// Subtle layered drop shadows for floating overlays (menus, palette, modals, Quick Look).
+/// The workspace file views stay flat; only floating surfaces cast a soft shadow.
+pub fn overlay_shadow(modal: bool) -> Vec<gpui::BoxShadow> {
+    let light = is_light();
+    let shadow = |hex: u32, y: f32, blur: f32, spread: f32| gpui::BoxShadow {
+        color: gpui::rgb_to_hsla(gpui::rgba(hex)),
+        offset: gpui::point(gpui::px(0.), gpui::px(y)),
+        blur_radius: gpui::px(blur),
+        spread_radius: gpui::px(spread),
+        inset: false,
+    };
+    if modal {
+        let (ambient, key) = if light { (0x00000014, 0x00000022) } else { (0x00000050, 0x0000007A) };
+        vec![shadow(ambient, 2., 8., 0.), shadow(key, 12., 32., -2.)]
+    } else {
+        let (ambient, key) = if light { (0x00000012, 0x0000001C) } else { (0x00000044, 0x00000068) };
+        vec![shadow(ambient, 1., 4., 0.), shadow(key, 6., 18., -1.)]
+    }
+}
+
 /// Keys of the saved schemes in the settings database.
 pub const ACCENT_DARK_KEY: &str = "accent_dark";
 pub const ACCENT_LIGHT_KEY: &str = "accent_light";
@@ -107,5 +162,12 @@ fn engineering_glyphs_match_drag_and_listing_extensions() {
     for ext in ["dwg", "xlsx", "ifc", "p2dx", "p3d", "mgb", "lir"] {
         assert_ne!(file_icon(Some(ext)), file_icon(None));
         assert_eq!(file_icon(Some(ext)), file_icon(Some(&ext.to_uppercase())));
+    }
+}
+
+#[test]
+fn overlay_shadows_stay_layered_in_both_themes() {
+    for modal in [false, true] {
+        assert_eq!(overlay_shadow(modal).len(), 2);
     }
 }

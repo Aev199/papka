@@ -223,31 +223,49 @@ impl Explorer {
     pub(crate) fn shell_section(&self, mut list: Stateful<Div>, menu: &ContextMenu, cx: &mut Context<Self>) -> Stateful<Div> {
         let serial = menu.serial;
         let shell = &menu.shell;
+        let filtering = menu.keyboard.filter_active();
         let caption = |text: &'static str| div().h(px(22.)).flex_none().px_2().flex().items_center()
             .text_size(px(11.)).text_color(rgb(TEXT_DIM)).child(text);
         let rule = || div().mx_2().my_1().flex_none().h(px(1.)).bg(rgb(BORDER));
         match shell {
             ShellActions::None => {}
             ShellActions::Offer(_) => {
-                list = list.child(rule()).child(Self::shell_row("shell-offer", "Действия Проводника…", true, 0., false, Some(false))
-                    .tooltip(|window, cx| Tooltip::new("Сетевая папка: Проводник отвечает не сразу, поэтому его действия читаются по щелчку").build(window, cx))
-                    .menu_action(menu, "shell-offer", true, None, cx, move |this, _, _, cx| { this.load_shell_actions(serial, cx); }));
+                if !filtering || menu.keyboard.accepts("Действия Проводника…") {
+                    if !filtering { list = list.child(rule()); }
+                    list = list.child(Self::shell_row("shell-offer", "Действия Проводника…", true, 0., false, Some(false))
+                        .tooltip(|window, cx| Tooltip::new("Сетевая папка: Проводник отвечает не сразу, поэтому его действия читаются по щелчку").build(window, cx))
+                        .menu_action(menu, "shell-offer", true, None, cx, move |this, _, _, cx| { this.load_shell_actions(serial, cx); }));
+                }
             }
             ShellActions::Loading(_) => {
-                list = list.child(rule()).child(caption("Проводник: действия загружаются…"));
+                if !filtering { list = list.child(rule()).child(caption("Проводник: действия загружаются…")); }
             }
             ShellActions::Failed(error) => {
-                let error = error.clone();
-                list = list.child(rule()).child(div().id("shell-failed").h(px(22.)).flex_none().px_2().flex().items_center()
-                    .text_size(px(11.)).text_color(rgb(TEXT_DIM)).child("Проводник: действия недоступны")
-                    .tooltip(move |window, cx| Tooltip::new(error.clone()).build(window, cx)));
+                if !filtering {
+                    let error = error.clone();
+                    list = list.child(rule()).child(div().id("shell-failed").h(px(22.)).flex_none().px_2().flex().items_center()
+                        .text_size(px(11.)).text_color(rgb(TEXT_DIM)).child("Проводник: действия недоступны")
+                        .tooltip(move |window, cx| Tooltip::new(error.clone()).build(window, cx)));
+                }
             }
             ShellActions::Ready { items, .. } if items.is_empty() => {}
             ShellActions::Ready { token, paths, items, .. } => {
-                list = list.child(rule()).child(caption("Проводник"));
+                let matches_item = |item: &Item| -> bool {
+                    if !filtering { return true; }
+                    if item.separator { return false; }
+                    menu.keyboard.accepts(&item.label)
+                        || item.children.iter().any(|child| !child.separator && menu.keyboard.accepts(&child.label))
+                };
+                if filtering && !items.iter().any(matches_item) { return list; }
+                if !filtering { list = list.child(rule()); }
+                list = list.child(caption("Проводник"));
                 let token = *token;
                 for (index, item) in items.iter().enumerate() {
-                    if item.separator { list = list.child(rule()); continue; }
+                    if item.separator {
+                        if !filtering { list = list.child(rule()); }
+                        continue;
+                    }
+                    if !matches_item(item) { continue; }
                     if !item.children.is_empty() || item.submenu.is_some() {
                         list = list.child(Self::cascade_trigger(menu, CascadeKind::Shell(index), ("shell-cascade", index),
                             "fm/command.svg", item.label.clone(), item.enabled, cx));

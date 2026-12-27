@@ -92,8 +92,9 @@ impl Explorer {
 
     pub(crate) fn transfer_panel(&self, presentation: &TransferPanelPresentation, popup: crate::popup_motion::Phase, cx: &mut Context<Self>) -> AnyElement {
         let mut card = div().id("transfer-panel").occlude().absolute().right(px(12.)).bottom(px(44.)).w(px(380.))
-            .p_3().flex().flex_col().gap_2().max_h(gpui::relative(0.8)).overflow_y_scroll().rounded(px(ui::PANEL_RADIUS))
-            .bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG)).text_size(px(ui::BODY_TEXT)).text_color(rgb(TEXT))
+            .p_3().flex().flex_col().gap_2().max_h(gpui::relative(0.8)).overflow_y_scroll().rounded(px(ui::OVERLAY_RADIUS))
+            .bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG)).shadow(crate::theme::overlay_shadow(false))
+            .text_size(px(ui::BODY_TEXT)).text_color(rgb(TEXT))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let dim = |text: String| div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child(text);
 

@@ -90,7 +90,8 @@ impl Explorer {
             .child(div().w(px(110.)).flex_none().text_color(rgb(TEXT)).child(pattern))
             .child(div().text_color(rgb(TEXT_MUTED)).child(name));
         let card = div().id("version-rules-dialog").key_context("VersionRules").w(px(520.)).max_w_full().p_4()
-            .flex().flex_col().gap_3().rounded(px(6.)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG))
+            .flex().flex_col().gap_3().rounded(px(crate::ui_tokens::OVERLAY_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG))
+            .shadow(crate::theme::overlay_shadow(true))
             .text_size(px(13.)).text_color(rgb(TEXT))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).child("Шаблоны версий"))
@@ -98,8 +99,8 @@ impl Explorer {
                 .child("Файлы одного документа с разными суффиксами показываются одной строкой — последней версией. \
                     Шаблон — то, что стоит после имени документа."))
             .child(div().id("version-builtin").flex().items_center().gap_2().cursor_pointer()
-                .child(div().size(px(16.)).flex_none().rounded(px(2.)).flex().items_center().justify_center()
-                    .when(builtin, |b| b.bg(rgb(ACCENT)).child(gpui::svg().path("fm/check.svg").size(px(12.)).text_color(rgb(SELECTION_TEXT))))
+                .child(div().size(px(crate::ui_tokens::CHECKBOX_SIZE)).flex_none().rounded(px(2.)).flex().items_center().justify_center()
+                    .when(builtin, |b| b.bg(rgb(ACCENT)).child(gpui::svg().path("fm/check.svg").size(px(crate::ui_tokens::CHECKMARK_SIZE)).text_color(rgb(SELECTION_TEXT))))
                     .when(!builtin, |b| b.border_1().border_color(rgb(BORDER_STRONG))))
                 .child("Стандартные: _v_1_6, _v1.6, v2, ver3, rev2, _в1_2")
                 .on_click(cx.listener(|this, _, _, cx| {

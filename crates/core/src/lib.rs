@@ -89,3 +89,4 @@ pub mod word_text;
 pub mod transfer_access;
 
 pub mod virtual_clipboard;
+pub mod wallpaper;

@@ -428,8 +428,9 @@ impl Explorer {
                 .child(label)
         };
         let close = |this: &mut Explorer, cx: &mut Context<Explorer>| { this.updates.dialog = false; cx.notify(); };
-        let mut card = div().id("update-card").w(px(460.)).max_w_full().p_4().flex().flex_col().gap_3().rounded(px(6.))
-            .bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG)).text_size(px(13.)).text_color(rgb(TEXT))
+        let mut card = div().id("update-card").w(px(460.)).max_w_full().p_4().flex().flex_col().gap_3().rounded(px(crate::ui_tokens::OVERLAY_RADIUS))
+            .bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG)).shadow(crate::theme::overlay_shadow(true))
+            .text_size(px(13.)).text_color(rgb(TEXT))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let heading = |text: String| div().text_size(px(16.)).font_weight(gpui::FontWeight::SEMIBOLD).child(text);
         let notes = |found: &Update| {
