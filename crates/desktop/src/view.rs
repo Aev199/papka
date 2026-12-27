@@ -2051,7 +2051,7 @@ impl Explorer {
                 .hover(|style| style.text_color(rgb(TEXT)))
                 .child("Очистить")
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.zone.clear();
+                    this.clear_staging();
                     this.status = "Отложенные файлы убраны; сами файлы не изменены".into();
                     cx.notify();
                 }))
@@ -3871,7 +3871,7 @@ impl Explorer {
         let rename_issue = self.renaming.as_ref().and_then(|edit|edit.issue.as_ref()) == Some(&self.status);
         // The inspector already shows the name. In a tight window keep
         // transient feedback readable until the notice expires.
-        let pending_action = self.paste_preparing.is_some() || self.transfers.checking.is_some() || self.status.starts_with("Вырезано:");
+        let pending_action = self.paste_preparing.is_some() || self.stage_preparing.is_some() || self.transfers.checking.is_some() || self.status.starts_with("Вырезано:");
         let duplicate = compact && (self.show_inspector || pending_action) && !self.operation_review
             && !multi && !self.status.trim().is_empty();
         let selection = if card || rename_issue || duplicate { None } else if multi { bytes } else { self.selected.clone().and_then(|selected| {
@@ -3989,10 +3989,10 @@ impl Explorer {
             });
 
         // Never let a click from the previous frame cancel a newer job.
-        if let Some(ticket) = self.paste_preparing.ticket().or_else(|| self.transfers.checking.ticket()) {
+        if let Some(ticket) = self.paste_preparing.ticket().or_else(|| self.stage_preparing.ticket()).or_else(|| self.transfers.checking.ticket()) {
             bar = bar.child(bar_button("cancel-preparation", "fm/x.svg", "Отменить подготовку (Esc)", false)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let current = this.paste_preparing.ticket().or_else(|| this.transfers.checking.ticket());
+                    let current = this.paste_preparing.ticket().or_else(|| this.stage_preparing.ticket()).or_else(|| this.transfers.checking.ticket());
                     if current.is_some_and(|active| active.ptr_eq(&ticket)) {
                         this.cancel_preparation(cx);
                     }

@@ -1,8 +1,10 @@
 # Parallel transfers
 
-Independent copy/move batches start immediately by default. No manual parallel
-mode or fixed one-job limit is used. Files inside each batch retain their ordered,
-audited execution. A paused batch retains its path reservations.
+Independent batches share a budget of one active job per recognized spinning
+disk (including its other partitions) and two per UNC share. SSDs and unknown
+devices keep the existing scheduling policy. Path conflicts always take
+precedence. Paused jobs retain their reservations. Files within a batch run
+in order with the usual auditing.
 
 Each running batch has a stable id, its own CopyControl, timer, progress,
 phase, pause and cancel buttons. Completing/cancelling one does not reset another.

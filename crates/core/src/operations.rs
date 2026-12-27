@@ -960,6 +960,26 @@ impl DropZone {
         Ok(zone)
     }
 
+    /// Manual staging accepts valid siblings of a rejected link. A missing
+    /// shell path may be a virtual archive selection, which must stay intact.
+    pub fn prepare_staging(paths: &[PathBuf], cancelled: impl Fn() -> bool)
+        -> Option<(Self, Option<(PathBuf, io::Error)>)>
+    {
+        let mut zone = Self::default();
+        let mut seen = std::collections::HashSet::with_capacity(paths.len());
+        let mut first_error = None;
+        for path in paths {
+            if cancelled() || !path.exists() { return None; }
+            match Self::checked_source(path) {
+                Ok(source) => {
+                    if seen.insert(source.clone()) { zone.insert_checked(source); }
+                }
+                Err(error) => { first_error.get_or_insert_with(|| (path.clone(), error)); }
+            }
+        }
+        Some((zone, first_error))
+    }
+
     fn checked_source(source: &Path) -> io::Result<PathBuf> {
         // Check the *supplied* path before canonicalize. Otherwise adding a
         // symlink/junction silently stages its target rather than refusing it.
@@ -1349,6 +1369,12 @@ mod tests {
         batch.push(folder.clone());
         let stopped = DropZone::prepare_paths(&batch, || true).unwrap_err();
         assert_eq!(stopped.1.kind(), io::ErrorKind::Interrupted);
+        assert!(DropZone::prepare_staging(&batch, || true).is_none());
+        let (staged, error) = DropZone::prepare_staging(&batch, || false).unwrap();
+        assert!(error.is_none());
+        assert_eq!(staged.items(), zone.items());
+        assert!(staged.is_folder(&zone.items()[1]));
+        assert!(DropZone::prepare_staging(&[folder.clone(), temp.path().join("missing")], || false).is_none());
         let mut copying = DropZone::from_paths(&batch).unwrap();
         assert_eq!(copying.items(), zone.items());
         assert!(copying.scan_conflicts(&target, usize::MAX, || true).is_none());

@@ -11,6 +11,12 @@ pub(super) async fn check_retry(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindow
     std::fs::write(&source,"source").unwrap();
     cx.update(|cx|entity.update(cx,|ui,cx| {
         ui.transfers = Default::default();
+        ui.stage_paths(&vec![source.clone(); 17], cx);
+        let pending = ui.stage_preparing.ticket().unwrap();
+        assert!(!ui.prepare_window_close(cx));
+        ui.clear_staging();
+        assert!(ui.stage_preparing.finish(&pending).is_none());
+        assert!(ui.zone.items().is_empty());
         let request = ui.paste_preparing.start(());
         assert!(!ui.prepare_window_close(cx));
         assert!(ui.paste_preparing.finish(&request).is_some());

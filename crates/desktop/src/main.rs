@@ -598,6 +598,7 @@ struct Explorer {
     saving_workspace: bool,
     cut: cut::CutState,
     paste_preparing: transfers::Preparation<()>,
+    stage_preparing: transfers::Preparation<()>,
     clipboard_notice: u64,
     status: String,
     search_input: Entity<InputState>,
@@ -870,6 +871,7 @@ impl Explorer {
             watched_root: None, history_paused: !history_recording, history_recording: Arc::new(std::sync::Mutex::new(history_recording)), unwatched_folders: Default::default(), confirm_recycle: None,
             cut: Default::default(),
             paste_preparing: Default::default(),
+            stage_preparing: Default::default(),
             clipboard_notice: 0,
             status: prefs_error.unwrap_or_else(|| {
                 // The last run ended on an error: said once, with where the log is.
@@ -1079,23 +1081,45 @@ impl Explorer {
     }
 
     fn stage_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        if paths.iter().any(|path| !path.exists()) {
-            self.status = "Файлы из архива сюда не добавить: перетащите их прямо в папку — архиватор распакует их туда".into();
-            cx.notify();
+        if self.stage_preparing.is_some() {
+            self.status = "Идёт добавление файлов · Esc отменить".into();
+        } else if paths.len() <= 16 && !paths.iter().any(|p| filemanager_core::path_utils::is_network_path(p)) {
+            self.finish_staging(DropZone::prepare_staging(paths, || false));
+        } else {
+            let request = self.stage_preparing.start(());
+            let worker = request.clone();
+            let paths = paths.to_vec();
+            self.status = "Добавление файлов для переноса · Esc отменить".into();
+            let task = cx.background_spawn(async move {
+                DropZone::prepare_staging(&paths, || worker.strong_count() == 0)
+            });
+            cx.spawn(async move |weak,cx| {
+                let result = task.await;
+                let _ = weak.update(cx, |this,cx| {
+                    if this.stage_preparing.finish(&request).is_none() { return; }
+                    this.finish_staging(result);
+                    cx.notify();
+                });
+            }).detach();
+        }
+        cx.notify();
+    }
+
+    fn finish_staging(&mut self, result: Option<(DropZone, Option<(PathBuf, std::io::Error)>)>) {
+        let Some((zone, error)) = result else {
+            self.status = "Файлы недоступны. Для распаковки из архива перетащите их прямо в папку".into();
             return;
-        }
-        let mut error = None;
-        for path in paths {
-            if self.zone.items().contains(path) { continue; }
-            if let Err(e) = self.zone.add(path) {
-                error.get_or_insert(format!("{}: {e}", browser::display_name(path)));
-            }
-        }
+        };
+        self.zone.restore(zone);
         self.status = match error {
-            Some(error) => format!("Не всё добавлено для переноса: {error}"),
+            Some((path, error)) => format!("Не всё добавлено для переноса: {}: {error}", browser::display_name(&path)),
             None => format!("Для переноса: {}", self.zone.items().len()),
         };
-        cx.notify();
+    }
+
+    fn clear_staging(&mut self) {
+        self.stage_preparing.cancel();
+        self.zone.clear();
     }
 
     fn background_tab(&mut self, side: GroupId, path: &std::path::Path, cx: &mut Context<Self>) {
@@ -1268,6 +1292,8 @@ impl Explorer {
     fn cancel_preparation(&mut self, cx: &mut Context<Self>) -> bool {
         if self.paste_preparing.cancel().is_some() {
             self.status = "Вставка отменена".into();
+        } else if self.stage_preparing.cancel().is_some() {
+            self.status = "Добавление отменено".into();
         } else if let Some(transfer) = self.transfers.checking.cancel() {
             if transfer.restore_failed { self.zone.restore(transfer.zone); }
             self.transfers.skipped_note = None;
@@ -1498,6 +1524,11 @@ impl Explorer {
     }
 
     fn transfer_staged(&mut self, copy: bool, cx: &mut Context<Self>) {
+        if self.stage_preparing.is_some() {
+            self.status = "Дождитесь добавления файлов или отмените его через Esc".into();
+            cx.notify();
+            return;
+        }
         if self.zone.items().is_empty() {
             self.status = "Нет файлов для переноса".into();
             cx.notify();
