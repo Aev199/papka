@@ -66,11 +66,38 @@ impl Explorer {
             cx.notify();
             return false;
         }
-        match self.persist_workspace() {
+        match self.writable_store().and_then(|store|store.close_window(&self.browser)) {
             Ok(()) => { self.close_document_preview(cx); true }
             Err(error) => { self.close_error=Some(error.to_string()); cx.notify(); false }
         }
     }
+    pub(crate) fn reopen_window(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let Some(store) = self.workspaces.clone() else {
+            self.status = "История окон недоступна".into();
+            cx.notify();
+            return;
+        };
+        let task = cx.background_spawn(async move {
+            let Some(id) = store.last_closed_window()? else { return Ok(false); };
+            std::process::Command::new(std::env::current_exe()?)
+                .arg("--reopen-window").arg(id.to_string()).spawn()?;
+            Ok::<bool, io::Error>(true)
+        });
+        cx.spawn(async move |weak,cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this,cx| {
+                this.status = match result {
+                    Ok(true) => "Открываем окно…".into(),
+                    Ok(false) => "Закрытых окон нет".into(),
+                    Err(error) => format!("Не удалось вернуть окно: {error}"),
+                };
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
     fn session_writable(&self) -> io::Result<()> {
         if let Some(error)=&self.session_restore_error {
             return Err(io::Error::other(format!("Сеанс не восстановлен: {error}. Сохранение отключено, чтобы не потерять прежний сеанс. Перезапустите приложение после устранения ошибки.")));

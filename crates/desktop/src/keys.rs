@@ -12,7 +12,7 @@ actions!(filemanager, [
     ShortcutHelp, NextSettingsPage, PreviousSettingsPage, PaletteEnter, SettingsToggle, SettingsApply, OpenPalette, OpenSettings, Back, Forward, Up, NewTab, CloseTab, NextTab, PrevTab, Split, Refresh, Stage, Find,
     AddressBar, RenameSelected, NewFolder, DismissOverlay, SelectNext, SelectPrev,
     SelectFirst, SelectLast, SelectPageDown, SelectPageUp, OpenSelected, ColumnLeft, ColumnRight, RecycleSelected, ToggleDeleteChoice, AcceptDeleteChoice,
-    SplitRight, SplitDown, ClosePane, ExpandPane, RestorePane, BalancePanes, ReopenTab, PreviousPane,
+    SplitRight, SplitDown, ClosePane, ExpandPane, RestorePane, BalancePanes, ReopenTab, ReopenWindow, ReturnToPin, PreviousPane,
     ToggleHidden, SwitchPane, ToggleSidebar, ToggleInspector, ViewList, ViewColumns,
     CopyPath, SelectAll, ExtendNext, ExtendPrev, ExtendLeft, ExtendRight, ExtendFirst, ExtendLast,
     ExtendPageUp, ExtendPageDown, ClipboardCopy, ClipboardCut, ClipboardPaste, UndoLast,
@@ -79,6 +79,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-shift-r", RestorePane, Some(CONTEXT)),
         KeyBinding::new("ctrl-shift-e", BalancePanes, Some(CONTEXT)),
         KeyBinding::new("ctrl-shift-w", ClosePane, Some(CONTEXT)),
+        KeyBinding::new("ctrl-alt-w", ReopenWindow, Some(CONTEXT)),
+        KeyBinding::new("alt-home", ReturnToPin, Some(CONTEXT)),
         KeyBinding::new("ctrl-shift-t", ReopenTab, Some(CONTEXT)),
         KeyBinding::new("shift-tab", PreviousPane, Some(CONTEXT)),
         KeyBinding::new("ctrl-pagedown", NextTab, Some(CONTEXT)),
@@ -1720,7 +1722,33 @@ impl Explorer {
         self.request_navigation_restore();self.dock_hover=None;
         self.select_first_when_loaded=false;self.address_editing=None;self.reset_navigation_input();self.close_search();cx.notify();
     }
+    pub(crate) fn return_to_pin(&mut self, group: GroupId, index: usize, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let Some(anchor) = self.browser.group(group).and_then(|g|g.tabs.get(index))
+            .and_then(|tab|tab.pin_path.clone()) else {
+            self.status = "Сначала закрепите вкладку".into();
+            cx.notify();
+            return;
+        };
+        self.switch_group_tab(group, index, cx);
+        if self.pane_path(group) == anchor {
+            self.status = "Закреплённая папка уже открыта".into();
+        } else if filemanager_core::path_utils::is_network_path(&anchor) {
+            self.close_search();
+            self.open_network_location(anchor, cx);
+        } else {
+            self.navigate_side(group, &anchor, None, cx);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn reopen_tab(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        if self.browser.tab_count() >= filemanager_core::panes::MAX_TABS {
+            self.status = "Открыто слишком много вкладок".into();
+            cx.notify();
+            return;
+        }
         self.remember_navigation_view();
         self.network.invalidate_open();
         if self.browser.reopen_closed() {

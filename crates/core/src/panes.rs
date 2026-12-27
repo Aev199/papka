@@ -298,6 +298,7 @@ impl Workspace {
         for (i, tab) in tabs.drain(..).enumerate() { if i == keep || tab.pinned { retained.push(tab); } else { self.remember(id,&tab); } }
         let g = self.group_mut(id).unwrap(); g.tabs = retained; g.active_tab = active; self.check();
     }
+    pub fn can_reopen_tab(&self) -> bool { !self.closed.is_empty() && self.tab_count() < MAX_TABS }
     pub fn reopen_closed(&mut self) -> bool {
         if self.tab_count() >= MAX_TABS { return false; }
         while let Some(ClosedTab { owner: id, tab_id, path, view, widths, visit }) = self.closed.pop() {

@@ -737,7 +737,17 @@ impl Explorer {
         window.focus(&focus_handle, cx);
         let (workspaces,prefs,prefs_error)=WorkspaceStore::open_with_preferences(WorkspaceStore::default_path());
         let prefs_error=prefs_error.map(|error|format!("Настройки не прочитаны: {error}"));
-        let restored = workspaces.as_ref().map(WorkspaceStore::load_session).transpose();
+        let mut workspaces = workspaces;
+        // Claim the requested layout only after GPUI created the actual window.
+        let mut args = std::env::args_os().skip(1);
+        let restored = if args.next().as_deref() == Some(std::ffi::OsStr::new("--reopen-window")) {
+            let id = args.next().and_then(|s|s.to_str()?.parse::<i64>().ok()).unwrap_or(0);
+            match workspaces.as_mut().map(|store|store.take_closed_window(id)).transpose() {
+                Ok(Some(Some(window))) => Ok(Some(Some(window))),
+                Ok(_) => Err(std::io::Error::other("Окно уже восстановлено или недоступно")),
+                Err(error) => Err(error),
+            }
+        } else { workspaces.as_ref().map(WorkspaceStore::load_session).transpose() };
         let browser = restored.as_ref().ok().and_then(|r|r.clone().flatten()).unwrap_or_else(||
             Workspace::new(home).or_else(|_| Workspace::new(".")).expect("No starting directory"));
         let session_restore_error = restored.err().map(|e|e.to_string());

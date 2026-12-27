@@ -5016,7 +5016,10 @@ impl Explorer {
                 if index >= tabs.len() { return div().into_any_element(); }
                 let many = tabs.len() > 1;
                 let closable = (many || self.browser.groups.len() > 1) && !tabs[index].pinned;
-                list = list
+                let reopen = self.browser.can_reopen_tab();
+                let restore = self.browser.can_restore_pane();
+                let away = tabs[index].pin_path.as_ref().is_some_and(|p| p != &tabs[index].pane.path);
+                list = list.w(px(354.).min(max_width))
                     .child(Self::menu_item("m-tab-new", "fm/plus.svg", "Новая вкладка", "Ctrl+T", false, true)
                         .menu_action(menu, "m-tab-new", true, None, cx, |this, _, _, cx| {
                             this.context_menu = None;
@@ -5031,6 +5034,9 @@ impl Explorer {
                         }))
                     .child(Self::menu_item("m-tab-pin", "fm/folder-fill.svg", if tabs[index].pinned { "Открепить вкладку" } else { "Закрепить вкладку" }, "", false, true)
                         .menu_action(menu, "m-tab-pin", true, None, cx, move |this,_,_,cx| { this.browser.toggle_pin(group, index); this.context_menu=None; cx.notify(); }))
+                    .when(tabs[index].pinned, |list| list.child(
+                        Self::menu_item("m-tab-home", "fm/folder-fill.svg", "К закреплённой папке", "Alt+Home", false, away)
+                            .menu_action(menu, "m-tab-home", away, None, cx, move |this,_,_,cx| this.return_to_pin(group,index,cx))))
                     .child(Self::separator())
                     .child(Self::menu_item("m-tab-close", "fm/x.svg", "Закрыть", "Ctrl+W", false, closable)
                         .when(closable, |this| this.menu_action(menu, "m-tab-close", true, None, cx, move |this, _, _, cx| { this.focus_group(group,cx); this.close_tab_at(index, cx); })))
@@ -5048,7 +5054,17 @@ impl Explorer {
                         .when(many, |this| this.menu_action(menu, "m-tab-close-others", true, None, cx, move |this, _, _, cx| {
                             this.context_menu = None;
                             this.focus_group(group,cx); this.close_other_tabs(index, cx);
-                        })));
+                        })))
+                    .child(Self::separator())
+                    .child(Self::menu_item("m-reopen-tab", "fm/undo.svg", "Вернуть закрытую вкладку", "Ctrl+Shift+T", false, reopen)
+                        .menu_action(menu, "m-reopen-tab", reopen, None, cx, |this,_,_,cx| this.reopen_tab(cx)))
+                    .child(Self::menu_item("m-reopen-pane", "fm/undo.svg", "Вернуть закрытую панель", "Ctrl+Shift+R", false, restore)
+                        .menu_action(menu, "m-reopen-pane", restore, None, cx, |this,_,window,cx| {
+                            this.context_menu = None;
+                            this.layout_command(CommandId::RestorePane,window,cx);
+                        }))
+                    .child(Self::menu_item("m-reopen-window", "fm/undo.svg", "Вернуть закрытое окно", "Ctrl+Alt+W", false, true)
+                        .menu_action(menu, "m-reopen-window", true, None, cx, |this,_,_,cx| this.reopen_window(cx)));
             }
         }
         let animated=list.relative().opacity(phase.alpha).mt(px(-6.*(1.-phase.alpha)))
@@ -5730,6 +5746,8 @@ impl Render for Explorer {
             .on_action(cx.listener(|this,_: &keys::ExpandPane,window,cx| this.layout_command(CommandId::ExpandPane,window,cx)))
             .on_action(cx.listener(|this,_: &keys::RestorePane,window,cx| this.layout_command(CommandId::RestorePane,window,cx)))
             .on_action(cx.listener(|this,_: &keys::BalancePanes,window,cx| this.layout_command(CommandId::BalancePanes,window,cx)))
+            .on_action(cx.listener(|this,_: &keys::ReopenWindow,_,cx| {if !this.interface_modal() {this.reopen_window(cx);}}))
+            .on_action(cx.listener(|this,_: &keys::ReturnToPin,_,cx| {if !this.interface_modal() {this.return_to_pin(this.browser.active,this.browser.active_group().active_tab,cx);}}))
             .on_action(cx.listener(|this,_: &keys::ReopenTab,_,cx| {if !this.interface_modal() {this.reopen_tab(cx);}}))
             .on_action(cx.listener(|this,_: &keys::PreviousPane,window,cx| {if !this.interface_modal() {this.cycle_pane(true,window,cx);}}))
             .on_action(cx.listener(|this,event,window,cx| { if !this.interface_modal() { Self::key_switch_pane(this,event,window,cx); } }))

@@ -14,6 +14,7 @@ const LEGACY_RETURN: &str = "__project_return__";
 #[derive(Clone)]
 pub struct WorkspaceStore {
     path: PathBuf,
+    secondary: bool,
 }
 
 /// "p-" and 16 hex digits, unlike any other project's: the name, the
@@ -41,7 +42,7 @@ impl WorkspaceStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let store = Self { path };
+        let store = Self { path, secondary: false };
         store.connection()?.execute_batch("
             CREATE TABLE IF NOT EXISTS workspaces (
                 name TEXT PRIMARY KEY,
@@ -162,7 +163,11 @@ impl WorkspaceStore {
             };
             if !has_widths { conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN column_widths TEXT;")).map_err(db_error)?; }
         }
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS interface_preferences (
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS closed_windows (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            snapshot TEXT NOT NULL UNIQUE REFERENCES workspaces(name) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS interface_preferences (
             id INTEGER PRIMARY KEY CHECK(id=1),light INTEGER NOT NULL,
             show_hidden INTEGER NOT NULL,show_sidebar INTEGER NOT NULL,show_inspector INTEGER NOT NULL
         ); COMMIT;").map_err(db_error)?;
@@ -269,7 +274,7 @@ impl WorkspaceStore {
     /// just closed or replaced (`outgoing`), in one transaction.
     pub fn save_session(&self, current: &Workspace, outgoing: &[(String, Workspace)]) -> io::Result<()> {
         let mut conn = self.connection()?; let tx = conn.transaction().map_err(db_error)?;
-        Self::save_session_in(&tx,current,outgoing)?;
+        Self::save_session_in(&tx,current,outgoing,!self.secondary)?;
         tx.commit().map_err(db_error)
     }
 
@@ -284,21 +289,58 @@ impl WorkspaceStore {
         let exists = tx.query_row("SELECT EXISTS(SELECT 1 FROM workspaces WHERE name=?1)",
             [name], |row| row.get::<_,bool>(0)).map_err(db_error)?;
         if exists { return Err(io::Error::new(io::ErrorKind::AlreadyExists,"Проект с таким именем уже есть")); }
-        Self::save_session_in(&tx,current,outgoing)?;
+        Self::save_session_in(&tx,current,outgoing,!self.secondary)?;
         tx.commit().map_err(db_error)
     }
 
-    fn save_session_in(tx: &rusqlite::Transaction<'_>, current: &Workspace, outgoing: &[(String, Workspace)]) -> io::Result<()> {
+    fn save_session_in(tx: &rusqlite::Transaction<'_>, current: &Workspace, outgoing: &[(String, Workspace)], primary: bool) -> io::Result<()> {
         for (name,content) in outgoing { Self::save_in(tx,name,content)?; }
-        Self::save_in(tx, SESSION, current)?;
+        if primary { Self::save_in(tx, SESSION, current)?; }
         for (name,content) in current.groups.iter().filter_map(|g| g.project_snapshot()) {
             Self::save_in(tx,&name,&content)?;
         }
+        if !primary { return Ok(()); }
         // The earlier window-wide project model is finished once saved this way.
         tx.execute("DELETE FROM workspaces WHERE name=?1",params![LEGACY_RETURN]).map_err(db_error)?;
         tx.execute("UPDATE project_session SET name=NULL",[]).map_err(db_error)?;
         Ok(())
     }
+    /// Only explicit closes enter the history. Autosaves must never evict
+    /// a previously closed window, even when several instances are running.
+    pub fn close_window(&self, current: &Workspace) -> io::Result<()> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction().map_err(db_error)?;
+        Self::save_session_in(&tx, current, &[], true)?;
+        let key: String = tx.query_row("SELECT 'window-' || hex(randomblob(16))", [], |r| r.get(0)).map_err(db_error)?;
+        tx.execute("INSERT INTO workspaces(name,active_tab,miller_mode) VALUES(?1,0,0)", [&key]).map_err(db_error)?;
+        Self::save_in(&tx, &key, current)?;
+        tx.execute("INSERT INTO closed_windows(snapshot) VALUES(?1)", [&key]).map_err(db_error)?;
+        tx.execute("DELETE FROM workspaces WHERE name IN
+            (SELECT snapshot FROM closed_windows ORDER BY id DESC LIMIT -1 OFFSET 8)", []).map_err(db_error)?;
+        tx.commit().map_err(db_error)
+    }
+
+    pub fn last_closed_window(&self) -> io::Result<Option<i64>> {
+        self.connection()?.query_row("SELECT MAX(id) FROM closed_windows", [], |r| r.get(0)).map_err(db_error)
+    }
+
+    /// Claim only the requested snapshot, never a newer one. A saved layout
+    /// must not overwrite edits to named projects made since it was closed.
+    pub fn take_closed_window(&mut self, id: i64) -> io::Result<Option<Workspace>> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
+        let key: Option<String> = tx.query_row("SELECT snapshot FROM closed_windows WHERE id=?1",
+            [id], |r| r.get(0)).optional().map_err(db_error)?;
+        let Some(key) = key else { return Ok(None); };
+        let mut window = Self::read_layout(&tx, &key, true)?
+            .ok_or_else(|| io::Error::other("Не удалось прочитать раскладку окна"))?;
+        for group in &mut window.groups { group.project = None; }
+        tx.execute("DELETE FROM workspaces WHERE name=?1", [&key]).map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        self.secondary = true;
+        Ok(Some(window))
+    }
+
     /// The window as last saved. A session from the window-wide project model
     /// comes back as the window it would have returned to; the project
     /// itself stays saved under its name.
@@ -386,7 +428,7 @@ impl WorkspaceStore {
     /// Saved workspace names, alphabetically.
     pub fn list(&self) -> io::Result<Vec<String>> {
         let conn = self.connection()?;
-        let mut stmt = conn.prepare("SELECT name FROM workspaces").map_err(db_error)?;
+        let mut stmt = conn.prepare("SELECT name FROM workspaces WHERE name NOT IN (SELECT snapshot FROM closed_windows)").map_err(db_error)?;
         let mut names = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(db_error)?
             .collect::<Result<Vec<_>, _>>().map_err(db_error)?;
         // SQLite's NOCASE only folds ASCII; sort Cyrillic names properly.
@@ -416,7 +458,7 @@ impl WorkspaceStore {
             "SELECT EXISTS(SELECT 1 FROM project_info WHERE name=?1 AND id=?2)",
             params![name,expected_id], |row| row.get::<_,bool>(0)).map_err(db_error)?;
         if !matches { return Err(io::Error::other("Проект уже удалён или заменён. Проверьте список проектов.")); }
-        if let Some(window) = returned { Self::save_session_in(&tx,window,&[])?; }
+        if let Some(window) = returned { Self::save_session_in(&tx,window,&[],!self.secondary)?; }
         if !Self::delete_in(&tx,name)? {
             return Err(io::Error::new(io::ErrorKind::NotFound,"Проект не найден"));
         }
@@ -497,6 +539,10 @@ impl WorkspaceStore {
     pub(crate) fn load_inner(&self, name: &str, keep_missing: bool) -> io::Result<Option<Workspace>> {
         Self::valid_name(name)?;
         let conn = self.connection()?;
+        Self::read_layout(&conn, name, keep_missing)
+    }
+
+    fn read_layout(conn: &Connection, name: &str, keep_missing: bool) -> io::Result<Option<Workspace>> {
         let settings = conn.query_row("SELECT active_tab,miller_mode FROM workspaces WHERE name=?1",params![name],
             |r|Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?))).optional().map_err(db_error)?;
         let Some((old_active,miller)) = settings else { return Ok(None); };
@@ -538,7 +584,7 @@ impl WorkspaceStore {
                     if let Some(root) = root.retain(&ids) {
                         let active = GroupId((*active).max(0) as u64);
                         let active = if ids.contains(&active) { active } else { ids[0] };
-                        if let Ok(mut w) = Workspace::from_parts(groups,root,active) { Self::attach_projects(&conn,name,&mut w)?; return Ok(Some(w)); }
+                        if let Ok(mut w) = Workspace::from_parts(groups,root,active) { Self::attach_projects(conn,name,&mut w)?; return Ok(Some(w)); }
                     }
                 }
             }
@@ -829,6 +875,42 @@ mod tests {
         loaded.close_tab(group, 1);
         assert!(loaded.reopen_closed());
         assert_eq!(loaded.active_tab().column_width(&folder), Some(330.));
+    }
+
+    #[test]
+    fn closed_windows_are_bounded_independent_and_claimed_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = WorkspaceStore::open(tmp.path().join("windows.db")).unwrap();
+        let mut w = Workspace::new(tmp.path()).unwrap();
+        let side = w.active;
+        let anchor = w.active_pane().path.clone();
+        w.toggle_pin(side, 0);
+        let folder = tmp.path().join("nested");
+        fs::create_dir(&folder).unwrap();
+        w.active_mut().navigate(&folder).unwrap();
+        let nested = w.active_pane().path.clone();
+        w.active_group_mut().set_view(ViewMode::Thumbnails);
+        w.split(side, crate::panes::Edge::Right, None).unwrap();
+        for _ in 0..10 { db.close_window(&w).unwrap(); }
+        assert_eq!(db.list().unwrap(), vec![SESSION.to_string()]);
+        let id = db.last_closed_window().unwrap().unwrap();
+        let other = Workspace::new(tmp.path()).unwrap();
+        db.save_session(&other, &[]).unwrap();
+        let restored = db.take_closed_window(id).unwrap().unwrap();
+        db.save_session(&restored, &[]).unwrap();
+        assert_eq!(restored.root.encode(), w.root.encode());
+        assert_eq!(restored.active, w.active);
+        let g = restored.group(side).unwrap();
+        assert_eq!(g.view(), ViewMode::Thumbnails);
+        assert_eq!(g.tabs[0].pin_path.as_ref(), Some(&anchor));
+        assert_eq!(g.tabs[0].pane.path, nested);
+        assert!(db.take_closed_window(id).unwrap().is_none());
+        assert_eq!(db.load_session().unwrap().unwrap().groups.len(), 1);
+        for _ in 0..7 {
+            let previous = db.last_closed_window().unwrap().unwrap();
+            assert!(db.take_closed_window(previous).unwrap().is_some());
+        }
+        assert_eq!(db.last_closed_window().unwrap(), None);
     }
 
     #[test]
