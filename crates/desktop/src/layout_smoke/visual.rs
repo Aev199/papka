@@ -363,7 +363,9 @@ fn check_navigation_buttons(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>
     draw(win,cx);
     let bar = rect("focused-nav");
     let press = |i:usize,win:&mut Window,cx:&mut App| {
-        let pos = gpui::point(bar.left()+px(23.+34.*i as f32),bar.center().y);
+        let nav = crate::ui_tokens::navigation_bar(f32::from(bar.size.width));
+        let x = nav.inset + nav.button/2. + (nav.button+nav.gap)*i as f32;
+        let pos = gpui::point(bar.left()+px(x),bar.center().y);
         press_at(win,cx,MouseButton::Left,pos);
         assert_eq!(rect("focused-nav"),bar);
     };

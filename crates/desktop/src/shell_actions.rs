@@ -212,7 +212,7 @@ impl Explorer {
         div().id(id).h(px(28.)).flex_none().pl(px(8. + indent)).pr_2().flex().items_center().gap_2().rounded(px(4.))
             .text_size(px(13.)).text_color(rgb(if enabled { TEXT } else { TEXT_DIM }))
             .when(enabled, |row| row.cursor_pointer().hover(|style| style.bg(rgb(HOVER))))
-            .when(tip.chars().count() > 34, |row| row.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
+            .when(tip.chars().nth(22).is_some(), |row| row.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
             .child(div().w(px(16.)).flex_none().flex().justify_center()
                 .when(checked, |slot| slot.child(small_icon("fm/check.svg", TEXT_MUTED))))
             .child(div().flex_1().min_w_0().truncate().child(label))
@@ -225,7 +225,7 @@ impl Explorer {
         let shell = &menu.shell;
         let caption = |text: &'static str| div().h(px(22.)).flex_none().px_2().flex().items_center()
             .text_size(px(11.)).text_color(rgb(TEXT_DIM)).child(text);
-        let rule = || div().my_1().flex_none().h(px(1.)).bg(rgb(BORDER));
+        let rule = || div().mx_2().my_1().flex_none().h(px(1.)).bg(rgb(BORDER));
         match shell {
             ShellActions::None => {}
             ShellActions::Offer(_) => {

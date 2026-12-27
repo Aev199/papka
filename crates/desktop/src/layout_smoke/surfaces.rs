@@ -145,6 +145,18 @@ fn check_menu_focus(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
     assert!(RECTS.with_borrow(|r| !r.contains_key("menu-target")));
     assert_eq!(entity.read(cx).selection(),before);
 
+    let current = entity.read(cx).browser.active_tab().id();
+    entity.update(cx,|ui,cx| {
+        ui.open_menu(gpui::point(px(24.),px(20.)),MenuTarget::TabList(ui.active_side()),cx);
+    });
+    draw(win,cx);
+    let selected = entity.read(cx).context_menu.as_ref().unwrap().keyboard.selected().unwrap();
+    assert_eq!(selected.key,format!("all-tab-{current}"));
+    send_key(win,cx,"enter");
+    assert!(entity.read(cx).context_menu.is_none());
+    assert_eq!(entity.read(cx).browser.active_tab().id(),current);
+    assert_eq!(entity.read(cx).selection(),before);
+
     // A snapshot of a nested shell menu: exercise Papka's renderer and keys
     // without asking Explorer to discover or execute an extension.
     if win.viewport_size().width>=px(1024.) {

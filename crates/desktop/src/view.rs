@@ -4135,7 +4135,12 @@ impl Explorer {
         };
         let load = matches!(shell, crate::shell_actions::ShellActions::Loading(_));
         let folder_menu = matches!(&target, MenuTarget::Folder(folder) if !filemanager_core::archive::is_inside(folder));
-        self.context_menu = Some(ContextMenu { position, target, serial: self.menu_serial, shell, cascade: Default::default(), keyboard: Default::default() });
+        let mut keyboard = crate::menu_keyboard::Keyboard::default();
+        if let MenuTarget::TabList(side) = &target && let Some(group) = self.browser.group(*side) {
+            keyboard.focused = Some(format!("all-tab-{}",group.tabs[group.active_tab].id()));
+            keyboard.scroll.scroll_to_item(group.active_tab);
+        }
+        self.context_menu = Some(ContextMenu { position, target, serial: self.menu_serial, shell, cascade: Default::default(), keyboard });
         if folder_menu { self.load_shell_new(cx); }
         if load { self.load_shell_actions(self.menu_serial, cx); }
         cx.notify();
@@ -4360,6 +4365,9 @@ impl Explorer {
 
     fn cascade_key(&mut self, key: &str, control: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(menu) = self.context_menu.as_ref() else { return false };
+        if control && !matches!(&menu.target,MenuTarget::Ancestors(..)|MenuTarget::Children(..)) {
+            return false;
+        }
         let serial = menu.serial;
         if let Some(open) = menu.cascade.nested.as_ref().or(menu.cascade.open.as_ref()) {
             let kind = open.kind;
@@ -4615,6 +4623,14 @@ impl Explorer {
         let mut list = div().id(("context-menu", menu.serial as usize)).occlude().w(px(300.).min(max_width)).max_h(max_height)
             .overflow_y_scroll().track_scroll(&menu.keyboard.scroll).p_1().flex().flex_col()
             .rounded(px(ui::PANEL_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG))
+            .on_scroll_wheel(cx.listener(move |this,_,_,cx| {
+                let Some(menu)=this.context_menu.as_mut().filter(|m|m.serial==serial) else { return };
+                if menu.cascade.open.is_some() || menu.cascade.pending.is_some() {
+                    menu.cascade.close();
+                    menu.cascade.focused=None;
+                    cx.notify();
+                }
+            }))
             .on_mouse_move(cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
                 let Some(menu) = this.context_menu.as_mut().filter(|menu| menu.serial == serial) else { return };
                 if menu.cascade.open.is_none() && menu.cascade.focused.is_none() { return; }
@@ -5040,11 +5056,30 @@ impl Explorer {
                 if let Some(g)=self.browser.group(group) {
                     let titles=self.pane_tab_titles(group);
                     for (index,tab) in g.tabs.iter().enumerate() {
-                        list=list.child(div().id(("all-tab",index)).px_3().py_2().cursor_pointer().rounded_sm()
+                        let (id,tip) = tab_identity(tab);
+                        let current = index == g.active_tab;
+                        let tab_id = tab.id();
+                        list=list.child(div().id(id).px_2().py_1p5().flex_none().flex().items_center().gap_2()
+                            .cursor_pointer().rounded(px(ui::CONTROL_RADIUS))
+                            .when(current,|item|item.bg(rgb(ACCENT_SOFT)))
                             .hover(|style|style.bg(rgb(HOVER)))
-                            .child(div().text_color(rgb(if index==g.active_tab {ACCENT} else {TEXT})).child(titles[index].clone()))
-                            .child(div().max_w(px(420.)).truncate().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).child(tab.pane.path.display().to_string()))
-                            .menu_action(menu, format!("all-tab-{index}"), true, None, cx, move |this,_,_,cx|this.switch_group_tab(group,index,cx)));
+                            .tooltip(move|window,cx|Tooltip::new(tip.clone()).build(window,cx))
+                            .child(small_icon(if tab.pinned {"fm/home.svg"} else {"fm/folder-fill.svg"},
+                                if current {ACCENT} else {TEXT_MUTED}))
+                            .child(div().min_w_0().flex_1().flex().flex_col()
+                                .child(div().truncate().text_size(px(ui::BODY_TEXT)).text_color(rgb(TEXT))
+                                    .when(current,|title|title.font_weight(gpui::FontWeight::SEMIBOLD)).child(titles[index].clone()))
+                                .child(div().truncate().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_MUTED))
+                                    .child(tab.pane.path.display().to_string())))
+                            .when(current,|item|item.child(small_icon("fm/check.svg",ACCENT)))
+                            .menu_action(menu, format!("all-tab-{tab_id}"), true, None, cx, move |this,_,window,cx| {
+                                this.context_menu = None;
+                                if let Some(slot) = this.browser.group(group).and_then(|g|g.tabs.iter().position(|t|t.id()==tab_id)) {
+                                    this.switch_group_tab(group,slot,cx);
+                                    window.focus(&this.focus_handle,cx);
+                                }
+                                cx.notify();
+                            }));
                     }
                 }
             }
