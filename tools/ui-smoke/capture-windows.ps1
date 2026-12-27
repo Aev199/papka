@@ -291,6 +291,59 @@ while True:
             throw "Expected $wanted, got $got"
         }
     }
+    # UI review on disposable Windows fixtures only. Restore the manual
+    # dark theme before the existing inspector and drag scenarios.
+    if ($ProfileDirectory -eq 'Papka-Test' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+        $sourceDir = [IO.Directory]::CreateDirectory((Join-Path $sample 'Расчёты')).FullName
+        [IO.File]::WriteAllText((Join-Path $sourceDir 'report.py'), @'
+from pathlib import Path
+
+# Отметки скважин в метрах
+PROJECT = "Ограждение котлована"
+LEVELS = [143.25, 143.10, 142.85, 143.40]
+
+def depths(levels, base=140.0):
+    """Глубина до проектной отметки."""
+    return [round(level - base, 2) for level in levels]
+
+if __name__ == "__main__":
+    output = Path("отметки.txt")
+    rows = [PROJECT, *map(str, depths(LEVELS))]
+    output.write_text("\n".join(rows), encoding="utf-8")
+'@)
+        Open-TestFolder $sourceDir
+        Send-Key '{HOME}'
+        Assert-Names @('report.py')
+        foreach ($style in @('dark','light')) {
+            Send-Key '^,'
+            Save-Window "review-settings-$style"
+            Send-Key '{ESC}'
+            Send-Key '^k'
+            Save-Window "review-commands-$style"
+            Send-Key '{ESC}'
+            Send-Key ' '
+            Start-Sleep -Milliseconds 700
+            Save-Window "review-code-$style"
+            Send-Key '{ESC}'
+            Assert-Focus
+            [Windows.Forms.Cursor]::Position = [Drawing.Point]::new(320,143)
+            Start-Sleep -Milliseconds 120
+            [PapkaWindow]::mouse_event(8,0,0,0,[UIntPtr]::Zero)
+            [PapkaWindow]::mouse_event(16,0,0,0,[UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 650
+            Save-Window "review-menu-$style"
+            Send-Key 'rjg'
+            Save-Window "review-search-$style"
+            Send-Key '{ESC}'
+            Save-Window "review-reset-$style"
+            Send-Key '{ESC}'
+            Send-Key '^,'
+            Send-Key ' '
+            if ($style -eq 'light') { Send-Key ' ' }
+            Send-Key '{ENTER}'
+            Start-Sleep -Seconds 2
+        }
+    }
     # Isolated inspector states. Confirm that toggling the panel does
     # not change the active selection before capturing each layout.
     $propertiesRoot = Join-Path $sample 'Inspector'
@@ -1254,7 +1307,7 @@ with sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri()+"?mode=ro", ur
 '@
         foreach ($compact in @("1", "0")) {
             Send-Key '^,'
-            Send-Key '{DOWN 3}'
+            Send-Key '{DOWN 4}' # Theme, glass, sidebar, inspector, compact panels
             Send-Key ' '
             Send-Key '{ENTER}'
             Start-Sleep -Seconds 2
