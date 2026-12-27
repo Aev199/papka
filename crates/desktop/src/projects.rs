@@ -1,5 +1,5 @@
 use std::{io, path::{Path, PathBuf}, time::Duration};
-use gpui::{Context, Focusable, Window};
+use gpui::{AppContext, Context, Focusable, Window};
 use filemanager_core::panes::{GroupId, Workspace};
 use crate::Explorer;
 #[derive(Clone, PartialEq, Eq)]

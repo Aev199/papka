@@ -310,6 +310,9 @@ impl Explorer {
             return false;
         }
         match command.id {
+            CommandId::ReopenTab => self.browser.can_reopen_tab(),
+            CommandId::ReturnToPin => self.browser.active_tab().pin_path.as_ref()
+                .is_some_and(|p| p != &self.browser.active_pane().path),
             CommandId::CloseTab => (self.browser.active_group().tabs.len() > 1 || self.browser.groups.len()>1) && !self.browser.active().pinned,
             CommandId::Split | CommandId::SplitRight | CommandId::SplitDown =>
                 self.browser.groups.len() < filemanager_core::panes::MAX_GROUPS &&
