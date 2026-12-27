@@ -233,6 +233,7 @@ fn publish_poll(shared: &State, worker: &State, root: &PathBuf) -> bool {
     out.directories.extend(update.directories);
     out.history_revision = out.history_revision.wrapping_add(update.history_revision);
     out.refresh_all |= update.refresh_all;
+    if update.error.is_some() { out.error = update.error; }
     for path in update.paths {
         if out.paths.len() >= MAX_PATHS { out.refresh_all = true; break; }
         out.paths.insert(path);
@@ -380,25 +381,9 @@ fn run(state: Arc<State>) {
                 }
             }
         }
-        let mut changed = 0;
-        for path in &paths {
-            if state.stop.load(Ordering::Acquire) {
-                return;
-            }
-            if let Some(journal) = &config.journal {
-                if journal.is_database_path(path) {
-                    continue;
-                }
-                match journal.observe(path) {
-                    Ok(true) => changed += 1,
-                    Ok(false) => {}
-                    Err(error) => report_error(
-                        &state,
-                        format!("History observation failed for {}: {error}", path.display()),
-                    ),
-                }
-            }
-        }
+        let (changed, error) = config.journal.as_ref()
+            .map(|j| j.observe_batch(&paths,&state.stop)).unwrap_or_default();
+        if let Some(e) = error { report_error(&state, format!("History observation failed: {e}")); }
         // Publish only after all journal transactions above have completed,
         // so an inspector refresh cannot read the pre-save SQLite snapshot.
         let mut changes = crate::guard::lock(&state.changes);
@@ -462,16 +447,10 @@ fn poll(state: &State, config: &Configuration, polled: &mut HashMap<PathBuf, Opt
         if changed.is_empty() && !restored {
             continue;
         }
-        let mut observed = 0;
         let paths: Vec<PathBuf> = changed.iter().map(|name| root.join(name)).collect();
-        if let Some(journal) = &config.journal {
-            for path in &paths {
-                if state.stop.load(Ordering::Acquire) { return; }
-                if !journal.is_database_path(path) && journal.observe(path).unwrap_or(false) {
-                    observed += 1;
-                }
-            }
-        }
+        let (observed,error) = config.journal.as_ref()
+            .map(|j| j.observe_batch(&paths,&state.stop)).unwrap_or_default();
+        if let Some(e) = error { report_error(state, format!("History observation failed: {e}")); }
         let mut changes = crate::guard::lock(&state.changes);
         changes.history_revision = changes.history_revision.wrapping_add(observed);
         if restored { changes.ready.insert(root.clone()); }

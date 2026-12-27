@@ -184,30 +184,79 @@ impl Journal {
     pub fn observe(&self, path: &Path) -> io::Result<bool> {
         if !*crate::guard::lock(&self.recording) { return Ok(false); }
         if ignored(path) || self.is_database_path(path) { return Ok(false); }
-        let gate = self.read_gate(path);
-        let _read = crate::guard::lock(&gate);
-        // Neither a blocked share nor version discovery may hold the
-        // recording gate or a SQLite transaction for unrelated folders.
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return self.record_missing(path),
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        if !metadata.is_file() || metadata.file_type().is_symlink() { return Ok(false); }
-        let has_previous = if path.file_name().is_some_and(|name| crate::versions::is_versioned(&name.to_string_lossy())) {
-            let known: bool = self.connect()?.query_row(
-                "SELECT EXISTS(SELECT 1 FROM observed WHERE path=?1)",
-                params![path.to_string_lossy().as_ref()], |row| row.get(0)).map_err(sqlite_error)?;
-            !known && crate::versions::previous(path).ok().flatten().is_some()
-        } else { false };
+        Ok(self.observe_chunk(&[path])? != 0)
+    }
+
+    /// Collect metadata outside SQLite. Order the gates consistently across
+    /// overlapping batches. Never lock a path twice in the same chunk.
+    fn observe_chunk(&self, paths: &[&Path]) -> io::Result<u64> {
+        if paths.is_empty() || !*crate::guard::lock(&self.recording) { return Ok(0); }
+        let gates: Vec<_> = paths.iter().map(|p| self.read_gate(p)).collect();
+        let _reads: Vec<_> = gates.iter().map(|gate| crate::guard::lock(gate)).collect();
+        let mut pending = Vec::with_capacity(paths.len());
+        let mut connection = self.connect()?;
+        for &path in paths {
+            let metadata = match fs::symlink_metadata(path) {
+                Ok(m) if m.is_file() && !m.file_type().is_symlink() => Some(m),
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => continue,
+                Err(e) => return Err(e),
+            };
+            let has_previous = if metadata.is_some() && path.file_name().is_some_and(|name| crate::versions::is_versioned(&name.to_string_lossy())) {
+                let known: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM observed WHERE path=?1)",
+                    params![path.to_string_lossy().as_ref()], |row| row.get(0)).map_err(sqlite_error)?;
+                !known && crate::versions::previous(path).ok().flatten().is_some()
+            } else { false };
+            pending.push((path,metadata,has_previous));
+        }
         let recording = crate::guard::lock(&self.recording);
-        if !*recording { return Ok(false); }
+        if !*recording || pending.is_empty() { return Ok(0); }
+        let tx = connection.transaction().map_err(sqlite_error)?;
+        let mut count = 0;
+        for (path,metadata,previous) in pending {
+            let wrote = match metadata {
+                Some(meta) => Self::write_observation(&tx,path,meta,previous)?,
+                None => Self::write_missing(&tx,path)?,
+            };
+            count += u64::from(wrote);
+        }
+        tx.commit().map_err(sqlite_error)?;
+        Ok(count)
+    }
+
+    pub(crate) fn observe_batch<'a>(&self, paths: impl IntoIterator<Item=&'a PathBuf>,
+        stop: &std::sync::atomic::AtomicBool) -> (u64,Option<io::Error>) {
+        let mut ordered: Vec<&Path> = paths.into_iter().map(PathBuf::as_path)
+            .filter(|p| !ignored(p) && !self.is_database_path(p)).collect();
+        ordered.sort_unstable();
+        ordered.dedup();
+        let mut changed = 0;
+        let mut error = None;
+        for chunk in ordered.chunks(64) {
+            if stop.load(std::sync::atomic::Ordering::Acquire) { break; }
+            match self.observe_chunk(chunk) {
+                Ok(n) => changed += n,
+                Err(_) => {
+                    // A failed transaction rolls back before isolating bad paths.
+                    for &path in chunk {
+                        if stop.load(std::sync::atomic::Ordering::Acquire) { break; }
+                        match self.observe(path) {
+                            Ok(wrote) => changed += u64::from(wrote),
+                            Err(e) => { error.get_or_insert(e); }
+                        }
+                    }
+                }
+            }
+        }
+        (changed,error)
+    }
+
+    fn write_observation(tx: &rusqlite::Transaction<'_>, path: &Path, metadata: fs::Metadata, has_previous: bool) -> io::Result<bool> {
         let size = metadata.len().min(i64::MAX as u64) as i64;
         let modified = clock_ns(metadata.modified().unwrap_or(UNIX_EPOCH));
         let path = path.to_string_lossy().into_owned();
-        let mut connection = self.connect()?;
-        let tx = connection.transaction().map_err(sqlite_error)?;
         let old: Option<(i64, i64)> = tx.query_row(
             "SELECT size, modified_ns FROM observed WHERE path=?1",
             params![path], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -230,7 +279,6 @@ impl Journal {
             .and_then(|written| SystemTime::now().duration_since(written).ok())
             .is_none_or(|age| age.as_secs() < 120);
         if old.is_none() && !first_sighting_is_news(just_created, recently_written) {
-            tx.commit().map_err(sqlite_error)?;
             return Ok(false);
         }
         let event_time = clock_ms(SystemTime::now());
@@ -254,7 +302,6 @@ impl Journal {
             tx.execute("INSERT INTO events(path,kind,observed_ms,recorded_by) VALUES(?1,?2,?3,?4)",
                 params![path, kind, event_time, observer()]).map_err(sqlite_error)?;
         }
-        tx.commit().map_err(sqlite_error)?;
         Ok(true)
     }
 
@@ -271,9 +318,15 @@ impl Journal {
     }
 
     fn mark_missing_inner(&self, path: &Path) -> io::Result<bool> {
-        let path = path.to_string_lossy().into_owned();
         let mut connection = self.connect()?;
         let tx = connection.transaction().map_err(sqlite_error)?;
+        let wrote = Self::write_missing(&tx,path)?;
+        tx.commit().map_err(sqlite_error)?;
+        Ok(wrote)
+    }
+
+    fn write_missing(tx: &rusqlite::Transaction<'_>,path:&Path) -> io::Result<bool> {
+        let path = path.to_string_lossy().into_owned();
         let removed = tx.execute("DELETE FROM observed WHERE path=?1", params![path]).map_err(sqlite_error)?;
         // Also a file never seen before (deleted before it changed while
         // shown), unless its last event already says it is gone.
@@ -286,7 +339,6 @@ impl Journal {
             tx.execute("INSERT INTO events(path,kind,observed_ms,recorded_by) VALUES(?1,'missing',?2,?3)",
                 params![path, clock_ms(SystemTime::now()), observer()]).map_err(sqlite_error)?;
         }
-        tx.commit().map_err(sqlite_error)?;
         Ok(removed != 0)
     }
 
@@ -422,6 +474,28 @@ impl HistoryWatch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn batch_deduplicates_and_recovers_from_one_bad_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal = Journal::open(temp.path().join("history.sqlite3")).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let files:Vec<_> = (0..130).map(|i|temp.path().join(format!("f{i:03}.txt"))).collect();
+        for p in &files { std::fs::write(p,b"data").unwrap(); }
+        journal.connect().unwrap().execute_batch("CREATE TRIGGER bad BEFORE INSERT ON observed
+            WHEN NEW.path LIKE '%f017.txt' BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+        let (n,error) = journal.observe_batch(files.iter().chain(files.iter().rev()),&stop);
+        assert!(error.is_some());
+        assert_eq!(n,129);
+        journal.connect().unwrap().execute_batch("DROP TRIGGER bad").unwrap();
+        assert_eq!(journal.observe_batch(&files,&stop).0,1);
+        assert_eq!(journal.observe_batch(&files,&stop).0,0);
+        std::fs::remove_file(&files[2]).unwrap();
+        journal.set_recording_enabled(false);
+        assert_eq!(journal.observe_batch(&files,&stop).0,0);
+        journal.set_recording_enabled(true);
+        assert_eq!(journal.observe_batch(&files,&stop).0,1);
+    }
+
     #[test]
     fn folder_feed_covers_subfolders_newest_first() {
         let temp = tempfile::tempdir().unwrap();
