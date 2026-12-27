@@ -3654,7 +3654,7 @@ impl Explorer {
                             this.selected.as_ref() != Some(&selected) { return; }
                         let Some(parent) = path.parent() else { return };
                         let Some(list) = this.dirs.cache.get(parent) else { return };
-                        if !snapshot.ptr_eq(&std::sync::Arc::downgrade(list)) ||
+                        if !snapshot.ptr_eq(&this.inspector.version_source) || !snapshot.ptr_eq(&std::sync::Arc::downgrade(list)) ||
                             !crate::keys::entry_at(list,&path).is_some_and(|e| !e.is_directory && !e.is_symlink) { return; }
                         let side = this.active_side();
                         if this.stack_versions {

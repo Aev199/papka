@@ -349,7 +349,8 @@ impl Explorer {
             let versions = task.await;
             let _ = weak.update(cx, |this,cx| {
                 this.inspector.version_busy = false;
-                if this.inspector.request == request && this.selected.as_ref() == Some(&selected)
+                if this.inspector.request == request && this.inspector.version_source.ptr_eq(&source)
+                    && this.selected.as_ref() == Some(&selected)
                     && selected.parent().and_then(|p| this.dirs.cache.get(p))
                         .is_some_and(|current| source.ptr_eq(&Arc::downgrade(current))) {
                     this.inspector.versions = versions;

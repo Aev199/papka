@@ -170,7 +170,7 @@ impl Journal {
 
     // A late metadata read must never overwrite a newer observation of
     // the same file. Different files do not wait for each other's I/O.
-    fn read_gate(&self, path: &Path) -> Arc<Mutex<()>> {
+    pub(super) fn read_gate(&self, path: &Path) -> Arc<Mutex<()>> {
         let mut reads = crate::guard::lock(&self.reads);
         if let Some(gate) = reads.get(path).and_then(std::sync::Weak::upgrade) { return gate; }
         reads.retain(|_, gate| gate.strong_count() > 0);

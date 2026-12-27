@@ -603,6 +603,44 @@ mod tests {
     }
 
     #[test]
+    fn blocked_network_observation_does_not_hold_another_share() {
+        // Force the polling route on Windows too, using disposable local roots.
+        let temp = tempfile::tempdir().unwrap();
+        let slow = temp.path().join("slow");
+        let fast = temp.path().join("fast");
+        fs::create_dir(&slow).unwrap();
+        fs::create_dir(&fast).unwrap();
+        let journal = Arc::new(Journal::open(temp.path().join("journal.sqlite3")).unwrap());
+        let watch = DirectoryWatch { state: Arc::default() };
+        watch.configure(vec![slow.clone(),fast.clone()],Some(journal.clone()));
+        let first = NetworkWorker::start(watch.state.clone(),slow.clone()).unwrap();
+        until(&watch, |change| change.ready.contains(&slow));
+        let _second = NetworkWorker::start(watch.state.clone(),fast.clone()).unwrap();
+        until(&watch, |change| change.ready.contains(&fast));
+        let blocked = slow.join("held.txt");
+        let gate = journal.read_gate(&blocked);
+        let lock = crate::guard::lock(&gate);
+        fs::write(&blocked,b"one").unwrap();
+        let deadline = Instant::now()+Duration::from_secs(5);
+        while Arc::strong_count(&gate) == 1 {
+            assert!(Instant::now()<deadline,"first worker never attempted the read");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let next = fast.join("next.txt");
+        fs::write(&next,b"two").unwrap();
+        until(&watch, |change| change.paths.contains(&next));
+        watch.configure(vec![fast],Some(journal));
+        first.cancel();
+        drop(lock);
+        let deadline = Instant::now()+Duration::from_secs(5);
+        while !first.handle.is_finished() {
+            assert!(Instant::now()<deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!watch.drain().paths.contains(&blocked));
+    }
+
+    #[test]
     fn network_folders_are_polled_without_a_subscription() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("fm-poll-test");

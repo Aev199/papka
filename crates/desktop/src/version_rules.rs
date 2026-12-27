@@ -65,6 +65,8 @@ impl Explorer {
         }
         // Every listing regroups its versions.
         self.stacks_rev += 1;
+        self.inspector.version_source = Default::default();
+        self.inspector.versions.clear();
         self.status = "Шаблоны версий сохранены".into();
         self.close_version_rules(window, cx);
     }
