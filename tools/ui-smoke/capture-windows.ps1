@@ -134,6 +134,10 @@ function Assert-TabCloseFrame($held, $away, [int]$closeX) {
     $current = $changed -gt 400 -and $first -ge $closeX -and $first -le $closeX+24 -and $width -ge 448 -and $width -le 556
     if (!$absent -and !$current) { Record-CheckFailure "Unexpected or stale tab tooltip: x=$first width=$width" }
 }
+if ($env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+    cargo run --locked --release --target x86_64-pc-windows-msvc -p filemanager-core --example desktop_perf
+    if ($LASTEXITCODE -ne 0) { throw 'Ordering or transfer conflict regression' }
+}
 $app = [Diagnostics.Process]::Start($start)
 try {
     $deadline = (Get-Date).AddSeconds(45)

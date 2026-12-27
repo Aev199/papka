@@ -40,6 +40,15 @@ pub fn visible_indices_with(entries: &[crate::browser::Entry], sort: crate::sort
     indices
 }
 
+/// Apply a new query without re-sorting. Order belongs to this listing.
+pub fn filter_order(entries: &[crate::browser::Entry], order: &[usize], show_hidden: bool, filter: &str) -> Vec<usize> {
+    let folded = filter.to_lowercase();
+    order.iter().copied().filter(|&i| {
+        let e = &entries[i];
+        (show_hidden || !e.hidden) && (folded.is_empty() || e.name.to_lowercase().contains(&folded))
+    }).collect()
+}
+
 /// Rows intersecting a vertical marquee, clipped to the list viewport.
 /// Scroll is positive distance from the content top; touching an edge is not intersection.
 pub fn marquee_rows(count: usize, row_height: f32, start_y: f32, end_y: f32, viewport_height: f32, scroll_y: f32) -> std::ops::Range<usize> {

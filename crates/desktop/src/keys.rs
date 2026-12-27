@@ -192,11 +192,8 @@ impl Explorer {
             .filter(|v| Arc::ptr_eq(&v.listing,&listing) && v.spec == spec && v.sizes == sizes)
             .map(|v| Arc::clone(&v.base_order))
             .unwrap_or_else(|| Arc::new(filemanager_core::sort::sorted_indices_with(&listing.entries,spec,&size)));
-        let folded = filter.to_lowercase();
-        let mut indices: Vec<usize> = base_order.iter().copied().filter(|&i| {
-            let e = &listing.entries[i];
-            (self.show_hidden || !e.hidden) && (folded.is_empty() || e.name.to_lowercase().contains(&folded))
-        }).collect();
+        let mut indices = filemanager_core::selection::filter_order(
+            &listing.entries, &base_order, self.show_hidden, &filter);
         if let Some(label) = label_filter {
             // Folders stay, so the way to labelled files stays open.
             indices.retain(|&row| listing.entries[row].is_directory || self.label_of(&listing.entries[row].path) == Some(label));
