@@ -75,6 +75,10 @@ impl CommandSpec {
     }
 }
 pub fn commands(query: &str) -> Vec<CommandSpec> {
+    command_catalog(query, false)
+}
+
+fn command_catalog(query: &str, reference: bool) -> Vec<CommandSpec> {
     use CommandId::*;
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     const TABS: &str = "Вкладки и панели";
@@ -152,6 +156,11 @@ pub fn commands(query: &str) -> Vec<CommandSpec> {
         group,
     })
     .filter(|cmd| {
+        // Keep the initial palette compact. Tab context actions are also
+        // searchable by name or chord and always included in F1.
+        if !reference && words.is_empty() && matches!(cmd.id, ReopenWindow | ReturnToPin) {
+            return false;
+        }
         let label = cmd.label.to_lowercase();
         // A word typed in the wrong keyboard layout ("dbl" for "вид") also matches.
         words.iter().all(|w| label.contains(w.as_str()) || label.contains(&to_russian_layout(w)) || cmd.shortcut.to_lowercase() == *w)
@@ -162,7 +171,7 @@ pub fn commands(query: &str) -> Vec<CommandSpec> {
 /// Read-only F1 and Settings → Keys reference. Palette shortcuts are reused
 /// rather than copied, so a change to a command cannot leave stale help.
 pub fn shortcut_help() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
-    let commands = commands("");
+    let commands = command_catalog("", true);
     let group = |name: &str| commands.iter().filter(|c| c.group == name && !c.shortcut.is_empty())
         .map(|c| (c.label, c.shortcut)).collect::<Vec<_>>();
     let mut navigation = vec![

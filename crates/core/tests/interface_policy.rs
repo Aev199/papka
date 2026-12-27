@@ -98,6 +98,13 @@ fn palette_searches_russian_words_and_gates_mutating_commands() {
     // Labels add twelve commands: five labels, removal, five filters, all;
     // files add new file, copy/move to the other pane and two terminals.
     assert!(commands("").len() <= 56);
+    for (text, key, id) in [("вернуть окно", "Ctrl+Alt+W", CommandId::ReopenWindow),
+        ("закреплённой папке", "Alt+Home", CommandId::ReturnToPin)] {
+        assert!(commands(text).iter().any(|c| c.id == id));
+        assert!(commands(key).iter().any(|c| c.id == id));
+        assert!(filemanager_core::interface::shortcut_help().iter()
+            .any(|(_,rows)| rows.iter().any(|(_,shortcut)| *shortcut == key)));
+    }
     let to_other = commands("во вторую").into_iter().next().unwrap();
     assert!(!to_other.enabled(false, false));
     assert!(to_other.enabled(true, false));
