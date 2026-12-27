@@ -232,6 +232,42 @@ while True:
         Send-Key '^c'
         @([Windows.Forms.Clipboard]::GetFileDropList() | Sort-Object)
     }
+    function Open-TestFolder([string]$destination, [int]$slot = 0) {
+        Send-Key '^l'
+        Send-Key '^a'
+        [Windows.Forms.Clipboard]::SetText($destination)
+        Send-Key '^v'
+        Send-Key '{ENTER}'
+        Assert-Folder $destination $slot
+    }
+    function Assert-Names([string[]]$wanted) {
+        $got = @(Copy-Selection | ForEach-Object { [IO.Path]::GetFileName($_) })
+        if ($got.Count -ne $wanted.Count -or (Compare-Object $got $wanted)) {
+            throw "Expected $wanted, got $got"
+        }
+    }
+    # Isolated inspector states. Confirm that toggling the panel does
+    # not change the active selection before capturing each layout.
+    $propertiesRoot = Join-Path $sample 'Inspector'
+    $plans = [IO.Directory]::CreateDirectory((Join-Path $propertiesRoot 'Планы')).FullName
+    foreach ($file in 'Схема.dwg','Разрез.dwg','Пояснения.pdf','Ведомость.xlsx') {
+        [IO.File]::WriteAllText((Join-Path $plans $file), 'fixture')
+    }
+    [IO.File]::WriteAllText((Join-Path $propertiesRoot 'notes.txt'), "Планы ограждения`nПроверить отметки`nВыпустить лист 2")
+    Open-TestFolder $propertiesRoot
+    Send-Key '{HOME}'
+    Send-Key '^i'
+    Assert-Names @('Планы')
+    Save-Frame '63-inspector-folder' 1
+    Send-Key '{END}'
+    Assert-Names @('notes.txt')
+    Save-Frame '64-inspector-file' 1
+    Send-Key '^a'
+    Assert-Names @('Планы','notes.txt')
+    Save-Frame '65-inspector-group' 1
+    Send-Key '^i'
+    Assert-Names @('Планы','notes.txt')
+    Open-TestFolder $folder
     if ($ProfileDirectory -eq 'Papka-Test') {
         # Exercise the actual Windows file-drop clipboard, conflict overlay
         # and keyboard cancellation. Use only this job's temporary fixtures.
@@ -278,42 +314,6 @@ while True:
         for ($i = 1; $i -le 10000; $i++) {
             [IO.File]::WriteAllText((Join-Path $large ('row-{0:D5}.txt' -f $i)), '')
         }
-        function Open-TestFolder([string]$destination, [int]$slot = 0) {
-            Send-Key '^l'
-            Send-Key '^a'
-            [Windows.Forms.Clipboard]::SetText($destination)
-            Send-Key '^v'
-            Send-Key '{ENTER}'
-            Assert-Folder $destination $slot
-        }
-        function Assert-Names([string[]]$wanted) {
-            $got = @(Copy-Selection | ForEach-Object { [IO.Path]::GetFileName($_) })
-            if ($got.Count -ne $wanted.Count -or (Compare-Object $got $wanted)) {
-                throw "Expected $wanted, got $got"
-            }
-        }
-        # Isolated inspector states. Confirm that toggling the panel does
-        # not change the active selection before capturing each layout.
-        $propertiesRoot = Join-Path $sample 'Inspector'
-        $plans = [IO.Directory]::CreateDirectory((Join-Path $propertiesRoot 'Планы')).FullName
-        foreach ($file in 'Схема.dwg','Разрез.dwg','Пояснения.pdf','Ведомость.xlsx') {
-            [IO.File]::WriteAllText((Join-Path $plans $file), 'fixture')
-        }
-        [IO.File]::WriteAllText((Join-Path $propertiesRoot 'notes.txt'), "Планы ограждения`nПроверить отметки`nВыпустить лист 2")
-        Open-TestFolder $propertiesRoot
-        Send-Key '{HOME}'
-        Send-Key '^i'
-        Assert-Names @('Планы')
-        Save-Frame '63-inspector-folder' 1
-        Send-Key '{END}'
-        Assert-Names @('notes.txt')
-        Save-Frame '64-inspector-file' 1
-        Send-Key '^a'
-        Assert-Names @('Планы','notes.txt')
-        Save-Frame '65-inspector-group' 1
-        Send-Key '^i'
-        Assert-Names @('Планы','notes.txt')
-        Open-TestFolder $folder
         Open-TestFolder $large
         Start-Sleep -Seconds 2
         Send-Key '{END}'
