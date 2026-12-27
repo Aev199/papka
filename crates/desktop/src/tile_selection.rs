@@ -1,4 +1,4 @@
-//! Keyboard selection in a thumbnail grid, in logical cell coordinates.
+//! Pointer and keyboard selection in a thumbnail grid, in logical cell coordinates.
 //! Retargeting starts at the drawn position; jumps and layout changes settle.
 use std::{path::{Path,PathBuf},time::{Duration,Instant}};
 
@@ -6,7 +6,7 @@ const SPAN:Duration=Duration::from_millis(100);
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub(crate) struct Point {pub x:f32,pub y:f32}
 fn cell(index:usize,columns:usize)->Point {Point{x:(index%columns)as f32,y:(index/columns)as f32}}
-struct Flight {scope:(u64,PathBuf,usize),from:Point,to:Point,target:usize,at:Instant,drawn:Point}
+struct Flight {scope:(u64,PathBuf,usize),from:Point,to:Point,target:usize,at:Instant,drawn:Point,painted:Instant}
 #[derive(Default)]
 pub(crate) struct Selection {flight:Option<Flight>}
 impl Selection {
@@ -21,7 +21,12 @@ impl Selection {
         }
         let shown=previous.map_or(a,|f|f.drawn);
         if shown==b { self.cancel(); return; }
-        self.flight=Some(Flight{scope:(group,folder.to_path_buf(),columns),from:shown,to:b,target:to,at:now,drawn:shown});
+        // Repeat events can precede every paint by a fraction of a frame.
+        // Keep time since the last draw when continuing in one direction.
+        let continuing = (b.x-a.x)*(a.x-shown.x) + (b.y-a.y)*(a.y-shown.y) > 0.;
+        let at=previous.filter(|_|continuing).map_or(now,|f|
+            now-now.saturating_duration_since(f.painted).min(Duration::from_millis(33)));
+        self.flight=Some(Flight{scope:(group,folder.to_path_buf(),columns),from:shown,to:b,target:to,at,drawn:shown,painted:at});
     }
 
     /// Validate the destination against the current sorted view before
@@ -35,7 +40,9 @@ impl Selection {
             return None;
         }
         let point=self.sample(group,folder,columns,now,true)?;
-        self.flight.as_mut()?.drawn=point;
+        let flight=self.flight.as_mut()?;
+        flight.drawn=point;
+        flight.painted=now;
         Some(point)
     }
 
@@ -68,6 +75,17 @@ pub(crate) fn coverage(at:Point,index:usize,columns:usize,size:(f32,f32),gap:f32
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn arrow_just_before_every_paint_never_stalls_the_grid() {
+        let mut s=Selection::default(); let folder=Path::new("grid"); let mut now=Instant::now();
+        for from in 0..20 {
+            s.begin(1,folder,4,from*4,(from+1)*4,now,true);
+            let p=s.frame(1,folder,4,now,|_|true).unwrap();
+            assert!(((from+1) as f32-p.y)<=1.0);
+            now+=Duration::from_millis(33);
+        }
+    }
+
     #[test]
     fn edge_repeat_and_late_input_keep_the_painted_frame() {
         let start=Instant::now(); let folder=Path::new("grid"); let mut s=Selection::default();
