@@ -540,6 +540,11 @@ impl Explorer {
         self.selected.as_deref() == Some(path) || self.marked.contains(path)
     }
 
+    pub(crate) fn pane_cursor(&self, side: GroupId, path: &Path) -> bool {
+        if side == self.active_side() { return self.selected.as_deref() == Some(path); }
+        self.browser.group(side).is_some_and(|g| g.tabs[g.active_tab].pane.saved_cursor() == Some(path))
+    }
+
     pub(crate) fn pane_highlights(&self, side: GroupId, path: &Path) -> bool {
         if side == self.active_side() { return self.is_selected(path); }
         self.browser.group(side).is_some_and(|group| {

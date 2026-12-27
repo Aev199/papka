@@ -60,6 +60,13 @@ impl Cascade {
     }
 }
 
+/// Resolve lazy shell rows and disabled leading actions the same way for
+/// painting and keyboard activation. Never default to a disabled command.
+pub(crate) fn focus_index<T>(rows:&[T], current:usize, enabled:impl Fn(&T)->bool) -> Option<usize> {
+    if rows.get(current).is_some_and(&enabled) { Some(current) }
+    else { rows.iter().position(enabled) }
+}
+
 /// Use the actual laid-out parent row, not the original mouse point. Prefer
 /// the right side, flip left if required; clamp in a narrow/short viewport.
 pub(crate) fn placement(row: Rect, width: f32, height: f32, viewport: (f32, f32)) -> (f32, f32) {
@@ -76,6 +83,14 @@ pub(crate) fn placement(row: Rect, width: f32, height: f32, viewport: (f32, f32)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn submenu_focus_tracks_enabled_rows_after_loading() {
+        assert_eq!(focus_index(&[false],0,|v|*v),None);
+        assert_eq!(focus_index(&[false,true,true],0,|v|*v),Some(1));
+        assert_eq!(focus_index(&[false,true,true],2,|v|*v),Some(2));
+        assert_eq!(focus_index(&[true,false],4,|v|*v),Some(0));
+    }
+
     #[test]
     fn flips_and_clamps_near_window_edges() {
         let row = Rect { x: 20., y: 40., w: 290., h: 28. };

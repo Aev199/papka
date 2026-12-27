@@ -57,6 +57,22 @@ pub(crate) fn panels(compact: bool) -> PanelMetrics {
     }
 }
 
+/// Keep all three navigation targets and recover space for the path in splits.
+#[derive(Clone, Copy)]
+pub(crate) struct NavigationBar {
+    pub button: f32, pub inset: f32, pub gap: f32, pub favorite: bool, pub path: f32,
+}
+
+pub(crate) fn navigation_bar(width: f32) -> NavigationBar {
+    let favorite = width >= 300.;
+    let (button, inset, gap) = if favorite { (TOOLBAR_BUTTON_SIZE, 8., 4.) }
+        else if width >= 240. { (26., 5., 2.) } else { (24., 4., 2.) };
+    // The optional star adds one control, a spacer and two gaps.
+    let controls = 3. * (button + gap) + if favorite { button + 8. + 2. * gap } else { 0. };
+    let path = (width - controls - 2. * inset - 10.).max(0.);
+    NavigationBar { button, inset, gap, favorite, path }
+}
+
 /// A project badge shares the header with the first visible tab, its
 /// padding and two fixed commands. Preserve the layer icon and project
 /// close target. Below 224 px the tab strip can still scroll.
@@ -154,6 +170,18 @@ pub(crate) fn palette_geometry(viewport_height: f32) -> (f32,f32,f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_navigation_keeps_the_path_and_three_buttons() {
+        for w in [180., 200., 220., 240., 299., 300., 420.] {
+            let bar = navigation_bar(w);
+            assert!(bar.button >= 24. && bar.path >= 84.);
+            if w >= 220. { assert!(bar.path >= 108.); }
+            assert_eq!(bar.favorite,w>=300.);
+            let fixed = if bar.favorite {4.*bar.button+5.*bar.gap+8.} else {3.*(bar.button+bar.gap)};
+            assert!(bar.path + fixed + 2.*bar.inset + 10. <= w);
+        }
+    }
 
     #[test]
     fn startup_geometry_stays_in_work_area_at_high_dpi() {

@@ -138,6 +138,11 @@ impl Pane {
         })
     }
 
+    /// The cursor is a single item even when the visit has many marks.
+    pub fn saved_cursor(&self) -> Option<&Path> {
+        self.view.as_ref()?.selected.as_deref()
+    }
+
     pub(crate) fn saved_view(&self) -> Option<&NavigationView> { self.view.as_ref() }
 
     pub(crate) fn saved_marks(&self) -> Option<&Marked> {
@@ -518,7 +523,10 @@ mod tests {
             assert!(!workspace.active_pane().saved_selection_contains(&marks[2]));
             workspace.active_group_mut().active_tab = 1;
             let pane = workspace.active_pane_mut();
+            assert_eq!(pane.saved_cursor(), Some(marks[8].as_path()));
+            assert!(pane.saved_selection_contains(&marks[2]));
             pane.navigate(&child).unwrap();
+            assert!(pane.saved_cursor().is_none());
             assert!(pane.back());
             let mut restored = pane.take_pending_view().unwrap();
             restored.reconcile_selection(&listing, &order);

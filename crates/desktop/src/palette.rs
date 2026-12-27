@@ -293,6 +293,21 @@ mod tests {
         }
     }
     #[test]
+    fn live_file_selection_keeps_cursor_and_metadata_readable() {
+        for light in [false,true] {
+            for scheme in 0..ACCENT_SCHEMES.len() {
+                let color = |token| resolve_with(light,scheme,token);
+                for (fill,cursor) in [(ACCENT_SOFT,ACCENT),(PRESSED,TEXT_DIM)] {
+                    assert!(contrast(color(fill),color(cursor)) >= 3.0);
+                    for text in [TEXT,TEXT_MUTED] {
+                        assert!(contrast(color(fill),color(text)) >= 4.5);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn bright_selection_has_readable_text_in_both_themes() {
         for light in [false, true] {
             for background in [SELECTED, INACTIVE_SELECTED] {

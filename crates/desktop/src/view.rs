@@ -1542,13 +1542,7 @@ impl Explorer {
         }
         let path = self.pane_path(side);
         let chain = browser::ancestors_from_root(&path);
-        // Four fixed navigation buttons, row padding, spacer, gaps and crumb padding.
-        let width = self.pane_width_for(side);
-        let available = if width < 300. {
-            width - 3. * ui::TOOLBAR_BUTTON_SIZE - 40.
-        } else {
-            width - 4. * ui::TOOLBAR_BUTTON_SIZE - 56.
-        };
+        let available = ui::navigation_bar(self.pane_width_for(side)).path;
         let (start, ancestor_width, current_width) = crate::layout::breadcrumb_layout(available, chain.len());
         let mut crumbs = div().id("breadcrumbs").flex_1().min_w_0().h(px(ui::panels(self.compact_panels).control)).px_1()
             .flex().items_center().gap_0p5().overflow_hidden().rounded(px(ui::CONTROL_RADIUS))
@@ -1714,31 +1708,32 @@ impl Explorer {
         let group = self.browser.group(side).unwrap();
         let pane = &group.tabs[group.active_tab].pane;
         let metrics = ui::panels(self.compact_panels);
+        let nav = ui::navigation_bar(self.pane_width_for(side));
         let can_back = pane.can_go_back();
         let can_forward = pane.can_go_forward();
         let can_up = pane.path.parent().is_some();
-        let bar = div().w_full().h(px(metrics.nav)).flex_none().flex().items_center().gap_1().px_2();
+        let bar = div().w_full().h(px(metrics.nav)).flex_none().flex().items_center().gap(px(nav.gap)).px(px(nav.inset));
         #[cfg(all(test, target_os="linux"))]
         let bar = bar.relative().child(crate::layout_smoke::probe(
             if side == self.active_side() { "focused-nav" } else { "other-nav" }));
         bar.bg(gpui::rgb(self.pane_chrome(side).header)).border_b_1().border_color(rgb(BORDER))
-            .child(icon_button("back", "fm/arrow-left.svg", "Назад (Alt+←)", false, can_back).h(px(metrics.control))
+            .child(icon_button("back", "fm/arrow-left.svg", "Назад (Alt+←)", false, can_back).h(px(metrics.control)).w(px(nav.button))
                 .when(can_back, |button| button.on_click(cx.listener(move |this, _, window, cx| {
                     this.focus_group(side,cx); this.go_back(false,cx); window.focus(&this.focus_handle,cx);
                 }))))
-            .child(icon_button("forward", "fm/arrow-right.svg", "Вперёд (Alt+→)", false, can_forward).h(px(metrics.control))
+            .child(icon_button("forward", "fm/arrow-right.svg", "Вперёд (Alt+→)", false, can_forward).h(px(metrics.control)).w(px(nav.button))
                 .when(can_forward, |button| button.on_click(cx.listener(move |this, _, window, cx| {
                     this.focus_group(side,cx); this.go_back(true,cx); window.focus(&this.focus_handle,cx);
                 }))))
-            .child(icon_button("up", "fm/arrow-up.svg", "Вверх (Alt+↑ или Backspace)", false, can_up).h(px(metrics.control))
+            .child(icon_button("up", "fm/arrow-up.svg", "Вверх (Alt+↑ или Backspace)", false, can_up).h(px(metrics.control)).w(px(nav.button))
                 .when(can_up, |button| button.on_click(cx.listener(move |this, _, window, cx| {
                     this.focus_group(side,cx); this.go_up(cx); window.focus(&this.focus_handle,cx);
                 }))))
-            .when(self.pane_width_for(side) >= 300., |bar| bar.child(div().w_2()))
+            .when(nav.favorite, |bar| bar.child(div().w_2()))
             .child(self.breadcrumbs(side,cx))
-            .when(self.pane_width_for(side) >= 300., |bar| bar.child(icon_button("favorite-current","fm/star.svg",
+            .when(nav.favorite, |bar| bar.child(icon_button("favorite-current","fm/star.svg",
                 if self.favorites.contains(&pane.path) {"Убрать из избранного"} else {"Добавить в избранное"},
-                self.favorites.contains(&pane.path),true).h(px(metrics.control))
+                self.favorites.contains(&pane.path),true).h(px(metrics.control)).w(px(nav.button))
                 .on_click(cx.listener(move |this,_,_,cx| {let path=this.pane_path(side);this.toggle_favorite(&path,cx);}))))
     }
 
@@ -2885,7 +2880,7 @@ impl Explorer {
             .when_some(plate_part,|tile,(x,y,w,h)|tile.child(div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).rounded(px(ui::CONTROL_RADIUS)).bg(rgb(ACCENT_SOFT))))
             .when_some(plate_part.filter(|_|plate.is_some_and(|at|at.y >= (position/columns) as f32)),
                 |tile,(x,y,w,h)| tile.child(div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h.min(2.))).bg(rgb(ACCENT))))
-            .when(plate.is_none() && focused_pane && self.selected.as_ref() == Some(&path), |tile| tile.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(rgb(ACCENT))))
+            .when(plate.is_none() && selected && self.pane_cursor(side,&path), |tile| tile.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(rgb(if focused_pane {ACCENT} else {TEXT_DIM}))))
             .on_prepaint(track_landing(self.manual_drag.landings.clone(),side,folder.to_path_buf(),path.clone()))
             .children(item_overlays(self.motion.flash_of(&path),
                 is_dir.then(|| self.spring_fill(&crate::spring::SpringTarget::Folder(side, path.clone()))).flatten()))
@@ -3001,7 +2996,7 @@ impl Explorer {
             let top = offset.max(0.);
             let bottom = (offset + h).min(h);
             (bottom > top).then_some((top, bottom-top))
-        } else if focused_pane && self.selected.as_ref() == Some(&path) {
+        } else if selected && self.pane_cursor(side,&path) {
             Some((0.,morph.as_ref().map_or(row_height(),|m|m.size.y)))
         } else { None };
         let selected_bg = selected && plate.is_none();
@@ -3033,7 +3028,7 @@ impl Explorer {
             .on_prepaint(track_landing(self.manual_drag.landings.clone(),side,folder.to_path_buf(),path.clone()))
             .when(on_trail && !selected_bg, |row| row.child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(rgb(ACTIVE_PANE))))
             .when_some(rail, |row, (top,height)| {
-                let stripe = div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(rgb(ACCENT));
+                let stripe = div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(rgb(if focused_pane {ACCENT} else {TEXT_DIM}));
                 #[cfg(all(test,target_os="linux"))]
                 let stripe = stripe.child(crate::layout_smoke::probe("selection-rail"));
                 row.child(div().absolute().left_0().right_0().top(px(top)).h(px(height))
@@ -3128,13 +3123,14 @@ impl Explorer {
                     let color = crate::labels::color(label);
                     let dot = div().size(px(8.)).flex_none().rounded_full().bg(gpui::rgb(color))
                         .when(selected, |dot| dot.border_1().border_color(rgb(SELECTION_TEXT)));
-                    if list_mode {
+                    if list_mode && name_width.is_some_and(|w| w >= 190.) && stack.is_none() {
                         name.child(div().flex_none().flex().items_center().gap_1()
                             .text_size(px(ui::CAPTION_TEXT))
                             .text_color(gpui::rgb(crate::palette::mix(color, themed(TEXT), ink)))
                             .child(dot).child(label.name()))
                     } else {
-                        name.child(dot)
+                        name.child(dot.id(("label-dot",position))
+                            .tooltip(move |window,cx|Tooltip::new(label.name()).build(window,cx)))
                     }
                 }
                 None => name,
@@ -4178,8 +4174,8 @@ impl Explorer {
         div().id(id).h(px(ui::MENU_ROW_HEIGHT)).flex_none().px_2().flex().items_center().gap_2().rounded(px(ui::CONTROL_RADIUS))
             .text_size(px(ui::BODY_TEXT)).text_color(rgb(color))
             .when(enabled, |this| this.cursor_pointer().hover(|style| style.bg(rgb(if danger { DANGER_SOFT } else { HOVER }))))
-            .when(tip.chars().count() > 34, |this| this.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
-            .child(small_icon(icon_path, if !enabled { TEXT_DIM } else if danger { DANGER } else { TEXT_MUTED }))
+            .when(tip.chars().nth(22).is_some(), |this| this.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
+            .child(small_icon(icon_path, if !enabled { ICON_DISABLED } else if danger { DANGER } else { TEXT_MUTED }))
             .child(div().flex_1().min_w_0().truncate().child(label))
     }
 
@@ -4242,7 +4238,10 @@ impl Explorer {
 
     fn show_cascade(&mut self, serial: u64, kind: CascadeKind, cx: &mut Context<Self>) {
         let Some(menu) = self.context_menu.as_mut().filter(|menu| menu.serial == serial) else { return };
+        let already_open = menu.cascade.nested.as_ref().or(menu.cascade.open.as_ref())
+            .is_some_and(|open|open.kind==kind);
         menu.cascade.show(kind);
+        if !already_open { menu.keyboard.child_scroll(kind).set_offset(Default::default()); }
         if !matches!(kind, CascadeKind::ShellChild(..)) {
             menu.keyboard.focused = Some(format!("cascade-{kind:?}"));
         }
@@ -4272,7 +4271,7 @@ impl Explorer {
                 let folds = !item.children.is_empty() || item.submenu.is_some();
                 let can_fold = matches!(kind, CascadeKind::Shell(_)) && folds;
                 let glyph = if item.checked { "fm/check.svg" } else { "fm/command.svg" };
-                let label = if item.separator { "────────────".into() } else if folds && !can_fold {
+                let label = if item.separator { String::new() } else if folds && !can_fold {
                     format!("{} (в меню Проводника)", item.label)
                 } else { item.label.clone() };
                 (glyph, label, !item.separator && item.enabled && (can_fold || (!folds && item.command.is_some())))
@@ -4359,12 +4358,13 @@ impl Explorer {
         cx.notify();
     }
 
-    fn cascade_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn cascade_key(&mut self, key: &str, control: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(menu) = self.context_menu.as_ref() else { return false };
         let serial = menu.serial;
         if let Some(open) = menu.cascade.nested.as_ref().or(menu.cascade.open.as_ref()) {
-            let (kind, selected) = (open.kind, open.selected);
+            let kind = open.kind;
             let rows = self.cascade_items(menu, kind);
+            let selected = cascade_menu::focus_index(&rows,open.selected,|row|row.2).unwrap_or(0);
             match key {
                 "escape" | "left" => {
                     if let Some(menu) = self.context_menu.as_mut() {
@@ -4425,7 +4425,7 @@ impl Explorer {
                 "enter" | "right" => {
                     let row = menu.keyboard.selected();
                     if let Some(row) = row.filter(|row| key == "enter" || row.kind.is_some()) {
-                        row.invoke(self, false, window, cx);
+                        row.invoke(self, control, window, cx);
                     }
                     true
                 }
@@ -4444,7 +4444,10 @@ impl Explorer {
         let row = *menu.cascade.anchors.borrow().get(&kind)?;
         let viewport = (f32::from(window.viewport_size().width), f32::from(window.viewport_size().height));
         let width = 245f32.min((viewport.0 - 16.).max(1.));
-        let height = (rows.len() as f32 * ui::MENU_ROW_HEIGHT + 10.).min((viewport.1 - 16.).max(1.));
+        let shell = Self::shell_cascade_rows(menu,kind);
+        let separator = |i:usize| shell.and_then(|items|items.get(i)).is_some_and(|item|item.separator);
+        let content_height: f32 = (0..rows.len()).map(|i|if separator(i) {9.} else {ui::MENU_ROW_HEIGHT}).sum();
+        let height = (content_height + 10.).min((viewport.1 - 16.).max(1.));
         let (x, y) = cascade_menu::placement(row, width, height, viewport);
         let alpha = if crate::theme::animations() { (open.opened.elapsed().as_secs_f32() / 0.12).clamp(0., 1.) } else { 1. };
         if alpha < 1. && !phase.closing { self.motion.late_frame.set(true); }
@@ -4455,15 +4458,23 @@ impl Explorer {
         let mut panel = div().id(("cascade-menu", serial as usize * 3 + level)).occlude().w(px(width)).max_h(px(height))
             .overflow_y_scroll().track_scroll(&scroll).p_1().flex().flex_col().rounded(px(ui::PANEL_RADIUS))
             .bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG));
+        let focus=cascade_menu::focus_index(&rows,open.selected,|row|row.2);
         for (index, (glyph, label, enabled)) in rows.into_iter().enumerate() {
-            let chosen = open.selected == index;
+            if separator(index) {
+                // Keep a child slot for scroll_to_item and shell command indices.
+                panel=panel.child(Self::separator());
+                continue;
+            }
+            let chosen = focus == Some(index);
+            let tip = label.clone();
             let mut item = div().id(("cascade-row", index)).h(px(ui::MENU_ROW_HEIGHT)).flex_none().px_2()
                 .flex().items_center().gap_2().rounded(px(ui::CONTROL_RADIUS))
                 .text_size(px(ui::BODY_TEXT)).text_color(rgb(if enabled { TEXT } else { TEXT_DIM }))
                 .when(chosen && enabled, |row| row.bg(rgb(HOVER)))
                 .when(chosen && enabled && receives_enter, mark_menu_target)
                 .when(enabled, |row| row.cursor_pointer().hover(|row| row.bg(rgb(HOVER))))
-                .child(small_icon(glyph, if enabled { TEXT_MUTED } else { TEXT_DIM }))
+                .when(tip.chars().nth(22).is_some(), |row|row.tooltip(move |window,cx|Tooltip::new(tip.clone()).build(window,cx)))
+                .child(small_icon(glyph, if enabled { TEXT_MUTED } else { ICON_DISABLED }))
                 .child(div().flex_1().min_w_0().truncate().child(label));
             if kind == CascadeKind::Labels {
                 if let Some(label) = Label::ALL.get(index) {
@@ -4526,7 +4537,7 @@ impl Explorer {
     }
 
     fn separator() -> Div {
-        div().my_1().h(px(1.)).bg(rgb(BORDER))
+        div().flex_none().mx_2().my_1().h(px(1.)).bg(rgb(BORDER))
     }
 
     /// A click can arrive between a selection change and the next paint.
@@ -4619,6 +4630,7 @@ impl Explorer {
         let staged = self.zone.items().len();
         match &menu.target {
             MenuTarget::WorkspaceLayout => {
+                list = list.w(px(340.).min(max_width));
                 let can_split = self.browser.groups.len() < filemanager_core::panes::MAX_GROUPS
                     && self.browser.tab_count() < filemanager_core::panes::MAX_TABS;
                 for (key, title, shortcut, edge) in [
@@ -5024,7 +5036,7 @@ impl Explorer {
             }
             MenuTarget::TabList(group) => {
                 let group=*group;
-                list=list.w(px(440.)).max_h(px(420.)).overflow_y_scroll();
+                list=list.w(px(440.).min(max_width)).max_h(px(420.).min(max_height)).overflow_y_scroll();
                 if let Some(g)=self.browser.group(group) {
                     let titles=self.pane_tab_titles(group);
                     for (index,tab) in g.tabs.iter().enumerate() {
@@ -5043,17 +5055,21 @@ impl Explorer {
                 if index >= tabs.len() { return div().into_any_element(); }
                 let many = tabs.len() > 1;
                 let closable = (many || self.browser.groups.len() > 1) && !tabs[index].pinned;
+                let can_add = self.browser.tab_count() < filemanager_core::panes::MAX_TABS;
+                let can_split = self.browser.groups.len() < filemanager_core::panes::MAX_GROUPS
+                    && (many || can_add) && self.motion.layout.closing.is_none();
+                let close_others = tabs.iter().enumerate().any(|(i,t)|i!=index && !t.pinned);
                 let reopen = self.browser.can_reopen_tab();
                 let restore = self.browser.can_restore_pane();
                 let away = tabs[index].pin_path.as_ref().is_some_and(|p| p != &tabs[index].pane.path);
                 list = list.w(px(354.).min(max_width))
-                    .child(Self::menu_item("m-tab-new", "fm/plus.svg", "Новая вкладка", "Ctrl+T", false, true)
-                        .menu_action(menu, "m-tab-new", true, None, cx, |this, _, _, cx| {
+                    .child(Self::menu_item("m-tab-new", "fm/plus.svg", "Новая вкладка", "Ctrl+T", false, can_add)
+                        .menu_action(menu, "m-tab-new", can_add, None, cx, |this, _, _, cx| {
                             this.context_menu = None;
                             this.add_tab(cx);
                         }))
-                    .child(Self::menu_item("m-tab-duplicate", "fm/copy.svg", "Дублировать", "", false, true)
-                        .menu_action(menu, "m-tab-duplicate", true, None, cx, move |this, _, _, cx| {
+                    .child(Self::menu_item("m-tab-duplicate", "fm/copy.svg", "Дублировать", "", false, can_add)
+                        .menu_action(menu, "m-tab-duplicate", can_add, None, cx, move |this, _, _, cx| {
                             this.context_menu = None;
                             if let Some(path) = this.browser.group(group).and_then(|g|g.tabs.get(index)).map(|tab| tab.active().path.clone()) {
                                 this.open_in_new_tab(&path, cx);
@@ -5062,7 +5078,7 @@ impl Explorer {
                     .child(Self::menu_item("m-tab-pin", "fm/folder-fill.svg", if tabs[index].pinned { "Открепить вкладку" } else { "Закрепить вкладку" }, "", false, true)
                         .menu_action(menu, "m-tab-pin", true, None, cx, move |this,_,_,cx| { this.browser.toggle_pin(group, index); this.context_menu=None; cx.notify(); }))
                     .when(tabs[index].pinned, |list| list.child(
-                        Self::menu_item("m-tab-home", "fm/folder-fill.svg", "К закреплённой папке", "Alt+Home", false, away)
+                        Self::menu_item("m-tab-home", "fm/home.svg", "К закреплённой папке", "Alt+Home", false, away)
                             .menu_action(menu, "m-tab-home", away, None, cx, move |this,_,_,cx| this.return_to_pin(group,index,cx))))
                     .child(Self::separator())
                     .child(Self::menu_item("m-tab-close", "fm/x.svg", "Закрыть", "Ctrl+W", false, closable)
@@ -5073,12 +5089,12 @@ impl Explorer {
                                 this.move_tab_to(&TabDrag {group,index,title:String::new()},target,usize::MAX,cx);
                             }
                         }))
-                    .child(Self::menu_item("m-tab-split-right","fm/split.svg","Разделить вправо","Ctrl+Shift+S",false,true)
-                        .menu_action(menu, "m-tab-split-right", true, None, cx, move |this,_,window,cx|this.split_group(group,Edge::Right,if this.browser.group(group).is_some_and(|g|g.tabs.len()>1) {Some((group,index))} else {None},window,cx)))
-                    .child(Self::menu_item("m-tab-split-down","fm/split.svg","Разделить вниз","Ctrl+Alt+S",false,true)
-                        .menu_action(menu, "m-tab-split-down", true, None, cx, move |this,_,window,cx|this.split_group(group,Edge::Bottom,if this.browser.group(group).is_some_and(|g|g.tabs.len()>1) {Some((group,index))} else {None},window,cx)))
-                    .child(Self::menu_item("m-tab-close-others", "fm/x.svg", "Закрыть другие", "", false, many)
-                        .when(many, |this| this.menu_action(menu, "m-tab-close-others", true, None, cx, move |this, _, _, cx| {
+                    .child(Self::menu_item("m-tab-split-right","fm/split.svg","Разделить вправо","Ctrl+Shift+S",false,can_split)
+                        .menu_action(menu, "m-tab-split-right", can_split, None, cx, move |this,_,window,cx|this.split_group(group,Edge::Right,if this.browser.group(group).is_some_and(|g|g.tabs.len()>1) {Some((group,index))} else {None},window,cx)))
+                    .child(Self::menu_item("m-tab-split-down","fm/split.svg","Разделить вниз","Ctrl+Alt+S",false,can_split)
+                        .menu_action(menu, "m-tab-split-down", can_split, None, cx, move |this,_,window,cx|this.split_group(group,Edge::Bottom,if this.browser.group(group).is_some_and(|g|g.tabs.len()>1) {Some((group,index))} else {None},window,cx)))
+                    .child(Self::menu_item("m-tab-close-others", "fm/x.svg", "Закрыть другие", "", false, close_others)
+                        .when(close_others, |this| this.menu_action(menu, "m-tab-close-others", close_others, None, cx, move |this, _, _, cx| {
                             this.context_menu = None;
                             this.focus_group(group,cx); this.close_other_tabs(index, cx);
                         })))
@@ -5102,6 +5118,7 @@ impl Explorer {
         // not trigger the parent's former on_mouse_down_out callback.
         let serial = menu.serial;
         let backdrop = div().id(("context-backdrop", serial as usize)).absolute().inset_0().occlude()
+            .on_scroll_wheel(|_,_,cx|cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                 if this.context_menu.as_ref().is_some_and(|menu| menu.serial == serial) {
                     this.context_menu = None; cx.notify();
@@ -5549,8 +5566,9 @@ impl Render for Explorer {
                     cx.stop_propagation();
                     return;
                 }
-                if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt
-                    && this.cascade_key(event.keystroke.key.as_str(), window, cx) {
+                if (!event.keystroke.modifiers.control || event.keystroke.key.as_str()=="enter")
+                    && !event.keystroke.modifiers.alt
+                    && this.cascade_key(event.keystroke.key.as_str(), event.keystroke.modifiers.control, window, cx) {
                     cx.stop_propagation();
                     return;
                 }
