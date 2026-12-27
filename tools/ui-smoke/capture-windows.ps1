@@ -213,6 +213,30 @@ while True:
         python -c $check $db $expected $slot
         if ($LASTEXITCODE -ne 0) { throw "Wrong folder in tab $slot" }
     }
+    if ($ProfileDirectory -eq 'Papka' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+        # Pin the fixture root, visit a child and return twice. Back must
+        # still reach the child, and the pin must never follow navigation.
+        function Switch-TestPin {
+            Send-Key '^k'
+            [Windows.Forms.Clipboard]::SetText('Закрепить')
+            Send-Key '^v'
+            Send-Key '{ENTER}'
+        }
+        Switch-TestPin
+        Send-Key '^l'
+        Send-Key '^a'
+        [Windows.Forms.Clipboard]::SetText((Join-Path $folder 'focus-a'))
+        Send-Key '^v'
+        Send-Key '{ENTER}'
+        Assert-Folder (Join-Path $folder 'focus-a')
+        Send-Key '%{HOME}'
+        Assert-Folder $folder
+        Send-Key '%{LEFT}'
+        Assert-Folder (Join-Path $folder 'focus-a')
+        Send-Key '%{HOME}'
+        Assert-Folder $folder
+        Switch-TestPin
+    }
     # Backspace edits before the first arrow. The arrow keeps the two
     # matching folders visible and Enter opens the second one.
     Send-Key 'f'

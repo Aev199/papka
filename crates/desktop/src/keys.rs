@@ -622,6 +622,7 @@ impl Explorer {
         if side == self.active_side() { self.browser.active_pane_mut().discard_pending_view(); }
         // Only inspect the neighbours of the rendered row. Never scan the whole
         // folder for a click or trust a row number after the list has changed.
+        let grid = self.thumbs_view(side).then(||crate::thumbs::columns(self.pane_width_for(side)));
         let glide = row.filter(|_| side == self.active_side() && self.pane_path(side) == folder
             && !modifiers.shift && !modifiers.control && !modifiers.platform
             && self.marked.len() <= 1 && self.renaming.is_none() && !self.file_drag
@@ -632,13 +633,22 @@ impl Explorer {
                 let (listing, order) = self.folder_view(side,folder)?;
                 let previous = self.selected.as_ref()?;
                 if listing.entries[*order.get(to)?].path != path {return None;}
-                let from = (to.saturating_sub(3)..(to+4).min(order.len()))
-                    .find(|&i| &listing.entries[order[i]].path == previous)?;
+                let from = if let Some(stride) = grid {
+                    [to.checked_sub(1), to.checked_add(1), to.checked_sub(stride), to.checked_add(stride)]
+                        .into_iter().flatten().find(|&i| order.get(i).is_some_and(|&j| &listing.entries[j].path == previous))?
+                } else {
+                    (to.saturating_sub(3)..(to+4).min(order.len()))
+                        .find(|&i| &listing.entries[order[i]].path == previous)?
+                };
                 Some((from,to))
             });
         if let Some((from,to)) = glide {
-            self.motion.tile_plate.cancel();
-            self.motion.plate_moved(side,folder,from,to);
+            if let Some(columns)=grid {
+                self.motion.tile_plate.begin(side.0,folder,columns,from,to,std::time::Instant::now(),true);
+            } else {
+                self.motion.tile_plate.cancel();
+                self.motion.plate_moved(side,folder,from,to);
+            }
         } else {
             self.motion.cancel_plate();
         }

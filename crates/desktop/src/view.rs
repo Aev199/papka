@@ -206,7 +206,11 @@ fn column_scroll_area<I: Into<gpui::ElementId>>(id: I, scroll: &gpui::ScrollHand
 // GPUI retains a tooltip by element ID. Replacing a tab in the same slot
 // or navigating without moving the mouse must invalidate the old path.
 fn tab_identity(tab: &filemanager_core::panes::Tab) -> (gpui::ElementId, SharedString) {
-    let path: SharedString = tab.pane.path.display().to_string().into();
+    let path: SharedString = match &tab.pin_path {
+        Some(home) if home != &tab.pane.path => format!("{}\nЗакреплено · {}  (Alt+Home)", tab.pane.path.display(),home.display()).into(),
+        Some(_) => format!("{}\nЗакреплённая папка",tab.pane.path.display()).into(),
+        None => tab.pane.path.display().to_string().into(),
+    };
     (gpui::ElementId::NamedInteger(path.clone(), tab.id()), path)
 }
 
@@ -240,7 +244,13 @@ mod atlas_scroll_tests {
         assert_eq!(tab_identity(&tabs[0]), remaining);
         let duplicate = Tab::restored("RD".into(), false, None);
         assert_ne!(tab_identity(&duplicate).0, remaining.0);
+        tabs[0].pin_path = Some("RD".into());
+        let pinned=tab_identity(&tabs[0]);
+        assert_ne!(pinned.0,remaining.0);
         tabs[0].pane.path = "Other".into();
+        let away=tab_identity(&tabs[0]);
+        assert_ne!(away.0,pinned.0);
+        assert!(away.1.contains("RD") && away.1.contains("Alt+Home"));
         assert_ne!(tab_identity(&tabs[0]).0, remaining.0);
     }
 
@@ -611,8 +621,9 @@ impl Explorer {
         // that does not match the tabs (one just opened or closing) the tab
         // draws its own line in place.
         let focused_strip = group==self.browser.active && !self.cards.shown_in(group);
-        let laid_out = self.motion.tabs_drawn(group, tabs.len());
-        let line = (focused_strip && gap.is_none() && laid_out && preview.is_none() && !reordering)
+        let stable_strip = focused_strip && gap.is_none() && preview.is_none() && !reordering;
+        let laid_out = self.motion.tabs_drawn(group, tabs.len(), stable_strip);
+        let line = laid_out
             .then(|| crate::motion::tab_place(&scroll, active_index)).flatten()
             .map(|(x, width)| self.motion.tab_line(group, x + 10., (width - 20.).max(0.)));
         let mut strip = div()
@@ -706,9 +717,21 @@ impl Explorer {
                     .rounded(px(1.)).bg(rgb(ACCENT))))
                 .when(!active,|row|row.text_color(rgb(TEXT_MUTED)).hover(|style|style.bg(rgb(HOVER)).text_color(rgb(TEXT))))
                 .tooltip(move |window,cx|Tooltip::new(tip.clone()).build(window,cx))
-                .child(small_icon(if loading { "fm/loader.svg" } else { "fm/folder-fill.svg" },
-                    if loading { ACCENT } else if active && focused { FOLDER } else { TEXT_DIM }))
-                .when(tab.pinned,|row|row.child(div().text_color(rgb(ACCENT)).child("●")))
+                .when(!tab.pinned, |row|row.child(small_icon(if loading { "fm/loader.svg" } else { "fm/folder-fill.svg" },
+                    if loading { ACCENT } else if active && focused { FOLDER } else { TEXT_DIM })))
+                .when(tab.pinned, |row| {
+                    let away = tab.pin_path.as_ref().is_some_and(|p| p != &tab.pane.path);
+                    row.child(div().id(("tab-home",tab.id())).flex_none().size(px(20.)).rounded_sm()
+                        .flex().items_center().justify_center()
+                        .child(small_icon(if loading {"fm/loader.svg"} else {"fm/home.svg"}, if away {TEXT_MUTED} else {ACCENT}))
+                        .when(away, |button|button.hover(|style|style.bg(rgb(PRESSED)))
+                            .tooltip(|window,cx|Tooltip::new("К закреплённой папке (Alt+Home)").build(window,cx))
+                            .on_click(cx.listener(move |this,_,window,cx| {
+                                cx.stop_propagation();
+                                this.return_to_pin(group,index,cx);
+                                window.focus(&this.focus_handle,cx);
+                            }))))
+                })
                 .child(div().flex_1().min_w_0().truncate().child(titles[index].clone()))
                 .when(closable,|row|row.child(div().id(("tab-close",tab.id())).flex_none().size(px(20.)).rounded_sm()
                     .flex().items_center().justify_center().invisible().group_hover("tab",|style|style.visible())
@@ -771,7 +794,7 @@ impl Explorer {
             // added, the window resized), or a strip just changed, asks for
             // one more frame.
             .child({
-                let (lines, waiting, drawn) = (self.motion.tab_lines.clone(), focused_strip && !laid_out, line.is_some());
+                let (lines, waiting, drawn) = (self.motion.tab_lines.clone(), stable_strip && !laid_out, line.is_some());
                 // A narrower pane can hide the same active tab without
                 // changing its identity. Respect an intentional scroll away.
                 let old_width = scroll.bounds().size.width;
@@ -2668,6 +2691,10 @@ impl Explorer {
                 let moving = self.motion.grids.entry(side).or_default().prepare(&folder, &listing, indices.clone(), per_row,
                     (crate::thumbs::tile_width()+crate::thumbs::TILE_GAP, crate::thumbs::tile_height()+crate::thumbs::TILE_GAP), instant, std::time::Instant::now());
                 if moving {self.motion.late_frame.set(true);}
+                let plate = self.motion.tile_plate.frame(side.0,&folder,per_row,now,|target| {
+                    !instant && !moving && side == self.browser.active && indices.get(target)
+                        .is_some_and(|&i|self.selected.as_ref()==Some(&listing.entries[i].path))
+                });
 
                 return column.child(div().flex_1().min_h_0().relative().on_mouse_move(edge_listener).child(wheel).child(
                     uniform_list(list_id, rows, cx.processor({ let listing = listing.clone(); move |this, range: Range<usize>, _, cx| {
@@ -2677,7 +2704,7 @@ impl Explorer {
                                     // The dragged item is represented by the ghost, not an invisible interactive tile.
                                     let tile=if manual_hidden.contains(&entry.path) {
                                         manual_gap(crate::thumbs::tile_height()).w(px(crate::thumbs::tile_width())).into_any_element()
-                                    }else{this.tile(&entry, &folder, side, position, cx).into_any_element()};
+                                    }else{this.tile(&entry, &folder, side, position, per_row, plate, cx).into_any_element()};
                                     let (alpha,dy)=entry_clock.map_or((1.,0.),|at|crate::motion_policy::entry_appearance(at.elapsed(),position));
                                     let left=px((position % per_row) as f32 * (crate::thumbs::tile_width()+crate::thumbs::TILE_GAP)+x);
                                     if let Some(frame)=&spatial_frame {
@@ -2831,7 +2858,7 @@ impl Explorer {
 
     /// A tile of the thumbnails view: the picture (or a large icon) and the
     /// name under it; clicks, drags and the menu work as on a list row.
-    fn tile(&mut self, entry: &Entry, folder: &Path, side: GroupId, position: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn tile(&mut self, entry: &Entry, folder: &Path, side: GroupId, position: usize, columns:usize, plate:Option<crate::tile_selection::Point>, cx: &mut Context<Self>) -> Stateful<Div> {
         let (picture_size, tile_h, tile_w) = (crate::thumbs::picture(), crate::thumbs::tile_height(), crate::thumbs::tile_width());
         let path = entry.path.clone();
         let is_dir = entry.is_directory;
@@ -2840,8 +2867,6 @@ impl Explorer {
         let focused_pane = side == self.active_side();
         let selected = self.pane_highlights(side, &path);
         let cut = self.cut.contains(&path);
-        let columns=crate::thumbs::columns(self.pane_width_for(side));
-        let plate=focused_pane.then(||self.motion.tile_plate.sample(side.0,folder,columns,std::time::Instant::now(),crate::theme::animations())).flatten();
         let plate_part=plate.and_then(|at|crate::tile_selection::coverage(at,position,columns,
             (tile_w,tile_h),crate::thumbs::TILE_GAP));
         // An empty document cannot contain a thumbnail. Shell may supply
@@ -2858,7 +2883,9 @@ impl Explorer {
             .when(!selected && !right_target, |tile| tile.hover(|style| style.bg(rgb(HOVER))))
             .relative().overflow_hidden()
             .when_some(plate_part,|tile,(x,y,w,h)|tile.child(div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).rounded(px(ui::CONTROL_RADIUS)).bg(rgb(ACCENT_SOFT))))
-            .when(focused_pane && self.selected.as_ref() == Some(&path), |tile| tile.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(rgb(ACCENT))))
+            .when_some(plate_part.filter(|_|plate.is_some_and(|at|at.y >= (position/columns) as f32)),
+                |tile,(x,y,w,h)| tile.child(div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h.min(2.))).bg(rgb(ACCENT))))
+            .when(plate.is_none() && focused_pane && self.selected.as_ref() == Some(&path), |tile| tile.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(rgb(ACCENT))))
             .on_prepaint(track_landing(self.manual_drag.landings.clone(),side,folder.to_path_buf(),path.clone()))
             .children(item_overlays(self.motion.flash_of(&path),
                 is_dir.then(|| self.spring_fill(&crate::spring::SpringTarget::Folder(side, path.clone()))).flatten()))
@@ -2948,7 +2975,7 @@ impl Explorer {
                 if this.is_double_click(event, &path) {
                     this.open_entry(path.clone(), is_dir, side, cx);
                 } else {
-                    this.click_entry(side, &column_folder, path.clone(), event.modifiers(), cx);
+                    this.click_entry_at(side, &column_folder, path.clone(), Some(position), event.modifiers(), cx);
                 }
             }))
     }

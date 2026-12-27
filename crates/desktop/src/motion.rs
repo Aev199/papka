@@ -359,10 +359,18 @@ impl Motion {
         e.started.filter(|at|e.mode=='t' && e.from < 1. && at.elapsed()<crate::motion_policy::diagnostic_span(LIST_APPEAR))
     }
 
-    /// Notes that `group`'s strip is drawn with `count` tabs; true when it
-    /// had as many last time (the kept layout is of these tabs).
-    pub(crate) fn tabs_drawn(&self, group: GroupId, count: usize) -> bool {
-        self.tabs_drawn.borrow_mut().insert(group, count) == Some(count)
+    /// A temporary spacer, growing tab or drag preview changes slot
+    /// geometry. Draw the line inside the live tab until layout is stable.
+    pub(crate) fn tabs_drawn(&self, group: GroupId, count: usize, stable: bool) -> bool {
+        let mut layouts = self.tabs_drawn.borrow_mut();
+        let ready = if stable && !self.opened_tab.is_some_and(|(g,_,_)|g==group) {
+            layouts.insert(group,count)==Some(count)
+        } else {
+            layouts.remove(&group);
+            false
+        };
+        if !ready { self.tab_lines.borrow_mut().remove(&group); }
+        ready
     }
 
     /// Where to draw the active tab's line in `group` this frame, on its
@@ -694,6 +702,20 @@ mod tests {
         assert_eq!(direction(Path::new("/a/b"), Path::new("/a")), -1.);
         assert_eq!(direction(Path::new("/a/b"), Path::new("/c")), 0.);
 
+    }
+
+    #[test]
+    fn tab_line_never_replays_the_pre_close_position() {
+        let m=Motion::default(); let g=GroupId(1);
+        assert!(!m.tabs_drawn(g,3,true));
+        assert!(m.tabs_drawn(g,3,true));
+        m.tab_line(g,220.,90.);
+        assert!(!m.tabs_drawn(g,2,false));
+        assert!(!m.tabs_drawn(g,2,true));
+        assert!(m.tabs_drawn(g,2,true));
+        assert_eq!(m.tab_line(g,95.,76.),(95.,76.));
+        assert!(!m.tabs_drawn(g,1,true));
+        assert!(m.tab_lines.borrow().is_empty());
     }
 
     #[test]
