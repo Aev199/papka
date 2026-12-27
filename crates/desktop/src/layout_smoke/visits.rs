@@ -28,6 +28,23 @@ pub(super) fn check_reopen_visit(win: &mut Window, cx: &mut App, entity: &Entity
         ui.dirs.cache.insert(folder.clone(),Arc::new(browser::scan_directory(&folder,100).unwrap()));
     });
     win.focus(&entity.read(cx).focus_handle.clone(),cx);
+    let anchor = entity.read(cx).browser.active_pane().path.clone();
+    entity.update(cx, |ui,cx| {
+        let side = ui.active_side();
+        let index = ui.browser.active_group().active_tab;
+        ui.browser.toggle_pin(side,index);
+        ui.navigate_side(side,root,None,cx);
+        assert_ne!(ui.browser.active_pane().path,anchor);
+    });
+    draw(win,cx);
+    send_key(win,cx,"alt-home");
+    entity.update(cx, |ui,_| {
+        assert_eq!(ui.browser.active_pane().path,anchor);
+        assert_eq!(ui.browser.active_tab().pin_path.as_ref(),Some(&anchor));
+        let index = ui.browser.active_group().active_tab;
+        ui.browser.toggle_pin(ui.active_side(),index);
+        assert!(ui.browser.active_tab().pin_path.is_none());
+    });
     draw(win,cx);
     for key in ["ctrl-1", "home", "shift-down", "shift-down"] { send_key(win,cx,key); }
     assert_eq!(entity.read(cx).selection(), [first.clone(), middle.clone(), last.clone()]);

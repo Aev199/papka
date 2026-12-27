@@ -1351,6 +1351,55 @@ else:
         $app.WaitForExit()
         . (Join-Path $PSScriptRoot 'review-windows.ps1')
     }
+    if ($ProfileDirectory -eq 'Papka' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+        # Close a real four-pane window, then change the primary session.
+        # The restored child must own the older layout, not the live one.
+        Send-Key '{ESC}'
+        if (!$app.CloseMainWindow() -or !$app.WaitForExit(15000)) { throw 'Four-pane close failed' }
+        $app.Dispose()
+        $app = [Diagnostics.Process]::Start($start)
+        $deadline = (Get-Date).AddSeconds(40)
+        do {
+            Start-Sleep -Milliseconds 250
+            $app.Refresh()
+            $window = $app.MainWindowHandle
+        } until ($window -ne [IntPtr]::Zero -or (Get-Date) -gt $deadline)
+        [void][PapkaWindow]::ShowWindow($window, 3)
+        [void][PapkaWindow]::SetForegroundWindow($window)
+        Save-Frame '61-before-reopen' 4
+        Send-Key '^+w'
+        Save-Frame '62-primary' 3
+        Send-Key '^%w'
+        $deadline = (Get-Date).AddSeconds(40)
+        $child = $null
+        do {
+            Start-Sleep -Milliseconds 300
+            $child = Get-Process -Name $app.ProcessName -ErrorAction SilentlyContinue |
+                Where-Object { $_.Id -ne $app.Id -and $_.Path -eq $start.FileName -and $_.MainWindowHandle -ne [IntPtr]::Zero } |
+                Select-Object -First 1
+        } until ($child -or (Get-Date) -gt $deadline)
+        if (!$child) { throw 'Ctrl+Alt+W did not open a second Papka window' }
+        try {
+            $window = $child.MainWindowHandle
+            [void][PapkaWindow]::ShowWindow($window,3)
+            [void][PapkaWindow]::SetForegroundWindow($window)
+            Start-Sleep -Seconds 3
+            Save-Window '63-restored'
+            $db = Join-Path $sample "$ProfileDirectory/workspaces.sqlite3"
+            $counts = @'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    print(db.execute("SELECT count(*) FROM workspace_groups WHERE workspace_name='Default'").fetchone()[0],
+          db.execute("SELECT count(*) FROM closed_windows").fetchone()[0])
+'@
+            if ((python -c $counts $db) -ne '3 0') { throw 'Restored window replaced the live session or left a duplicate' }
+            if (!$child.CloseMainWindow() -or !$child.WaitForExit(15000)) { throw 'Restored window did not close' }
+            if ($app.HasExited -or (python -c $counts $db) -ne '4 1') { throw 'Wrong layout restored or primary window lost' }
+        } finally {
+            if (!$child.HasExited) { $child.Kill(); $child.WaitForExit() }
+            $child.Dispose()
+        }
+    }
     if ($checkFailures.Count) { throw ($checkFailures -join '; ') }
 } catch {
     if ($ProfileDirectory -eq 'Papka-Test' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {

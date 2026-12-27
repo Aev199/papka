@@ -60,13 +60,19 @@ impl Explorer {
     }
 
     pub(crate) fn prepare_window_close(&mut self,cx: &mut Context<Self>) -> bool {
+        self.prepare_exit(true, cx)
+    }
+    pub(crate) fn prepare_exit(&mut self, remember: bool, cx: &mut Context<Self>) -> bool {
         if !self.can_stop_work(cx) { return false; }
         if let Some(message) = self.cards.close_blocker(cx) {
             self.status = message;
             cx.notify();
             return false;
         }
-        match self.writable_store().and_then(|store|store.close_window(&self.browser)) {
+        let result = if remember {
+            self.writable_store().and_then(|store|store.close_window(&self.browser))
+        } else { self.persist_workspace() };
+        match result {
             Ok(()) => { self.close_document_preview(cx); true }
             Err(error) => { self.close_error=Some(error.to_string()); cx.notify(); false }
         }
@@ -88,7 +94,7 @@ impl Explorer {
             let result = task.await;
             let _ = weak.update(cx, |this,cx| {
                 this.status = match result {
-                    Ok(true) => "Открываем окно…".into(),
+                    Ok(true) => String::new(),
                     Ok(false) => "Закрытых окон нет".into(),
                     Err(error) => format!("Не удалось вернуть окно: {error}"),
                 };

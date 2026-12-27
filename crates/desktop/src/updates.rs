@@ -350,7 +350,7 @@ impl Explorer {
 
     /// Saves the session, starts the installed EXE and closes this one.
     pub(crate) fn restart_for_update(&mut self, cx: &mut Context<Self>) {
-        if !self.prepare_window_close(cx) {
+        if !self.prepare_exit(false,cx) {
             self.updates.dialog = false;
             return;
         }

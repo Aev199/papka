@@ -744,7 +744,10 @@ impl Explorer {
             let id = args.next().and_then(|s|s.to_str()?.parse::<i64>().ok()).unwrap_or(0);
             match workspaces.as_mut().map(|store|store.take_closed_window(id)).transpose() {
                 Ok(Some(Some(window))) => Ok(Some(Some(window))),
-                Ok(_) => Err(std::io::Error::other("Окно уже восстановлено или недоступно")),
+                // Two fast invocations can refer to the same snapshot. Only
+                // the successful claimant should leave a window on screen.
+                Ok(Some(None)) => { window.remove_window(); Ok(None) }
+                Ok(None) => Err(std::io::Error::other("История окон недоступна")),
                 Err(error) => Err(error),
             }
         } else { workspaces.as_ref().map(WorkspaceStore::load_session).transpose() };
