@@ -3894,7 +3894,8 @@ impl Explorer {
         let rename_issue = self.renaming.as_ref().and_then(|edit|edit.issue.as_ref()) == Some(&self.status);
         // The inspector already shows the name. In a tight window keep
         // transient feedback readable until the notice expires.
-        let pending_action = self.paste_preparing.is_some() || self.stage_preparing.is_some() || self.transfers.checking.is_some() || self.status.starts_with("Вырезано:");
+        let preparation = self.preparation_notice();
+        let pending_action = preparation.is_some() || self.status.starts_with("Вырезано:");
         let duplicate = compact && (self.show_inspector || pending_action) && !self.operation_review
             && !multi && !self.status.trim().is_empty();
         let selection = if card || rename_issue || duplicate { None } else if multi { bytes } else { self.selected.clone().and_then(|selected| {
@@ -3911,7 +3912,7 @@ impl Explorer {
         }) };
         let filter_shown = !card && self.filter_open;
         let separate_count = counts.is_some();
-        let detail = selection.is_some() || !self.status.trim().is_empty();
+        let detail = preparation.is_some() || selection.is_some() || !self.status.trim().is_empty();
 
         // Mandatory controls precede the only flexible lane. Notification
         // text, the selected name and passive indicators can never push a
@@ -4006,16 +4007,17 @@ impl Explorer {
                 .max_w(px(ui::status_selection_width(width))).truncate().text_color(rgb(TEXT)).child(text.clone())
                 .tooltip(move|window,cx|Tooltip::new(text.clone()).build(window,cx))))
             .child({
-                let (caption,status)=crate::messages::status_labels(&self.status);
+                let (caption,status)=crate::messages::status_labels(preparation.as_ref().map_or(self.status.as_str(), |n|n.label.as_str()));
                 chrome_control("status-message").flex_1().min_w_0().truncate().text_color(rgb(if rename_issue { DANGER } else if pending_action { TEXT } else { TEXT_DIM }))
                     .child(caption).tooltip(move|window,cx|Tooltip::new(status.clone()).build(window,cx))
             });
 
         // Never let a click from the previous frame cancel a newer job.
-        if let Some(ticket) = self.paste_preparing.ticket().or_else(|| self.stage_preparing.ticket()).or_else(|| self.transfers.checking.ticket()) {
+        if let Some(visible) = preparation {
+            let ticket = visible.ticket;
             bar = bar.child(bar_button("cancel-preparation", "fm/x.svg", "Отменить подготовку (Esc)", false)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let current = this.paste_preparing.ticket().or_else(|| this.stage_preparing.ticket()).or_else(|| this.transfers.checking.ticket());
+                    let current = this.preparation_notice().map(|n| n.ticket);
                     if current.is_some_and(|active| active.ptr_eq(&ticket)) {
                         this.cancel_preparation(cx);
                     }

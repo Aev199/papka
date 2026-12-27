@@ -1414,11 +1414,12 @@ else:
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
     print(db.execute("SELECT count(*) FROM workspace_groups WHERE workspace_name='Default'").fetchone()[0],
-          db.execute("SELECT count(*) FROM closed_windows").fetchone()[0])
+          db.execute("SELECT count(*) FROM closed_windows").fetchone()[0],
+          db.execute("SELECT count(*) FROM workspace_groups WHERE workspace_name=(SELECT snapshot FROM closed_windows ORDER BY id DESC LIMIT 1)").fetchone()[0])
 '@
-            if ((python -c $counts $db) -ne '3 0') { throw 'Restored window replaced the live session or left a duplicate' }
+            if ((python -c $counts $db) -ne '3 0 0') { throw 'Restored window replaced the live session or left a duplicate' }
             if (!$child.CloseMainWindow() -or !$child.WaitForExit(15000)) { throw 'Restored window did not close' }
-            if ($app.HasExited -or (python -c $counts $db) -ne '4 1') { throw 'Wrong layout restored or primary window lost' }
+            if ($app.HasExited -or (python -c $counts $db) -ne '3 1 4') { throw 'Wrong layout restored or primary window lost' }
         } finally {
             if (!$child.HasExited) { $child.Kill(); $child.WaitForExit() }
             $child.Dispose()

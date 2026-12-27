@@ -354,9 +354,20 @@ impl Explorer {
             self.updates.dialog = false;
             return;
         }
-        match current_exe().and_then(|exe| std::process::Command::new(exe).spawn()) {
+        let mut handoff = None;
+        let result = current_exe().and_then(|exe| {
+            handoff = self.writable_store()?.prepare_restart(&self.browser)?;
+            let mut command = std::process::Command::new(exe);
+            if let Some(key) = &handoff { command.arg("--resume-window").arg(key); }
+            command.spawn()
+        });
+        match result {
             Ok(_) => cx.quit(),
             Err(error) => {
+                if let (Some(store), Some(key)) = (&self.workspaces, handoff) {
+                    let _ = store.cancel_restart(&key);
+                }
+                self.updates.dialog = false;
                 self.status = format!("Не удалось перезапустить: {error}. Запустите Papka заново вручную");
                 cx.notify();
             }

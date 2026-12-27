@@ -45,7 +45,7 @@ impl Explorer {
             "Окно остаётся открытым. Дождитесь завершения операции с файлами"
         } else if self.transfers.pending.is_some() {
             "Сначала разрешите конфликт имён или отмените передачу"
-        } else if self.paste_preparing.is_some() || self.stage_preparing.is_some() || self.transfers.checking.is_some() {
+        } else if self.preparation_notice().is_some() {
             "Идёт подготовка передачи. Дождитесь завершения или нажмите Esc"
         } else if !self.transfers.queue.is_empty() {
             "В очереди остались передачи. Дождитесь завершения или отмените их"

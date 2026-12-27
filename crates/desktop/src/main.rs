@@ -599,6 +599,7 @@ struct Explorer {
     cut: cut::CutState,
     paste_preparing: transfers::Preparation<()>,
     stage_preparing: transfers::Preparation<()>,
+    drop_preparing: Vec<transfers::Preparation<()>>,
     clipboard_notice: u64,
     status: String,
     search_input: Entity<InputState>,
@@ -740,7 +741,16 @@ impl Explorer {
         let mut workspaces = workspaces;
         // Claim the requested layout only after GPUI created the actual window.
         let mut args = std::env::args_os().skip(1);
-        let restored = if args.next().as_deref() == Some(std::ffi::OsStr::new("--reopen-window")) {
+        let mode = args.next();
+        let restored = if mode.as_deref() == Some(std::ffi::OsStr::new("--resume-window")) {
+            let key = args.next().unwrap_or_default();
+            match workspaces.as_mut().map(|s| s.take_restart(&key.to_string_lossy())).transpose() {
+                Ok(Some(Some(window))) => Ok(Some(Some(window))),
+                Ok(Some(None)) => { window.remove_window(); Ok(None) }
+                Ok(None) => Err(std::io::Error::other("База окон недоступна")),
+                Err(error) => Err(error),
+            }
+        } else if mode.as_deref() == Some(std::ffi::OsStr::new("--reopen-window")) {
             let id = args.next().and_then(|s|s.to_str()?.parse::<i64>().ok()).unwrap_or(0);
             match workspaces.as_mut().map(|store|store.take_closed_window(id)).transpose() {
                 Ok(Some(Some(window))) => Ok(Some(Some(window))),
@@ -885,6 +895,7 @@ impl Explorer {
             cut: Default::default(),
             paste_preparing: Default::default(),
             stage_preparing: Default::default(),
+            drop_preparing: Vec::new(),
             clipboard_notice: 0,
             status: prefs_error.unwrap_or_else(|| {
                 // The last run ended on an error: said once, with where the log is.
@@ -1099,10 +1110,10 @@ impl Explorer {
         } else if paths.len() <= 16 && !paths.iter().any(|p| filemanager_core::path_utils::is_network_path(p)) {
             self.finish_staging(DropZone::prepare_staging(paths, || false));
         } else {
-            let request = self.stage_preparing.start(());
+            self.status = "Добавление файлов для переноса · Esc отменить".into();
+            let request = self.stage_preparing.named((), &self.status);
             let worker = request.clone();
             let paths = paths.to_vec();
-            self.status = "Добавление файлов для переноса · Esc отменить".into();
             let task = cx.background_spawn(async move {
                 DropZone::prepare_staging(&paths, || worker.strong_count() == 0)
             });
@@ -1257,9 +1268,9 @@ impl Explorer {
             cx.notify();
             return;
         }
-        let request = self.paste_preparing.start(());
-        let worker = request.clone();
         self.status = "Проверка файлов для вставки · Esc отменить".into();
+        let request = self.paste_preparing.named((), &self.status);
+        let worker = request.clone();
         cx.notify();
         let task = cx.background_spawn(async move {
             clipboard::read_files().map(|files| files.map(|files| {
@@ -1302,12 +1313,23 @@ impl Explorer {
         }).detach();
     }
 
+    fn preparation_notice(&self) -> Option<transfers::Notice> {
+        [self.paste_preparing.notice(), self.stage_preparing.notice(), self.transfers.checking.notice()]
+            .into_iter().flatten().chain(self.drop_preparing.iter().filter_map(|p|p.notice()))
+            .max_by_key(|n|n.order)
+    }
+
     fn cancel_preparation(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.paste_preparing.cancel().is_some() {
+        let Some(visible) = self.preparation_notice() else { return false; };
+        let ticket = &visible.ticket;
+        if self.paste_preparing.finish(ticket).is_some() {
             self.status = "Вставка отменена".into();
-        } else if self.stage_preparing.cancel().is_some() {
+        } else if self.stage_preparing.finish(ticket).is_some() {
             self.status = "Добавление отменено".into();
-        } else if let Some(transfer) = self.transfers.checking.cancel() {
+        } else if let Some(i) = self.drop_preparing.iter().position(|p|p.ticket().is_some_and(|t|t.ptr_eq(ticket))) {
+            self.drop_preparing.swap_remove(i);
+            self.status = "Перетаскивание отменено".into();
+        } else if let Some(transfer) = self.transfers.checking.finish(ticket) {
             if transfer.restore_failed { self.zone.restore(transfer.zone); }
             self.transfers.skipped_note = None;
             self.status = "Перенос отменён".into();
@@ -1318,9 +1340,9 @@ impl Explorer {
     }
 
     fn paste_virtual_files(&mut self,ticket:filemanager_core::virtual_clipboard::Ticket,target:PathBuf,cx:&mut Context<Self>) {
-        let request = self.paste_preparing.start(());
-        let worker = request.clone();
         self.status="Получение файлов из RDP · Esc отменить".into();
+        let request = self.paste_preparing.named((), &self.status);
+        let worker = request.clone();
         let owner=self.hwnd;
         let task=cx.background_spawn(async move {
             let staged = Arc::new(ticket.materialize(owner)?);
@@ -1474,24 +1496,52 @@ impl Explorer {
 
     fn drop_into(&mut self, paths: &[PathBuf], folder: PathBuf, copy: bool, cx: &mut Context<Self>) {
         if self.refuse_in_archive(&folder, cx) { return; }
-        // Out of an archive shown as a folder: extracted, never moved.
-        if Self::any_in_archive(paths) {
-            self.extract_into(paths.to_vec(), folder, cx);
-            return;
-        }
-        // A placeholder from an archiver (7-Zip drags out a folder it fills
-        // only when Windows copies it): Explorer's copy engine handles it.
-        #[cfg(windows)]
-        if paths.iter().any(|path| !path.exists()) {
-            self.shell_copy_drop(paths.to_vec(), folder, cx);
-            return;
-        }
-        let Some(zone) = self.zone_of(paths, cx) else { return };
-        // Dragged out of «Файлы для переноса»: they leave it, and come back
-        // if the transfer does not finish.
-        let staged = paths.iter().all(|path| self.zone.items().contains(path));
-        if staged { self.zone.remove(paths); }
-        self.request_transfer(Transfer { cut: None, zone, target: folder, copy, keep_both: false, reviewed: Vec::new(), restore_failed: staged, import:None }, cx);
+        let mut slot = transfers::Preparation::default();
+        let request = slot.named((), "Проверка перетаскиваемых файлов · Esc отменить");
+        self.drop_preparing.push(slot);
+        let worker = request.clone();
+        let paths = paths.to_vec();
+        enum DropCheck { Archive, #[cfg(windows)] Shell, Ready(DropZone), Failed(PathBuf, std::io::Error) }
+        let task = cx.background_spawn(async move {
+            for path in &paths {
+                if worker.strong_count() == 0 { return None; }
+                if filemanager_core::archive::is_inside(path) { return Some((paths, DropCheck::Archive)); }
+            }
+            #[cfg(windows)]
+            for path in &paths {
+                if worker.strong_count() == 0 { return None; }
+                if !path.exists() { return Some((paths, DropCheck::Shell)); }
+            }
+            let result = match DropZone::prepare_paths(&paths, || worker.strong_count() == 0) {
+                Ok(zone) => DropCheck::Ready(zone),
+                Err((path, error)) => DropCheck::Failed(path, error),
+            };
+            Some((paths, result))
+        });
+        cx.spawn(async move |weak, cx| {
+            let Some((paths, result)) = task.await else { return; };
+            let _ = weak.update(cx, |this, cx| {
+                let Some(i) = this.drop_preparing.iter().position(|p|p.ticket().is_some_and(|t|t.ptr_eq(&request))) else { return; };
+                this.drop_preparing.swap_remove(i);
+                cx.notify();
+                match result {
+                    DropCheck::Archive => { this.extract_into(paths, folder, cx); }
+                    #[cfg(windows)]
+                    DropCheck::Shell => this.shell_copy_drop(paths, folder, cx),
+                    DropCheck::Failed(path, error) => {
+                        this.status = format!("Нельзя перенести «{}»: {error}", browser::display_name(&path));
+                    }
+                    DropCheck::Ready(zone) => {
+                        let items: std::collections::HashSet<_> = this.zone.items().iter().collect();
+                        let staged = paths.iter().all(|path| items.contains(path));
+                        if staged { this.zone.remove(&paths); }
+                        this.request_transfer(Transfer { cut: None, zone, target: folder, copy, keep_both: false,
+                            reviewed: Vec::new(), restore_failed: staged, import:None }, cx);
+                    }
+                }
+            });
+        }).detach();
+        cx.notify();
     }
 
     #[cfg(windows)]
@@ -1514,6 +1564,7 @@ impl Explorer {
     }
 
     /// Validated transfer list for external paths (clipboard, drops).
+    #[cfg(all(test, target_os = "linux"))]
     fn zone_of(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) -> Option<DropZone> {
         DropZone::from_paths(paths).map_err(|(path,error)| {
             self.status = format!("Нельзя перенести «{}»: {error}", browser::display_name(&path));
@@ -1612,8 +1663,8 @@ impl Explorer {
             || transfer.zone.items().iter().any(|p| filemanager_core::path_utils::is_network_path(p)) {
             let zone = transfer.zone.clone();
             let target = transfer.target.clone();
-            let request = self.transfers.checking.start(transfer);
             self.status = format!("Проверка совпадений · {} · Esc отменить", zone.items().len());
+            let request = self.transfers.checking.named(transfer, &self.status);
             cx.notify();
             let worker = request.clone();
             let task = cx.background_spawn(async move {
@@ -1699,9 +1750,7 @@ impl Explorer {
     /// A cancelled Drop Zone transfer keeps its items staged.
     fn return_to_staging(&mut self, transfer: &Transfer) {
         if transfer.restore_failed {
-            for path in transfer.zone.items() {
-                let _ = self.zone.add(path);
-            }
+            self.zone.restore(transfer.zone.clone());
         }
     }
 
@@ -1826,7 +1875,7 @@ impl Explorer {
         let replace = !reviewed.is_empty();
         let audit=match self.parallel_transfer_audit() {
             Ok(audit)=>audit,Err(error)=>{
-                if restore_failed {for path in zone.items(){let _=self.zone.add(path);}}
+                if restore_failed { self.zone.restore(zone); }
                 self.transfers.skipped_note=None;
                 self.status=format!("Копирование отклонено: {error}");cx.notify();return;
             }
@@ -1855,11 +1904,7 @@ impl Explorer {
             let (zone, target, ok, errors, failures, cancelled, created) = task.await;
             let _ = weak.update(cx, |this, cx| {
                 // Failed Drop Zone items stay staged; staging done meanwhile is kept.
-                for pending in zone.items().iter().filter(|_| restore_failed) {
-                    if let Err(error) = this.zone.add(pending) {
-                        this.status = format!("Не удалось вернуть элемент в зону переноса: {error}");
-                    }
-                }
+                if restore_failed { this.zone.restore(zone.clone()); }
                 let import=this.transfers.import_for(id);
                 let skipped_note=this.transfers.complete_job(id);
                 if errors > 0 && !zone.items().is_empty() {
@@ -1885,7 +1930,7 @@ impl Explorer {
         let replace = !reviewed.is_empty();
         let audit=match self.parallel_transfer_audit() {
             Ok(audit)=>audit,Err(error)=>{
-                if restore_failed {for path in zone.items(){let _=self.zone.add(path);}}
+                if restore_failed { self.zone.restore(zone); }
                 self.transfers.skipped_note=None;
                 self.status=format!("Перемещение отклонено: {error}");cx.notify();return;
             }
@@ -1920,11 +1965,7 @@ impl Explorer {
         cx.spawn(async move |weak, cx| {
             let (zone, target, moved, failed, failures, cancelled, sources, receipts, cut_error) = task.await;
             let _ = weak.update(cx, |this, cx| {
-                for path in zone.items().iter().filter(|_| restore_failed) {
-                    if let Err(error) = this.zone.add(path) {
-                        this.status = format!("Не удалось вернуть элемент в зону переноса: {error}");
-                    }
-                }
+                if restore_failed { this.zone.restore(zone.clone()); }
                 let import=this.transfers.import_for(id);
                 let skipped_note=this.transfers.complete_job(id);
                 if failed > 0 && !zone.items().is_empty() {

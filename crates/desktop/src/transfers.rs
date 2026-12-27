@@ -247,14 +247,31 @@ impl Transfer {
 }
 /// Only the current request can consume the result. Dropping the slot also
 /// invalidates its worker, even if another request starts immediately.
-pub(crate) struct Preparation<T>(Option<(Arc<()>, T)>);
+pub(crate) struct Preparation<T>(Option<(Arc<()>, T)>, u64, String);
+
+pub(crate) struct Notice {
+    pub order: u64,
+    pub ticket: std::sync::Weak<()>,
+    pub label: String,
+}
 
 impl<T> Default for Preparation<T> {
-    fn default() -> Self { Self(None) }
+    fn default() -> Self { Self(None, 0, String::new()) }
 }
 
 impl<T> Preparation<T> {
+    #[cfg(test)]
     pub(crate) fn start(&mut self, value: T) -> std::sync::Weak<()> {
+        self.named(value, "Подготовка")
+    }
+    pub(crate) fn notice(&self) -> Option<Notice> {
+        Some(Notice { order: self.1, ticket: self.ticket()?, label: self.2.clone() })
+    }
+    pub(crate) fn named(&mut self, value: T, label: &str) -> std::sync::Weak<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.1 = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.2 = label.to_owned();
         let owner = Arc::new(());
         let ticket = Arc::downgrade(&owner);
         self.0 = Some((owner, value));
@@ -768,6 +785,20 @@ mod tests {
 #[cfg(test)]
 mod parallel_tests {
     use super::*;
+    #[test]
+    fn cancellation_matches_the_visible_request_even_across_kinds() {
+        let mut stage = Preparation::default();
+        let mut scan = Preparation::default();
+        let first = stage.named((), "stage");
+        let second = scan.named(42, "scan");
+        let visible = [stage.notice(), scan.notice()].into_iter().flatten().max_by_key(|n|n.order).unwrap();
+        assert_eq!(visible.label, "scan");
+        assert!(stage.finish(&visible.ticket).is_none());
+        assert_eq!(scan.finish(&visible.ticket), Some(42));
+        assert!(scan.finish(&second).is_none());
+        assert!(stage.finish(&first).is_some());
+    }
+
     #[test]
     fn late_result_cannot_start_a_cancelled_or_newer_transfer() {
         let mut state = Transfers::default();

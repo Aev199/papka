@@ -167,6 +167,9 @@ impl WorkspaceStore {
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             snapshot TEXT NOT NULL UNIQUE REFERENCES workspaces(name) ON DELETE CASCADE
         );
+        CREATE TABLE IF NOT EXISTS restarting_windows (
+            snapshot TEXT PRIMARY KEY REFERENCES workspaces(name) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS interface_preferences (
             id INTEGER PRIMARY KEY CHECK(id=1),light INTEGER NOT NULL,
             show_hidden INTEGER NOT NULL,show_sidebar INTEGER NOT NULL,show_inspector INTEGER NOT NULL
@@ -310,7 +313,7 @@ impl WorkspaceStore {
     pub fn close_window(&self, current: &Workspace) -> io::Result<()> {
         let mut conn = self.connection()?;
         let tx = conn.transaction().map_err(db_error)?;
-        Self::save_session_in(&tx, current, &[], true)?;
+        Self::save_session_in(&tx, current, &[], !self.secondary)?;
         let key: String = tx.query_row("SELECT 'window-' || hex(randomblob(16))", [], |r| r.get(0)).map_err(db_error)?;
         tx.execute("INSERT INTO workspaces(name,active_tab,miller_mode) VALUES(?1,0,0)", [&key]).map_err(db_error)?;
         Self::save_in(&tx, &key, current)?;
@@ -318,6 +321,40 @@ impl WorkspaceStore {
         tx.execute("DELETE FROM workspaces WHERE name IN
             (SELECT snapshot FROM closed_windows ORDER BY id DESC LIMIT -1 OFFSET 8)", []).map_err(db_error)?;
         tx.commit().map_err(db_error)
+    }
+
+    // A restart is a handoff, not a close. It must neither evict a closed
+    // window nor let Ctrl+Alt+W claim the layout intended for the new EXE.
+    pub fn prepare_restart(&self, current: &Workspace) -> io::Result<Option<String>> {
+        if !self.secondary { return Ok(None); }
+        let mut conn = self.connection()?;
+        let tx = conn.transaction().map_err(db_error)?;
+        let key: String = tx.query_row("SELECT 'restart-' || hex(randomblob(16))", [], |r| r.get(0)).map_err(db_error)?;
+        tx.execute("INSERT INTO workspaces(name,active_tab,miller_mode) VALUES(?1,0,0)", [&key]).map_err(db_error)?;
+        Self::save_in(&tx, &key, current)?;
+        tx.execute("INSERT INTO restarting_windows(snapshot) VALUES(?1)", [&key]).map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        Ok(Some(key))
+    }
+
+    pub fn cancel_restart(&self, key: &str) -> io::Result<()> {
+        self.connection()?.execute("DELETE FROM workspaces WHERE name=?1 AND name IN
+            (SELECT snapshot FROM restarting_windows)", [key]).map_err(db_error)?;
+        Ok(())
+    }
+
+    pub fn take_restart(&mut self, key: &str) -> io::Result<Option<Workspace>> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
+        if tx.execute("DELETE FROM restarting_windows WHERE snapshot=?1", [key]).map_err(db_error)? == 0 {
+            return Ok(None);
+        }
+        let window = Self::read_layout(&tx, key, true)?
+            .ok_or_else(|| io::Error::other("Не удалось восстановить окно после обновления"))?;
+        tx.execute("DELETE FROM workspaces WHERE name=?1", [key]).map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        self.secondary = true;
+        Ok(Some(window))
     }
 
     pub fn last_closed_window(&self) -> io::Result<Option<i64>> {
@@ -428,7 +465,7 @@ impl WorkspaceStore {
     /// Saved workspace names, alphabetically.
     pub fn list(&self) -> io::Result<Vec<String>> {
         let conn = self.connection()?;
-        let mut stmt = conn.prepare("SELECT name FROM workspaces WHERE name NOT IN (SELECT snapshot FROM closed_windows)").map_err(db_error)?;
+        let mut stmt = conn.prepare("SELECT name FROM workspaces WHERE name NOT IN (SELECT snapshot FROM closed_windows UNION ALL SELECT snapshot FROM restarting_windows)").map_err(db_error)?;
         let mut names = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(db_error)?
             .collect::<Result<Vec<_>, _>>().map_err(db_error)?;
         // SQLite's NOCASE only folds ASCII; sort Cyrillic names properly.
@@ -875,6 +912,33 @@ mod tests {
         loaded.close_tab(group, 1);
         assert!(loaded.reopen_closed());
         assert_eq!(loaded.active_tab().column_width(&folder), Some(330.));
+    }
+
+    #[test]
+    fn secondary_close_and_restart_preserve_primary_and_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("sessions.db");
+        let main = WorkspaceStore::open(&file).unwrap();
+        let one = Workspace::new(tmp.path()).unwrap();
+        let mut two = one.clone();
+        two.split(one.active, crate::panes::Edge::Right, None).unwrap();
+        main.close_window(&two).unwrap();
+        main.save_session(&one, &[]).unwrap();
+        assert!(main.prepare_restart(&one).unwrap().is_none());
+        let mut child = WorkspaceStore::open(&file).unwrap();
+        let layout = child.take_closed_window(main.last_closed_window().unwrap().unwrap()).unwrap().unwrap();
+        let key = child.prepare_restart(&layout).unwrap().unwrap();
+        assert_eq!(main.last_closed_window().unwrap(), None);
+        assert_eq!(main.list().unwrap(), vec![SESSION.to_string()]);
+        let mut next = WorkspaceStore::open(&file).unwrap();
+        assert!(next.take_restart(SESSION).unwrap().is_none());
+        let resumed = next.take_restart(&key).unwrap().unwrap();
+        assert!(next.take_restart(&key).unwrap().is_none());
+        assert_eq!(resumed.groups.len(), 2);
+        next.close_window(&resumed).unwrap();
+        assert_eq!(main.load_session().unwrap().unwrap().groups.len(), 1);
+        let id = main.last_closed_window().unwrap().unwrap();
+        assert_eq!(child.take_closed_window(id).unwrap().unwrap().groups.len(), 2);
     }
 
     #[test]

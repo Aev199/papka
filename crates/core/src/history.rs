@@ -8,8 +8,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 use chrono::{DateTime, Utc};
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+// Sequence numbers are issued under the path lock. Only successfully
+// committed observations supersede older samples waiting in other batches.
+type ReadGate = Mutex<(u64, Arc<AtomicU64>)>;
+
 pub struct Journal { database: PathBuf, recording: Arc<Mutex<bool>>,
-    reads: Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>,
+    reads: Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<ReadGate>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,11 +176,11 @@ impl Journal {
 
     // A late metadata read must never overwrite a newer observation of
     // the same file. Different files do not wait for each other's I/O.
-    pub(super) fn read_gate(&self, path: &Path) -> Arc<Mutex<()>> {
+    pub(super) fn read_gate(&self, path: &Path) -> Arc<ReadGate> {
         let mut reads = crate::guard::lock(&self.reads);
         if let Some(gate) = reads.get(path).and_then(std::sync::Weak::upgrade) { return gate; }
         reads.retain(|_, gate| gate.strong_count() > 0);
-        let gate = Arc::new(Mutex::new(()));
+        let gate = Arc::new(ReadGate::default());
         reads.insert(path.to_owned(), Arc::downgrade(&gate));
         gate
     }
@@ -184,18 +190,19 @@ impl Journal {
     pub fn observe(&self, path: &Path) -> io::Result<bool> {
         if !*crate::guard::lock(&self.recording) { return Ok(false); }
         if ignored(path) || self.is_database_path(path) { return Ok(false); }
-        Ok(self.observe_chunk(&[path])? != 0)
+        Ok(self.observe_chunk(&[path], &AtomicBool::new(false))? != 0)
     }
 
-    /// Collect metadata outside SQLite. Order the gates consistently across
-    /// overlapping batches. Never lock a path twice in the same chunk.
-    fn observe_chunk(&self, paths: &[&Path]) -> io::Result<u64> {
+    /// Hold only the current path during I/O, never the rest of the batch.
+    fn observe_chunk(&self, paths: &[&Path], stop: &AtomicBool) -> io::Result<u64> {
         if paths.is_empty() || !*crate::guard::lock(&self.recording) { return Ok(0); }
-        let gates: Vec<_> = paths.iter().map(|p| self.read_gate(p)).collect();
-        let _reads: Vec<_> = gates.iter().map(|gate| crate::guard::lock(gate)).collect();
         let mut pending = Vec::with_capacity(paths.len());
         let mut connection = self.connect()?;
         for &path in paths {
+            if stop.load(Ordering::Acquire) { return Ok(0); }
+            let gate = self.read_gate(path);
+            let mut state = crate::guard::lock(&gate);
+            if stop.load(Ordering::Acquire) { return Ok(0); }
             let metadata = match fs::symlink_metadata(path) {
                 Ok(m) if m.is_file() && !m.file_type().is_symlink() => Some(m),
                 Ok(_) => continue,
@@ -209,20 +216,29 @@ impl Journal {
                     params![path.to_string_lossy().as_ref()], |row| row.get(0)).map_err(sqlite_error)?;
                 !known && crate::versions::previous(path).ok().flatten().is_some()
             } else { false };
-            pending.push((path,metadata,has_previous));
+            state.0 += 1;
+            let sample = (state.0, state.1.clone());
+            drop(state);
+            // Retain the gate so the weak map keeps a single sequence for this path.
+            pending.push((path,metadata,has_previous,sample,gate));
         }
         let recording = crate::guard::lock(&self.recording);
-        if !*recording || pending.is_empty() { return Ok(0); }
+        if !*recording || pending.is_empty() || stop.load(Ordering::Acquire) { return Ok(0); }
         let tx = connection.transaction().map_err(sqlite_error)?;
         let mut count = 0;
-        for (path,metadata,previous) in pending {
+        let mut committed = Vec::new();
+        for (path,metadata,previous,(sequence,last),gate) in pending {
+            if last.load(Ordering::Acquire) >= sequence { continue; }
+            committed.push((sequence,last,gate));
             let wrote = match metadata {
                 Some(meta) => Self::write_observation(&tx,path,meta,previous)?,
                 None => Self::write_missing(&tx,path)?,
             };
             count += u64::from(wrote);
         }
+        if stop.load(Ordering::Acquire) { return Ok(0); }
         tx.commit().map_err(sqlite_error)?;
+        for (sequence,last,_gate) in committed { last.store(sequence,Ordering::Release); }
         Ok(count)
     }
 
@@ -236,7 +252,7 @@ impl Journal {
         let mut error = None;
         for chunk in ordered.chunks(64) {
             if stop.load(std::sync::atomic::Ordering::Acquire) { break; }
-            match self.observe_chunk(chunk) {
+            match self.observe_chunk(chunk, stop) {
                 Ok(n) => changed += n,
                 Err(_) => {
                     // A failed transaction rolls back before isolating bad paths.
@@ -307,14 +323,13 @@ impl Journal {
 
     pub fn mark_missing(&self, path: &Path) -> io::Result<bool> {
         let gate = self.read_gate(path);
-        let _read = crate::guard::lock(&gate);
-        self.record_missing(path)
-    }
-
-    fn record_missing(&self, path: &Path) -> io::Result<bool> {
+        let mut state = crate::guard::lock(&gate);
         let recording = crate::guard::lock(&self.recording);
         if !*recording { return Ok(false); }
-        self.mark_missing_inner(path)
+        let wrote = self.mark_missing_inner(path)?;
+        state.0 += 1;
+        state.1.store(state.0, Ordering::Release);
+        Ok(wrote)
     }
 
     fn mark_missing_inner(&self, path: &Path) -> io::Result<bool> {
@@ -474,6 +489,34 @@ impl HistoryWatch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stalled_batch_does_not_block_or_overwrite_a_newer_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::open(tmp.path().join("history.db")).unwrap();
+        let first = tmp.path().join("a.txt");
+        let slow = tmp.path().join("z.txt");
+        fs::write(&first,b"old").unwrap();
+        fs::write(&slow,b"slow").unwrap();
+        let gate = journal.read_gate(&slow);
+        let held = crate::guard::lock(&gate);
+        std::thread::scope(|scope| {
+            let batch = scope.spawn(|| journal.observe_batch([&first,&slow], &AtomicBool::new(false)));
+            let start = std::time::Instant::now();
+            while Arc::strong_count(&gate) == 1 && start.elapsed().as_secs() < 5 { std::thread::yield_now(); }
+            let waiting = Arc::strong_count(&gate) > 1;
+            let independent = journal.read_gate(&first).try_lock().is_ok();
+            if !waiting || !independent {
+                drop(held);
+                panic!("batch did not release the first path before waiting for the second");
+            }
+            fs::write(&first,b"newer content").unwrap();
+            assert!(journal.observe(&first).unwrap());
+            drop(held);
+            assert_eq!(batch.join().unwrap().0,1);
+            assert!(!journal.observe(&first).unwrap());
+        });
+    }
+
     #[test]
     fn batch_deduplicates_and_recovers_from_one_bad_write() {
         let temp = tempfile::tempdir().unwrap();
