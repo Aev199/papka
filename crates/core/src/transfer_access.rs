@@ -11,6 +11,21 @@ impl Access {
     }
 }
 pub fn conflicts(a:&[Access],b:&[Access])->bool {
+    if a.len().min(b.len()) < 8 || a.len().saturating_mul(b.len()) <= 1024 {
+        return pairwise(a,b);
+    }
+    // Every conflict has a writer. Check both directions, including
+    // the case where the writer is a descendant of the reader.
+    fn overlaps(writers: &[Access], other: &[Access]) -> bool {
+        let paths: std::collections::HashSet<&Path> = other.iter().map(|x| x.path.as_path()).collect();
+        let parents: std::collections::HashSet<&Path> = other.iter()
+            .flat_map(|x| x.path.ancestors().skip(1)).collect();
+        writers.iter().filter(|x| x.write).any(|x|
+            parents.contains(x.path.as_path()) || x.path.ancestors().any(|p| paths.contains(p)))
+    }
+    overlaps(a,b) || overlaps(b,a)
+}
+fn pairwise(a:&[Access],b:&[Access])->bool {
     a.iter().any(|a|b.iter().any(|b|(a.write||b.write)
         &&(a.path.starts_with(&b.path)||b.path.starts_with(&a.path))))
 }
@@ -27,6 +42,16 @@ pub fn transfer(sources:&[PathBuf],target:&Path,copy:bool,numbered:bool)->Vec<Ac
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn indexed_matches_pairwise_with_shared_readers_and_nested_writes() {
+        let mut a:Vec<_> = (0..64).map(|i| Access{path:format!("a/{i}").into(),write:false}).collect();
+        let b=a.clone();
+        for path in ["other", "a/20/sub", "a", "a/30", "a/300"] {
+            a[0]=Access{path:path.into(),write:true};
+            assert_eq!(conflicts(&a,&b),pairwise(&a,&b));
+            assert_eq!(conflicts(&b,&a),pairwise(&b,&a));
+        }
+    }
     fn a(path:&str,write:bool)->Access {Access::new(Path::new(path),write)}
     #[test] fn independent_targets_and_shared_readers_can_run_together() {
         assert!(!conflicts(&[a("/src/a",false),a("/one/a",true)],&[a("/src/a",false),a("/two/a",true)]));

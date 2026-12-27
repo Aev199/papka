@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use filemanager_core::browser;
-use filemanager_core::selection;
 use gpui::{px, actions, App, Context, Focusable, KeyBinding, ScrollStrategy, Window};
 
 use crate::{Explorer, FolderView, GroupId};
@@ -189,7 +188,15 @@ impl Explorer {
         let size = |entry: &browser::Entry| if entry.is_directory {
             known.get(&entry.path).copied().flatten().map(|s| s.bytes)
         } else { Some(entry.size) };
-        let mut indices = selection::visible_indices_with(&listing.entries,spec,self.show_hidden,&filter,&size);
+        let base_order = self.folder_views.get(&(group, folder.to_owned()))
+            .filter(|v| Arc::ptr_eq(&v.listing,&listing) && v.spec == spec && v.sizes == sizes)
+            .map(|v| Arc::clone(&v.base_order))
+            .unwrap_or_else(|| Arc::new(filemanager_core::sort::sorted_indices_with(&listing.entries,spec,&size)));
+        let folded = filter.to_lowercase();
+        let mut indices: Vec<usize> = base_order.iter().copied().filter(|&i| {
+            let e = &listing.entries[i];
+            (self.show_hidden || !e.hidden) && (folded.is_empty() || e.name.to_lowercase().contains(&folded))
+        }).collect();
         if let Some(label) = label_filter {
             // Folders stay, so the way to labelled files stays open.
             indices.retain(|&row| listing.entries[row].is_directory || self.label_of(&listing.entries[row].path) == Some(label));
@@ -256,6 +263,7 @@ impl Explorer {
             label_filter,
             labels_rev,
             kind_filter,
+            base_order,
             indices: Arc::clone(&indices),
             stacks: Arc::new(stacks),
         });

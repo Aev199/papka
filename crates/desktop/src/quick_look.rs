@@ -221,6 +221,10 @@ fn read_text(path: &Path) -> Option<String> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path).ok()?.take(TEXT_LIMIT as u64).read_to_end(&mut bytes).ok()?;
+    if let Err(e) = std::str::from_utf8(&bytes) {
+        if bytes.len() == TEXT_LIMIT as usize && e.error_len().is_none() { bytes.truncate(e.valid_up_to()); }
+    }
+    if let Some(text) = filemanager_core::search::legacy_preview(path,&bytes) { return Some(text); }
     if bytes.contains(&0) { return None; }
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let odd = text.chars().filter(|c| *c == '\u{FFFD}' || (c.is_control() && !c.is_whitespace())).count();

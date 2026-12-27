@@ -298,6 +298,24 @@ pub struct Member {
 /// Folders with more entries are not scanned for versions.
 const SCAN_LIMIT: usize = 20_000;
 
+/// Reuse the panel snapshot instead of walking a share on every selection.
+pub fn listed_family(path: &Path, listing: &crate::browser::Listing) -> Vec<Member> {
+    if listing.truncated || listing.entries.len() > SCAN_LIMIT { return Vec::new(); }
+    let Some(name) = path.file_name() else { return Vec::new() };
+    let key = parse(&name.to_string_lossy()).key();
+    let mut members = Vec::new();
+    for entry in &listing.entries {
+        if entry.is_directory || entry.is_symlink { continue; }
+        let version = parse(&entry.name);
+        if version.key() == key {
+            members.push(Member { path: entry.path.clone(), version, modified: entry.modified, size: entry.size });
+        }
+    }
+    if members.len() < 2 { return Vec::new(); }
+    members.sort_by(|a,b| b.version.number.cmp(&a.version.number).then_with(|| a.path.cmp(&b.path)));
+    members
+}
+
 /// All versions of the document `path` belongs to that exist in its folder,
 /// newest version first. Empty when the document has a single file.
 pub fn family(path: &Path) -> io::Result<Vec<Member>> {

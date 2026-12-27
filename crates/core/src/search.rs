@@ -79,6 +79,20 @@ pub fn subsequence_score(candidate: &str, needle: &str) -> Option<i32> {
     Some(score - (candidate.chars().count() as i32 / 5))
 }
 
+/// BOM is authoritative. Only guess legacy Cyrillic for known text formats.
+pub fn legacy_preview(path: &Path, bytes: &[u8]) -> Option<String> {
+    let wide = bytes.starts_with(&[255,254]) || bytes.starts_with(&[254,255]);
+    if !wide {
+        if bytes.contains(&0) || bytes.len() < 4 || std::str::from_utf8(bytes).is_ok() { return None; }
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        if !matches!(ext.as_str(),"txt"|"csv"|"log"|"ini"|"md"|"dat"|"xml") { return None; }
+    }
+    let text = crate::find::decode_text(bytes);
+    if text.chars().any(|c| c.is_control() && !c.is_whitespace()) { return None; }
+    if !wide && text.chars().filter(|c| ('А'..='я').contains(c)).count() < 3 { return None; }
+    Some(text)
+}
+
 /// Only bounded text preview is supported. Never loads a multi-GB CAD/PDF.
 pub fn preview(path: &Path, max_bytes: u64) -> io::Result<Preview> {
     let meta = fs::metadata(path)?;
@@ -95,6 +109,12 @@ pub fn preview(path: &Path, max_bytes: u64) -> io::Result<Preview> {
     let file = File::open(path)?;
     let mut bytes = Vec::new();
     file.take(max_bytes.min(16 * 1024)).read_to_end(&mut bytes)?;
+    if bytes.starts_with(&[255,254]) || bytes.starts_with(&[254,255]) {
+        if let Some(mut description) = legacy_preview(path,&bytes) {
+            if meta.len() > bytes.len() as u64 { description.push_str("\n… (показано начало файла)"); }
+            return Ok(Preview { kind:"text", description });
+        }
+    }
     if bytes.contains(&0) {
         return Ok(Preview { kind: "binary", description: format!("Двоичный файл · {} байт", meta.len()) });
     }
@@ -106,6 +126,7 @@ pub fn preview(path: &Path, max_bytes: u64) -> io::Result<Preview> {
             if error.error_len().is_none() { bytes.truncate(error.valid_up_to()); }
         }
     }
+    if let Some(text) = legacy_preview(path,&bytes) { bytes = text.into_bytes(); }
     match String::from_utf8(bytes) {
         Ok(mut text) => {
             if truncated { text.push_str("\n… (показано начало файла)"); }
@@ -118,6 +139,14 @@ pub fn preview(path: &Path, max_bytes: u64) -> io::Result<Preview> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_legacy_text() {
+        let path = Path::new("test.txt");
+        assert_eq!(legacy_preview(path,&[0xd1,0xe2,0xe0,0xe8]).as_deref(),Some("Сваи"));
+        assert_eq!(legacy_preview(path,&[255,254,65,0]).as_deref(),Some("A"));
+        assert_eq!(legacy_preview(path,&[254,255,0,65]).as_deref(),Some("A"));
+        assert_eq!(legacy_preview(path,&[0,1,2,3]),None);
+    }
     #[test]
     fn preview_does_not_misclassify_a_split_utf8_character() {
         let temp=tempfile::tempdir().unwrap();

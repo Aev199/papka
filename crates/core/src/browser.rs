@@ -67,6 +67,7 @@ struct Visit {
     view: Option<NavigationView>,
 }
 
+pub const LISTING_LIMIT: usize = 100_000;
 const HISTORY_LIMIT: usize = 64;
 
 fn push_visit(stack: &mut Vec<Visit>, visit: Visit) {

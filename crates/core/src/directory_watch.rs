@@ -20,7 +20,7 @@ const MAX_PATHS: usize = 1024;
 const MAX_BATCH: usize = 256;
 /// Network folders are re-read this often (or rarer if a read is slow).
 const POLL_INTERVAL: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(5) };
-const POLL_ENTRY_LIMIT: usize = 20_000;
+const POLL_ENTRY_LIMIT: usize = crate::browser::LISTING_LIMIT;
 
 /// Name → (is folder, size, modified) of one polled folder.
 type PollSnapshot = HashMap<OsString, (bool, u64, Option<SystemTime>)>;
@@ -28,10 +28,11 @@ type PollSnapshot = HashMap<OsString, (bool, u64, Option<SystemTime>)>;
 fn poll_snapshot(root: &std::path::Path) -> Option<PollSnapshot> {
     let mut snapshot = HashMap::new();
     for entry in std::fs::read_dir(root).ok()? {
-        let Ok(entry) = entry else { continue };
-        if snapshot.len() == POLL_ENTRY_LIMIT { break; }
+        // Never interpret a partial read as a set of deletions.
+        if snapshot.len() == POLL_ENTRY_LIMIT { return None; }
+        let entry = entry.ok()?;
         // Enumeration data only: nothing on the server is opened per entry.
-        let Ok(meta) = entry.metadata() else { continue };
+        let meta = entry.metadata().ok()?;
         snapshot.insert(entry.file_name(), (meta.is_dir(), meta.len(), meta.modified().ok()));
     }
     Some(snapshot)
@@ -408,6 +409,15 @@ fn poll(state: &State, config: &Configuration, polled: &mut HashMap<PathBuf, Opt
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn network_changes_past_old_cutoff() {
+        assert!(POLL_ENTRY_LIMIT >= 20_001);
+        let before: PollSnapshot = (0..20_001).map(|i| (OsString::from(i.to_string()), (false,0,None))).collect();
+        let mut after = before.clone();
+        after.insert("20000".into(),(false,7,None));
+        assert_eq!(poll_changes(&before,&after),vec![OsString::from("20000")]);
+    }
+
     #[test]
     fn deep_columns_do_not_keep_scheduling_full_rescans_on_render() {
         // The desktop reconfigures on every render. Do not involve the OS:

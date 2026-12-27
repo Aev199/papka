@@ -339,6 +339,7 @@ struct FolderView {
     labels_rev: u64,
     /// The kind of file shown alone.
     kind_filter: Option<filemanager_core::kinds::Kind>,
+    base_order: Arc<Vec<usize>>,
     indices: Arc<Vec<usize>>,
     /// Rows that head or belong to a stack of versions.
     stacks: Arc<HashMap<PathBuf, filemanager_core::versions::Stacked>>,
@@ -936,6 +937,7 @@ impl Explorer {
         let history_journal = self.journal.clone();
         let observe_history = self.watched_root.is_some();
         let selected_path = path.clone();
+        let snapshot = path.parent().and_then(|p| self.dirs.cache.get(p)).cloned();
         let visible = self.inspector.details_visible;
         let show_hidden = self.show_hidden;
         let task = cx.background_spawn(async move {
@@ -957,7 +959,10 @@ impl Explorer {
             let brief = if directory && !filemanager_core::path_utils::is_network_path(&path) {
                 browser::inspector_sample(&path).ok().map(|list| inspector::FolderBrief::from_listing(list, show_hidden))
             } else { None };
-            let versions = if directory { Vec::new() } else {
+            let versions = if directory { Vec::new() }
+            else if let Some(list) = snapshot.filter(|s| !s.truncated) {
+                filemanager_core::versions::listed_family(&path, &list)
+            } else {
                 filemanager_core::versions::family(&path).unwrap_or_default()
             };
             (preview, history, versions, brief)
@@ -2664,7 +2669,10 @@ impl Explorer {
                     if changes.refresh_all {
                         for folder in &visible { this.forget_sizes(folder); }
                     } else {
-                        for path in &changes.paths { this.invalidate_size_path(path); }
+                        let changed: std::collections::HashSet<_> = changes.paths.iter()
+                            .map(|p| filemanager_core::path_utils::normalize_extended_path(p)).collect();
+                        let parents = changed.iter().filter_map(|p| p.parent().map(|parent| parent.to_owned())).collect();
+                        this.sizes.invalidate_batch(&changed, &parents);
                     }
                     // Files another program or person changed light up softly where
                     // they are on screen. A burst (a sync, an unpacked archive) and
@@ -2753,7 +2761,7 @@ impl Explorer {
             // A zip or 7z archive, or a folder in one, reads as a folder.
             match filemanager_core::archive::split(&task_path) {
                 Some((archive, inner)) => filemanager_core::archive::listing(&archive, &inner).map(archives::for_display),
-                None => browser::scan_directory(&task_path, 100_000),
+                None => browser::scan_directory(&task_path, browser::LISTING_LIMIT),
             }
         });
         cx.spawn(async move |weak, cx| {
