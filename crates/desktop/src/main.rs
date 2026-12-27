@@ -1052,6 +1052,7 @@ impl Explorer {
         self.drive_generation += 1;
         let generation = self.drive_generation;
         self.drive_names.clear();
+        self.transfers.rotating.clear();
         self.drive_space.clear();
         for drive in self.drives.clone() {
             let task = cx.background_spawn(async move {
@@ -1059,12 +1060,16 @@ impl Explorer {
                 let space = if network { None } else { places::disk_space(&drive.path) };
                 // Skip empty removable media.
                 let name = if network || space.is_some() { places::drive_name(&drive) } else { None };
-                (drive.path, space, name)
+                let disk = if !network && space.is_some() { places::rotating_disk(&drive.path) } else { None };
+                (drive.path, space, name, disk)
             });
             cx.spawn(async move |weak, cx| {
-                let (path, space, name) = task.await;
+                let (path, space, name, disk) = task.await;
                 let _ = weak.update(cx, |this, cx| {
                     if generation != this.drive_generation { return; }
+                    if let Some(id) = disk && let Some(letter) = path.to_str().and_then(|p|p.as_bytes().first()) {
+                        this.transfers.rotating.insert(letter.to_ascii_lowercase(), id);
+                    }
                     if let Some(space) = space { this.drive_space.insert(path.clone(), space); }
                     if let Some(name) = name { this.drive_names.insert(path, name); }
                     cx.notify();
@@ -1549,7 +1554,7 @@ impl Explorer {
         }
         if !from_queue && self.transfers.must_wait(&transfer) {
             self.transfers.queue.push_back(transfer);
-            self.status=format!("В очереди: {} · ожидание освобождения путей",self.transfers.queue.len());
+            self.status=format!("В очереди: {} · ожидание диска, сети или освобождения путей",self.transfers.queue.len());
             cx.notify();return;
         }
         self.transfers.skipped_note=(!skipped.is_empty()).then(||skipped.clone());

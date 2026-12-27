@@ -34,8 +34,15 @@ pub fn transfer(sources:&[PathBuf],target:&Path,copy:bool,numbered:bool)->Vec<Ac
     // drive mapping between jobs. Source paths may belong to other shares.
     let destination = Access::new(target,true);
     let mut accesses=Vec::with_capacity(sources.len()*2+usize::from(numbered));
+    // Siblings share a parent. Resolve its drive mapping once for this
+    // scheduling pass; never keep it across removable drive changes.
+    let mut parents = std::collections::HashMap::new();
     for source in sources {
-        accesses.push(Access::new(source,!copy));
+        let access = if cfg!(windows) && let (Some(parent),Some(name)) = (source.parent(),source.file_name()) {
+            let base = parents.entry(parent).or_insert_with(|| Access::new(parent,false).path);
+            Access { path:base.join(name.to_string_lossy().to_lowercase()), write:!copy }
+        } else { Access::new(source,!copy) };
+        accesses.push(access);
         let name = source.file_name().unwrap_or_default();
         let path = if cfg!(windows) {
             destination.path.join(name.to_string_lossy().to_lowercase())
@@ -57,6 +64,8 @@ mod tests {
         for (i, item) in input.iter().enumerate() {
             let single = Access::new(&target.join(item.file_name().unwrap()),true);
             assert_eq!(batch[2*i+1].path,single.path);
+            assert_eq!(batch[2*i].path,Access::new(item,false).path);
+            assert!(!batch[2*i].write);
         }
         assert_eq!(batch.last().unwrap().path,Access::new(target,true).path);
     }

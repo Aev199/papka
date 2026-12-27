@@ -226,3 +226,47 @@ mod tests {
         assert!(free <= total);
     }
 }
+
+/// Best-effort scheduling hint only. Called by the background volume probe.
+/// No data access rights requested. Unsupported volumes retain parallelism.
+#[cfg(windows)]
+pub fn rotating_disk(root: &Path) -> Option<u32> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, GetDriveTypeW},
+        System::{IO::DeviceIoControl, Ioctl::*},
+    };
+    use std::ptr::null_mut;
+    let letter = root.to_str()?.as_bytes().first().copied()?;
+    if !letter.is_ascii_alphabetic() { return None; }
+    let volume = [letter as u16,58,92,0];
+    if unsafe { GetDriveTypeW(volume.as_ptr()) } != 3 { return None; }
+    let device = [92u16,92,46,92,letter as u16,58,0];
+    // SAFETY: both buffers are terminated, all IOCTL input/output buffers
+    // remain allocated through synchronous calls. The handle is closed once.
+    unsafe {
+        let handle = CreateFileW(device.as_ptr(),0,FILE_SHARE_READ|FILE_SHARE_WRITE,
+            null_mut(),OPEN_EXISTING,0,null_mut());
+        if handle == INVALID_HANDLE_VALUE { return None; }
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceSeekPenaltyProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters:[0],
+        };
+        let mut penalty: DEVICE_SEEK_PENALTY_DESCRIPTOR = std::mem::zeroed();
+        let mut number: STORAGE_DEVICE_NUMBER = std::mem::zeroed();
+        let mut n = 0;
+        let spinning = DeviceIoControl(handle, IOCTL_STORAGE_QUERY_PROPERTY,
+            std::ptr::addr_of!(query).cast(), std::mem::size_of_val(&query) as u32,
+            std::ptr::addr_of_mut!(penalty).cast(),std::mem::size_of_val(&penalty) as u32,
+            &mut n,null_mut()) != 0 && n >= 9 && (penalty.IncursSeekPenalty as u8) != 0;
+        let found = spinning && DeviceIoControl(handle, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            null_mut(),0,std::ptr::addr_of_mut!(number).cast(),std::mem::size_of_val(&number) as u32,
+            &mut n,null_mut()) != 0 && n as usize >= std::mem::size_of_val(&number);
+        CloseHandle(handle);
+        found.then_some(number.DeviceNumber)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn rotating_disk(_: &Path) -> Option<u32> { None }

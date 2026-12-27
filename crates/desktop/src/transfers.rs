@@ -275,6 +275,7 @@ impl<T> Preparation<T> {
 
 #[derive(Default)]
 pub(crate) struct Transfers {
+    pub(crate) rotating: std::collections::HashMap<u8,u32>,
     pub(crate) checking: Preparation<Transfer>,
     pub(crate) running:Vec<Running>,
     pub(crate) parallel:Option<Arc<filemanager_core::operation_journal::OperationJournal>>,
@@ -303,6 +304,32 @@ pub(crate) struct Transfers {
     pub(crate) pending: Option<ConflictPrompt>,
     /// Transfers blocked on overlapping paths or an exclusive operation.
     pub(crate) queue: VecDeque<Transfer>,
+}
+
+#[derive(Debug,Eq,PartialEq,Hash)]
+enum Resource { Disk(u32), Share(String) }
+
+fn resources(paths:&[filemanager_core::transfer_access::Access], rotating:&std::collections::HashMap<u8,u32>)
+    -> std::collections::HashSet<Resource> {
+    let mut out = std::collections::HashSet::new();
+    for access in paths {
+        let Some(path) = access.path.to_str() else { continue };
+        if let Some(unc) = path.strip_prefix(r"\\") {
+            let mut parts = unc.split(['\\','/']);
+            if let (Some(server),Some(share)) = (parts.next(),parts.next()) {
+                out.insert(Resource::Share(format!("{server}/{share}").to_ascii_lowercase()));
+            }
+        } else if path.as_bytes().get(1) == Some(&b':')
+            && let Some(&id) = rotating.get(&path.as_bytes()[0].to_ascii_lowercase()) {
+            out.insert(Resource::Disk(id));
+        }
+    }
+    out
+}
+
+fn capacity(wanted:&std::collections::HashSet<Resource>, active:&[std::collections::HashSet<Resource>]) -> bool {
+    wanted.iter().all(|r| active.iter().filter(|set|set.contains(r)).count() <
+        match r { Resource::Disk(_) => 1, Resource::Share(_) => 2 })
 }
 
 impl Transfers {
@@ -339,21 +366,43 @@ impl Transfers {
             || self.pending.as_ref().is_some_and(|prompt| conflicts(&accesses, &prompt.transfer.accesses()))
     }
 
-    fn can_run(&self,transfer:&Transfer)->bool {
+    fn ready(&self) -> bool {
         !self.busy && !self.checking.is_some() && (!self.copying || !self.running.is_empty()) && self.pending.is_none()
-            && !self.running.iter().any(|job|filemanager_core::transfer_access::conflicts(&job.accesses,&transfer.accesses()))
+    }
+
+    fn can_run(&self, paths: &[filemanager_core::transfer_access::Access]) -> bool {
+        if self.running.iter().any(|job|filemanager_core::transfer_access::conflicts(&job.accesses,paths)) {
+            return false;
+        }
+        let wanted = resources(paths,&self.rotating);
+        if wanted.is_empty() { return true; }
+        let active: Vec<_> = self.running.iter()
+            .map(|job|resources(&job.accesses,&self.rotating)).collect();
+        capacity(&wanted,&active)
     }
 
     pub(crate) fn must_wait(&self,transfer:&Transfer)->bool {
-        !self.can_run(transfer) || self.queue.iter().any(|old|
-            filemanager_core::transfer_access::conflicts(&old.accesses(),&transfer.accesses()))
+        if !self.ready() { return true; }
+        if self.running.is_empty() && self.queue.is_empty() { return false; }
+        let paths = transfer.accesses();
+        !self.can_run(&paths) || self.queue.iter().any(|old|
+            filemanager_core::transfer_access::conflicts(&old.accesses(),&paths))
     }
 
-    /// Independent jobs bypass a blocked queue head; overlapping jobs keep FIFO.
+    /// Cache normalization for one scheduling pass only. A mapped drive
+    /// may point elsewhere on the next pass.
     pub(crate) fn next(&mut self) -> Option<Transfer> {
-        let index=self.queue.iter().enumerate().position(|(index,transfer)|self.can_run(transfer)
-            && !self.queue.iter().take(index).any(|old|filemanager_core::transfer_access::conflicts(&old.accesses(),&transfer.accesses())))?;
-        self.queue.remove(index)
+        if !self.ready() { return None; }
+        let mut earlier: Vec<Vec<filemanager_core::transfer_access::Access>> = Vec::new();
+        for (index,transfer) in self.queue.iter().enumerate() {
+            let paths = transfer.accesses();
+            if self.can_run(&paths) && !earlier.iter().any(|old|
+                filemanager_core::transfer_access::conflicts(old,&paths)) {
+                return self.queue.remove(index);
+            }
+            earlier.push(paths);
+        }
+        None
     }
 
     pub(crate) fn start_job(&mut self,action:&'static str,zone:&DropZone,target:PathBuf,copy:bool,numbered:bool,skipped:Option<String>,import:Option<Arc<filemanager_core::virtual_clipboard::StagedFiles>>)->u64 {
@@ -752,6 +801,21 @@ mod parallel_tests {
         }
     }
     impl Drop for Temp {fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+    #[test]
+    fn same_spindle_and_share_have_separate_limits() {
+        let disks = std::collections::HashMap::from([(b'd',1),(b'e',1),(b'f',2)]);
+        let paths = |name:&str| resources(&[filemanager_core::transfer_access::Access {
+            path:name.into(),write:false
+        }],&disks);
+        let busy = [paths(r"D:\a"),paths(r"\\NAS\plans\a"),paths(r"\\nas\plans\b")];
+        assert!(!capacity(&paths(r"E:\b"),&busy));
+        assert!(capacity(&paths(r"F:\b"),&busy));
+        assert!(capacity(&paths(r"C:\unknown"),&busy));
+        assert!(!capacity(&paths(r"\\nas\plans\c"),&busy));
+        assert!(capacity(&paths(r"\\nas\other\c"),&busy));
+        assert!(capacity(&paths(r"\\nas\plans\c"),&busy[..2]));
+    }
+
     #[test]
     fn independent_jobs_start_by_default_and_completion_preserves_other_control() {
         let temp=Temp::new();let mut state=Transfers::default();
