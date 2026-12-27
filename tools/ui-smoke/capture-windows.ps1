@@ -107,6 +107,23 @@ function Find-FilterResetY($frame, [int]$centerX) {
     }
     return [int](($edges[0] + $edges[1] + 1) / 2)
 }
+# The top inset varies by theme. Reject isolated blue pixels and icons.
+function Find-TabIndicator($strip, [int]$left, [int]$right) {
+    foreach ($y in 32..36) {
+        $run = 0
+        for ($x = $left; $x -le $right; $x++) {
+            $pixel = $strip.GetPixel($x,$y)
+            if ($pixel.B -gt 200 -and $pixel.B -gt $pixel.R + 70) {
+                $run++
+            } else {
+                if ($run -ge 72) { return @{ Start = ($x - $run); End = ($x - 1) } }
+                $run = 0
+            }
+        }
+        if ($run -ge 72) { return @{ Start = ($right - $run + 1); End = $right } }
+    }
+    throw 'Active tab indicator missing or clipped'
+}
 function Assert-TabCloseFrame($held, $away, [int]$closeX) {
     # The surviving RD tab may display its OWN tooltip or no tooltip at
     # all. At 96 DPI the RD path (~500 px) fits to the right of the mouse;
@@ -927,11 +944,9 @@ else:
             Save-Frame '34-tab-widths' 1
             $strip = [Drawing.Bitmap]::new((Join-Path $out '34-tab-widths.png'))
             try {
-                $closeX = 0
-                foreach ($x in 230..420) {
-                    $pixel = $strip.GetPixel($x,33)
-                    if ($pixel.B -gt 200 -and $pixel.B -gt $pixel.R + 70) { $closeX = $x - 3 }
-                }
+                $indicator = Find-TabIndicator $strip 230 500
+                if ($indicator.Start -gt 255) { throw 'Focus moved to a later tab' }
+                $closeX = $indicator.End - 3
                 if ($closeX -lt 300) { throw 'First tab did not regain focus' }
             } finally { $strip.Dispose() }
             Point-At $closeX 50
@@ -1349,11 +1364,8 @@ else:
         # Locate the project close button relative to the first tab line.
         $strip = [Drawing.Bitmap]::new((Join-Path $out '44-project-beta.png'))
         try {
-            $projectX = 0
-            foreach ($x in 240..460) {
-                $pixel = $strip.GetPixel($x,33)
-                if ($pixel.B -gt 200 -and $pixel.B -gt $pixel.R + 70) { $projectX = $x - 26; break }
-            }
+            $indicator = Find-TabIndicator $strip 240 610
+            $projectX = $indicator.Start - 26
             if ($projectX -lt 250) { throw 'Project close button not located' }
         } finally { $strip.Dispose() }
         Click-At $projectX 49
