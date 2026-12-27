@@ -1791,7 +1791,7 @@ impl Explorer {
         // the larger destination row. Keep the rhythm as entries come and go.
         div().id(SharedString::from(format!("section-{key}"))).mx_1().px_2().h(px(ui::STATUS_BUTTON_SIZE)).flex_none().flex().items_center().gap_1()
             .rounded_sm().cursor_pointer().group("section")
-            .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM)).font_weight(gpui::FontWeight::SEMIBOLD)
             .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
             // Align turns with place icons and labels with place names.
             // The optional + stays in its own, stable command column.

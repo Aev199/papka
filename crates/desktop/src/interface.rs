@@ -19,9 +19,9 @@ pub(crate) struct Palette {
     /// Ctrl+P: folders to jump to instead of commands.
     pub folders: Option<crate::jump::Folders>,
 }
-/// Check boxes of the settings window, in the order arrows walk them.
-const SETTING_FLAGS: [&str; 11] = [
-    "Светлая тема (вручную)",
+/// Keyboard rows of the settings window, in the order arrows walk them.
+const SETTING_FLAGS: [&str; 10] = [
+    "Тема",
     "Боковая панель",
     "Панель сведений",
     "Показывать скрытые файлы и папки",
@@ -29,12 +29,11 @@ const SETTING_FLAGS: [&str; 11] = [
     "Показывать только последнюю версию файла",
     "Звёздочка избранного у папок",
     "Проверять обновления раз в день",
-    "Тема по настройкам Windows",
     "Записывать историю изменений файлов",
     "Компактные панели",
 ];
-/// The order arrows walk the check boxes in, as they are shown.
-const SETTING_ORDER: [usize; SETTING_FLAGS.len()] = [0, 8, 1, 2, 10, 3, 4, 5, 6, 9, 7];
+/// The order arrows walk the rows in, as they are shown.
+const SETTING_ORDER: [usize; 10] = [0, 1, 2, 9, 3, 4, 5, 6, 8, 7];
 
 fn flag_value(s: &Settings, index: usize) -> bool {
     match index {
@@ -45,16 +44,20 @@ fn flag_value(s: &Settings, index: usize) -> bool {
         4 => s.system_icons,
         5 => s.stack_versions,
         6 => s.favorite_stars,
-        8 => s.system_theme,
-        9 => s.history_recording,
-        10 => s.compact_panels,
+        8 => s.history_recording,
+        9 => s.compact_panels,
         _ => s.update_auto,
     }
 }
 
 fn toggle_flag(s: &mut Settings, index: usize) {
     // Selecting a manual theme intentionally leaves the system mode.
-    if index == 0 { s.system_theme = false; }
+    if index == 0 {
+        if s.system_theme { s.system_theme = false; s.draft.light = false; }
+        else if s.draft.light { s.system_theme = true; }
+        else { s.draft.light = true; }
+        return;
+    }
     let flag = match index {
         0 => &mut s.draft.light,
         1 => &mut s.draft.show_sidebar,
@@ -63,9 +66,8 @@ fn toggle_flag(s: &mut Settings, index: usize) {
         4 => &mut s.system_icons,
         5 => &mut s.stack_versions,
         6 => &mut s.favorite_stars,
-        8 => &mut s.system_theme,
-        9 => &mut s.history_recording,
-        10 => &mut s.compact_panels,
+        8 => &mut s.history_recording,
+        9 => &mut s.compact_panels,
         _ => &mut s.update_auto,
     };
     *flag = !*flag;
@@ -715,7 +717,34 @@ impl Explorer {
             let mut body = div().flex().flex_col().gap_3().text_size(px(ui::BODY_TEXT));
 
             // Appearance, with the accent colours chosen separately for each theme.
-            let mut look = section("ОФОРМЛЕНИЕ").child(check(0, cx)).child(check(8, cx)).child(check(1, cx)).child(check(2, cx)).child(check(10, cx));
+            let choices = |id: &'static str, label: &'static str, names: &[&'static str], chosen: usize, pick: fn(&mut Settings, usize), cx: &mut Context<Self>| {
+                div().h(px(ui::SETTINGS_ROW_HEIGHT)).px_2().flex().items_center().gap_1()
+                    .child(div().flex_1().child(label))
+                    .children(names.iter().enumerate().map(|(index, name)| {
+                        let on = index == chosen;
+                        crate::view::choice_chip((id, index), *name, on)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(s) = this.settings.as_mut().filter(|s| !s.saving && !s.help_only) { pick(s, index); cx.notify(); }
+                            }))
+                    }))
+            };
+            let theme_index = if settings.system_theme { 0 } else if settings.draft.light { 1 } else { 2 };
+            let bounds = settings.flag_bounds.clone();
+            let scroll = settings.scroll[0].clone();
+            let theme_row = choices("theme-mode", "Тема", &["Системная", "Светлая", "Тёмная"], theme_index,
+                |s, i| {
+                    s.selected = 0;
+                    s.system_theme = i == 0;
+                    if i != 0 { s.draft.light = i == 1; }
+                }, cx).id("theme-preference").relative().rounded(px(ui::CONTROL_RADIUS))
+                .when(settings.selected == 0, |row| row.child(crate::view::focus_mark()))
+                .on_prepaint(move |rect, _, _| {
+                    let origin = scroll.bounds().top() + scroll.offset().y;
+                    bounds[0].set((rect.top() - origin, rect.bottom() - origin));
+                });
+            #[cfg(all(test, target_os = "linux"))]
+            let theme_row = theme_row.when(settings.selected == 0, |row| row.child(crate::layout_smoke::probe("setting-focus")));
+            let mut look = section("ОФОРМЛЕНИЕ").child(theme_row).child(check(1, cx)).child(check(2, cx)).child(check(9, cx));
             for (light, label, chosen) in [(false, "Акцент тёмной темы", settings.accent_dark), (true, "Акцент светлой темы", settings.accent_light)] {
                 let swatches = theme::ACCENT_SCHEMES.iter().enumerate().map(|(index, scheme)| {
                     let colour = if light { scheme.light[0] } else { scheme.dark[0] };
@@ -736,17 +765,6 @@ impl Explorer {
                     .child(div().flex().gap_1p5().children(swatches)));
             }
             // Row density and tile size: a row of choices each.
-            let choices = |id: &'static str, label: &'static str, names: &[&'static str], chosen: usize, pick: fn(&mut Settings, usize), cx: &mut Context<Self>| {
-                div().h(px(ui::SETTINGS_ROW_HEIGHT)).px_2().flex().items_center().gap_1()
-                    .child(div().flex_1().child(label))
-                    .children(names.iter().enumerate().map(|(index, name)| {
-                        let on = index == chosen;
-                        crate::view::choice_chip((id, index), *name, on)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(s) = this.settings.as_mut().filter(|s| !s.saving && !s.help_only) { pick(s, index); cx.notify(); }
-                            }))
-                    }))
-            };
             look = look.child(choices("density", "Плотность строк", &crate::appearance::DENSITIES, settings.density, |s, i| s.density = i, cx));
             look = look.child(choices("animations", "Анимации", &crate::appearance::ANIMATION_CHOICES, settings.animations, |s, i| s.animations = i, cx));
             let folder_swatches = theme::FOLDER_COLORS.iter().enumerate().map(|(index, (name, dark, light))| {
@@ -769,7 +787,7 @@ impl Explorer {
                 let look = look.child(crate::layout_smoke::probe("settings-general-only"));
                 body = body.child(look)
                     .child(section("ФАЙЛЫ").child(check(3, cx)).child(check(4, cx)).child(check(5, cx))
-                        .child(self.version_rules_row(cx)).child(check(6, cx)).child(check(9, cx))
+                        .child(self.version_rules_row(cx)).child(check(6, cx)).child(check(8, cx))
                         .child(div().px_2().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
                             .child("История хранится локально. При отключении новые изменения не записываются, прежние записи сохраняются.")));
 

@@ -5,7 +5,7 @@ pub const PANEL: u32 = 0x131314;
 pub const SURFACE: u32 = 0x161618;
 pub const RAISED: u32 = 0x1F1F22;
 /// Every other row of the details list, as in Atlas.
-pub const STRIPE: u32 = 0x1A1A1C;
+pub const STRIPE: u32 = 0x18181A;
 pub const BORDER: u32 = 0x252528;
 pub const BORDER_STRONG: u32 = 0x333337;
 pub const HOVER: u32 = 0x252529;
@@ -143,8 +143,8 @@ pub fn resolve(light: bool, color: u32) -> u32 {
             PANEL => 0xF3F5F9,
             SURFACE => 0xFFFFFF,
             RAISED => 0xFFFFFF,
-            STRIPE => 0xF5F6F8,
-            BORDER => 0xDDE1E8,
+            STRIPE => 0xF8F9FB,
+            BORDER => 0xE3E6ED,
             BORDER_STRONG => 0xBEC5D1,
             HOVER => 0xE9EDF5,
             PRESSED => 0xDCE3EF,
