@@ -928,7 +928,10 @@ impl Explorer {
             self.inspector.dirty = true;
             self.inspector.loading = false;
         }
-        if !self.inspector.refresh_selection(self.selected.clone()) {return;}
+        if !self.inspector.refresh_selection(self.selected.clone()) {
+            self.refresh_version_list(cx);
+            return;
+        }
         // Thumbnail and metadata use separate bounded worker slots; slow
         // version enumeration should not delay an available preview.
         self.load_selected_thumbnail(cx);
@@ -940,20 +943,19 @@ impl Explorer {
         let history_journal = self.journal.clone();
         let observe_history = self.watched_root.is_some();
         let selected_path = path.clone();
-        let snapshot = path.parent().and_then(|p| self.dirs.cache.get(p)).cloned();
         let visible = self.inspector.details_visible;
         let show_hidden = self.show_hidden;
         let task = cx.background_spawn(async move {
             // Inside an archive there is nothing on disk to read or record.
             if filemanager_core::archive::is_inside(&path) {
-                return (Some(("archive".to_owned(), String::new())), Ok(()), Vec::new(), None);
+                return (Some(("archive".to_owned(), String::new())), Ok(()), None);
             }
             // Expensive network paths and a busy SQLite database may take
             // seconds. Neither can hold up GPUI painting or scrolling.
             let history = if let Some(journal) = history_journal.filter(|_| observe_history) {
                 journal.observe(&path).map(|_| ())
             } else { Ok(()) };
-            if !visible { return (None, history, Vec::new(), None); }
+            if !visible { return (None, history, None); }
             let preview = match search::preview(&path, 4096) {
                 Ok(result) => Some((result.kind.to_owned(), result.description)),
                 Err(error) => Some(("Файл недоступен".into(), format!("{}: {error}", path.display()))),
@@ -962,16 +964,10 @@ impl Explorer {
             let brief = if directory && !filemanager_core::path_utils::is_network_path(&path) {
                 browser::inspector_sample(&path).ok().map(|list| inspector::FolderBrief::from_listing(list, show_hidden))
             } else { None };
-            let versions = if directory { Vec::new() }
-            else if let Some(list) = snapshot.filter(|s| !s.truncated) {
-                filemanager_core::versions::listed_family(&path, &list)
-            } else {
-                filemanager_core::versions::family(&path).unwrap_or_default()
-            };
-            (preview, history, versions, brief)
+            (preview, history, brief)
         });
         cx.spawn(async move |weak, cx| {
-            let (preview, history, versions, brief) = task.await;
+            let (preview, history, brief) = task.await;
             let _ = weak.update(cx, |this, cx| {
                 this.inspector.details_busy = false;
                 if this.inspector.request != request || this.selected.as_ref() != Some(&selected_path) {
@@ -985,7 +981,6 @@ impl Explorer {
                 this.inspector.preview = preview;
                 this.inspector.folder = brief;
                 if show_hidden != this.show_hidden { this.inspector.dirty = true; }
-                this.inspector.versions = versions;
                 this.load_selected_thumbnail(cx);
                 match history {
                     Ok(()) => {},

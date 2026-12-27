@@ -1,5 +1,5 @@
 //! Bounded, non-recursive notifications for the visible directory listings.
-//! Notification callbacks only enqueue; metadata and SQLite run on one worker.
+//! Notification callbacks only enqueue; local notifications and network polling use separate workers.
 use crate::history::Journal;
 use crate::path_utils::normalize_extended_path;
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -25,15 +25,29 @@ const POLL_ENTRY_LIMIT: usize = crate::browser::LISTING_LIMIT;
 /// Name → (is folder, size, modified) of one polled folder.
 type PollSnapshot = HashMap<OsString, (bool, u64, Option<SystemTime>)>;
 
-fn poll_snapshot(root: &std::path::Path) -> Option<PollSnapshot> {
+// Preserve missing entries on a partial read. Only a complete enumeration
+// can establish that a file disappeared. Bound retained metadata as well.
+fn merge_partial(next: &mut PollSnapshot, old: Option<&PollSnapshot>) {
+    if let Some(old) = old {
+        for (name, value) in old {
+            if next.len() >= POLL_ENTRY_LIMIT { break; }
+            if !next.contains_key(name) { next.insert(name.clone(), *value); }
+        }
+    }
+}
+
+fn poll_snapshot(root: &std::path::Path, old: Option<&PollSnapshot>, stop: &AtomicBool) -> Option<PollSnapshot> {
     let mut snapshot = HashMap::new();
-    for entry in std::fs::read_dir(root).ok()? {
-        // Never interpret a partial read as a set of deletions.
-        if snapshot.len() == POLL_ENTRY_LIMIT { return None; }
-        let entry = entry.ok()?;
-        // Enumeration data only: nothing on the server is opened per entry.
-        let meta = entry.metadata().ok()?;
+    let mut partial = false;
+    for (i,entry) in std::fs::read_dir(root).ok()?.enumerate() {
+        if stop.load(Ordering::Acquire) || i == POLL_ENTRY_LIMIT { return None; }
+        let Ok(entry) = entry else { partial = true; continue };
+        let Ok(meta) = entry.metadata() else { partial = true; continue };
         snapshot.insert(entry.file_name(), (meta.is_dir(), meta.len(), meta.modified().ok()));
+    }
+    if partial {
+        if snapshot.is_empty() { return None; }
+        merge_partial(&mut snapshot, old);
     }
     Some(snapshot)
 }
@@ -169,6 +183,63 @@ fn report_error(state: &State, error: String) {
     changes.refresh_all = true;
 }
 
+struct NetworkWorker {
+    local: Arc<State>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl NetworkWorker {
+    fn cancel(&self) {
+        self.local.stop.store(true,Ordering::Release);
+        self.handle.thread().unpark();
+    }
+
+    fn start(shared: Arc<State>, root: PathBuf) -> io::Result<Self> {
+        let local = Arc::new(State::default());
+        let worker = local.clone();
+        let handle = std::thread::Builder::new().name("network-directory-watch".into()).spawn(move || {
+            let mut baseline = HashMap::from([(root.clone(),None)]);
+            loop {
+                if shared.stop.load(Ordering::Acquire) || worker.stop.load(Ordering::Acquire) { break; }
+                let config = crate::guard::lock(&shared.configuration).clone();
+                if !config.directories.contains(&root) { break; }
+                let start = Instant::now();
+                poll(&worker,&config,&mut baseline);
+                if !publish_poll(&shared,&worker,&root) { break; }
+                std::thread::park_timeout(POLL_INTERVAL.max(start.elapsed()*10));
+            }
+        })?;
+        Ok(Self{local,handle})
+    }
+}
+
+impl Drop for NetworkWorker {
+    fn drop(&mut self) { self.cancel(); }
+}
+
+// A retired worker never republishes rows into another folder or session.
+fn publish_poll(shared: &State, worker: &State, root: &PathBuf) -> bool {
+    let offline = crate::guard::lock(&worker.unwatched).contains(root);
+    let update = std::mem::take(&mut *crate::guard::lock(&worker.changes));
+    let config = crate::guard::lock(&shared.configuration);
+    if shared.stop.load(Ordering::Acquire) || worker.stop.load(Ordering::Acquire)
+        || !config.directories.contains(root) { return false; }
+    {
+        let mut unavailable = crate::guard::lock(&shared.unwatched);
+        if offline { unavailable.insert(root.clone()); } else { unavailable.remove(root); }
+    }
+    let mut out = crate::guard::lock(&shared.changes);
+    out.ready.extend(update.ready);
+    out.directories.extend(update.directories);
+    out.history_revision = out.history_revision.wrapping_add(update.history_revision);
+    out.refresh_all |= update.refresh_all;
+    for path in update.paths {
+        if out.paths.len() >= MAX_PATHS { out.refresh_all = true; break; }
+        out.paths.insert(path);
+    }
+    true
+}
+
 fn run(state: Arc<State>) {
     let (sender, receiver) = mpsc::sync_channel(MAX_BATCH);
     let callback_state = state.clone();
@@ -192,17 +263,12 @@ fn run(state: Arc<State>) {
     let mut watched = HashSet::new();
     // Network folders: read periodically, never subscribed to (see
     // `path_utils::is_network_path`).
-    let mut polled: HashMap<PathBuf, Option<PollSnapshot>> = HashMap::new();
-    let mut next_poll = Instant::now();
+    let mut shares = HashSet::new();
+    let mut workers: HashMap<PathBuf, NetworkWorker> = HashMap::new();
     let mut config = Configuration::default();
     loop {
         if state.stop.load(Ordering::Acquire) {
             return;
-        }
-        if !polled.is_empty() && Instant::now() >= next_poll {
-            let started = Instant::now();
-            poll(&state, &config, &mut polled);
-            next_poll = Instant::now() + POLL_INTERVAL.max(started.elapsed() * 10);
         }
         let desired = crate::guard::lock(&state.configuration).clone();
         if desired.generation != config.generation {
@@ -222,7 +288,7 @@ fn run(state: Arc<State>) {
                 }
             }
             watched.retain(|path| roots.contains(path));
-            polled.retain(|path, _| roots.contains(path));
+            shares.clear();
             crate::guard::lock(&state.unwatched).retain(|path| roots.contains(path));
             {
                 let mut changes = crate::guard::lock(&state.changes);
@@ -234,11 +300,7 @@ fn run(state: Arc<State>) {
             }
             for root in roots.difference(&watched).cloned().collect::<Vec<_>>() {
                 if crate::path_utils::is_network_path(&root) {
-                    if !polled.contains_key(&root) {
-                        // The first read becomes the baseline on the next poll.
-                        polled.insert(root.clone(), None);
-                        next_poll = Instant::now();
-                    }
+                    shares.insert(root);
                     continue;
                 }
                 match watcher.watch(&root, RecursiveMode::NonRecursive) {
@@ -256,7 +318,23 @@ fn run(state: Arc<State>) {
                     }
                 }
             }
+            for (root, worker) in &workers {
+                if !shares.contains(root) { worker.cancel(); }
+            }
             config = desired;
+        }
+        workers.retain(|_,worker| !worker.handle.is_finished());
+        for root in &shares {
+            if workers.contains_key(root) { continue; }
+            // Retiring reads still count until Windows releases the call.
+            if workers.len() >= MAX_DIRECTORIES {
+                crate::guard::lock(&state.unwatched).insert(root.clone());
+                continue;
+            }
+            match NetworkWorker::start(state.clone(),root.clone()) {
+                Ok(worker) => { workers.insert(root.clone(),worker); }
+                Err(_) => { crate::guard::lock(&state.unwatched).insert(root.clone()); }
+            }
         }
         if state.overflow.swap(false, Ordering::AcqRel) {
             report_error(
@@ -360,7 +438,7 @@ fn poll(state: &State, config: &Configuration, polled: &mut HashMap<PathBuf, Opt
         }
         // Keep the last baseline through an outage so edits made meanwhile
         // still reach the journal. Invalidate once, not on every failed poll.
-        let Some(snapshot) = poll_snapshot(&root) else {
+        let Some(snapshot) = poll_snapshot(&root, polled[&root].as_ref(), &state.stop) else {
             if crate::guard::lock(&state.unwatched).insert(root.clone()) && polled[&root].is_some() {
                 let mut changes = crate::guard::lock(&state.changes);
                 changes.ready.remove(&root);
@@ -388,6 +466,7 @@ fn poll(state: &State, config: &Configuration, polled: &mut HashMap<PathBuf, Opt
         let paths: Vec<PathBuf> = changed.iter().map(|name| root.join(name)).collect();
         if let Some(journal) = &config.journal {
             for path in &paths {
+                if state.stop.load(Ordering::Acquire) { return; }
                 if !journal.is_database_path(path) && journal.observe(path).unwrap_or(false) {
                     observed += 1;
                 }
@@ -409,6 +488,25 @@ fn poll(state: &State, config: &Configuration, polled: &mut HashMap<PathBuf, Opt
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn partial_read_preserves_unreadable_names_and_reports_real_edits() {
+        let old = PollSnapshot::from([("missing".into(),(false,1,None)),("ok".into(),(false,1,None))]);
+        let mut next = PollSnapshot::from([("ok".into(),(false,2,None))]);
+        merge_partial(&mut next,Some(&old));
+        assert_eq!(poll_changes(&old,&next),vec![OsString::from("ok")]);
+        assert_eq!(next.len(),2);
+    }
+
+    #[test]
+    fn retired_share_cannot_publish() {
+        let shared = State::default();
+        let local = State::default();
+        let path = PathBuf::from("old");
+        crate::guard::lock(&local.changes).directories.insert(path.clone());
+        assert!(!publish_poll(&shared,&local,&path));
+        assert!(crate::guard::lock(&shared.changes).directories.is_empty());
+    }
+
     #[test]
     fn network_changes_past_old_cutoff() {
         assert!(POLL_ENTRY_LIMIT >= 20_001);

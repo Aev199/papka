@@ -532,6 +532,23 @@ mod tests {
     }
 
     #[test]
+    fn listed_versions_follow_sibling_creation_and_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("План.docx");
+        let newer = dir.path().join("План_v_2.docx");
+        let list = || crate::browser::scan_directory(dir.path(),100).unwrap();
+        fs::write(&original,b"a").unwrap();
+        let old = list();
+        fs::write(&newer,b"b").unwrap();
+        assert!(listed_family(&original,&old).is_empty());
+        let members = listed_family(&original,&list());
+        assert_eq!(members.len(),2);
+        assert_eq!(members[0].path,newer);
+        fs::remove_file(&newer).unwrap();
+        assert!(listed_family(&original,&list()).is_empty());
+    }
+
+    #[test]
     fn family_lists_versions_of_one_document_newest_first() {
         let dir = tempfile::tempdir().unwrap();
         for name in ["Отчёт.docx", "Отчёт_v_1_6.docx", "отчёт_V_1_10.docx", "Отчёт_v_1_9.docx",

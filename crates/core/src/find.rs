@@ -230,14 +230,7 @@ pub fn is_text_file(path: &Path) -> bool {
 
 /// Windows-1251, the usual encoding of older Russian text files.
 fn decode_cp1251(bytes: &[u8]) -> String {
-    bytes.iter().map(|&b| match b {
-        0..=0x7f => b as char,
-        0xc0..=0xff => char::from_u32(0x410 + (b as u32 - 0xc0)).unwrap_or('?'),
-        0xa8 => 'Ё',
-        0xb8 => 'ё',
-        0xb9 => '№',
-        _ => ' ',
-    }).collect()
+    encoding_rs::WINDOWS_1251.decode_without_bom_handling(bytes).0.into_owned()
 }
 
 /// UTF-8, UTF-16 (with a byte order mark) or Windows-1251.

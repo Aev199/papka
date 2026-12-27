@@ -3635,6 +3635,9 @@ impl Explorer {
                 .on_click(cx.listener(|this,_,_,cx| {this.versions_expanded=!this.versions_expanded;cx.notify();})));
         let mut body = div().flex_none().flex().flex_col().gap_0p5();
         for (index, member) in self.inspector.versions.iter().enumerate() {
+            let Some(selected) = self.selected.clone() else { break };
+            let tab = self.browser.active_tab().id();
+            let snapshot = self.inspector.version_source.clone();
             let current = self.selected.as_ref() == Some(&member.path);
             let path = member.path.clone();
             body = body.child(
@@ -3647,8 +3650,28 @@ impl Explorer {
                         .child(member.modified.map(format_time).unwrap_or_default()))
                     .child(div().flex_none().text_color(rgb(TEXT_DIM)).child(format_size(member.size)))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.inspector_targets(tab,std::slice::from_ref(&selected)) ||
+                            this.selected.as_ref() != Some(&selected) { return; }
+                        let Some(parent) = path.parent() else { return };
+                        let Some(list) = this.dirs.cache.get(parent) else { return };
+                        if !snapshot.ptr_eq(&std::sync::Arc::downgrade(list)) ||
+                            !crate::keys::entry_at(list,&path).is_some_and(|e| !e.is_directory && !e.is_symlink) { return; }
+                        let side = this.active_side();
+                        if this.stack_versions {
+                            let key = filemanager_core::versions::family_key(&browser::display_name(&path));
+                            if this.open_stacks.insert((parent.to_owned(),key)) { this.stacks_rev += 1; }
+                        }
+                        if !this.folder_view(side,parent).is_some_and(|(list,order)|
+                            crate::keys::position_of(&list,&order,&path).is_some()) {
+                            this.status = "Версия скрыта фильтром или настройками отображения".into();
+                            cx.notify();
+                            return;
+                        }
                         this.selected = Some(path.clone());
+                        this.anchor = Some(path.clone());
+                        this.selected_history_event = None;
                         this.marked.clear();
+                        this.reveal_selected();
                         cx.notify();
                     }))
             );

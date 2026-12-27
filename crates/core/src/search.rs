@@ -89,7 +89,7 @@ pub fn legacy_preview(path: &Path, bytes: &[u8]) -> Option<String> {
     }
     let text = crate::find::decode_text(bytes);
     if text.chars().any(|c| c.is_control() && !c.is_whitespace()) { return None; }
-    if !wide && text.chars().filter(|c| ('А'..='я').contains(c)).count() < 3 { return None; }
+    if !wide && text.chars().filter(|c| ('А'..='я').contains(c) || matches!(*c, 'Ё' | 'ё')).count() < 3 { return None; }
     Some(text)
 }
 
@@ -139,6 +139,17 @@ pub fn preview(path: &Path, max_bytes: u64) -> io::Result<Preview> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn engineering_symbols_survive_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.txt");
+        let expected = "Угол 30° ± 2°, нагрузка 12 кН, «Сваи» — 100 м";
+        let (encoded, _, errors) = encoding_rs::WINDOWS_1251.encode(expected);
+        assert!(!errors);
+        fs::write(&path, encoded.as_ref()).unwrap();
+        assert_eq!(preview(&path,4096).unwrap().description,expected);
+    }
+
     #[test]
     fn preview_legacy_text() {
         let path = Path::new("test.txt");

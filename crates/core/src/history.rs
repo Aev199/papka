@@ -8,7 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 use chrono::{DateTime, Utc};
 
-pub struct Journal { database: PathBuf, recording: Arc<Mutex<bool>> }
+pub struct Journal { database: PathBuf, recording: Arc<Mutex<bool>>,
+    reads: Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
@@ -125,7 +127,7 @@ impl Journal {
     pub fn open_with_recording(database: impl AsRef<Path>, recording: Arc<Mutex<bool>>) -> io::Result<Self> {
         let database = database.as_ref().to_path_buf();
         if let Some(parent) = database.parent() { fs::create_dir_all(parent)?; }
-        let journal = Self { database, recording };
+        let journal = Self { database, recording, reads: Default::default() };
         journal.connect()?.execute_batch("
             CREATE TABLE IF NOT EXISTS observed (
                 path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified_ns INTEGER NOT NULL
@@ -166,20 +168,41 @@ impl Journal {
         Ok(conn)
     }
 
+    // A late metadata read must never overwrite a newer observation of
+    // the same file. Different files do not wait for each other's I/O.
+    fn read_gate(&self, path: &Path) -> Arc<Mutex<()>> {
+        let mut reads = crate::guard::lock(&self.reads);
+        if let Some(gate) = reads.get(path).and_then(std::sync::Weak::upgrade) { return gate; }
+        reads.retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(Mutex::new(()));
+        reads.insert(path.to_owned(), Arc::downgrade(&gate));
+        gate
+    }
+
     /// Called on filesystem events; a repeated notification with unchanged
     /// size and modification time produces no additional history entry.
     pub fn observe(&self, path: &Path) -> io::Result<bool> {
-        let recording = crate::guard::lock(&self.recording);
-        if !*recording { return Ok(false); }
+        if !*crate::guard::lock(&self.recording) { return Ok(false); }
         if ignored(path) || self.is_database_path(path) { return Ok(false); }
+        let gate = self.read_gate(path);
+        let _read = crate::guard::lock(&gate);
+        // Neither a blocked share nor version discovery may hold the
+        // recording gate or a SQLite transaction for unrelated folders.
         let metadata = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return self.mark_missing_inner(path),
-            // A file the user may not read is simply not part of their history.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return self.record_missing(path),
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
             Err(e) => return Err(e),
         };
         if !metadata.is_file() || metadata.file_type().is_symlink() { return Ok(false); }
+        let has_previous = if path.file_name().is_some_and(|name| crate::versions::is_versioned(&name.to_string_lossy())) {
+            let known: bool = self.connect()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM observed WHERE path=?1)",
+                params![path.to_string_lossy().as_ref()], |row| row.get(0)).map_err(sqlite_error)?;
+            !known && crate::versions::previous(path).ok().flatten().is_some()
+        } else { false };
+        let recording = crate::guard::lock(&self.recording);
+        if !*recording { return Ok(false); }
         let size = metadata.len().min(i64::MAX as u64) as i64;
         let modified = clock_ns(metadata.modified().unwrap_or(UNIX_EPOCH));
         let path = path.to_string_lossy().into_owned();
@@ -191,9 +214,7 @@ impl Journal {
         ).optional().map_err(sqlite_error)?;
         if old == Some((size, modified)) { return Ok(false); }
         // `Отчёт_v_1_6.docx` next to `Отчёт_v_1_5.docx`: saved as a new version.
-        let new_version = old.is_none()
-            && Path::new(&path).file_name().is_some_and(|name| crate::versions::is_versioned(&name.to_string_lossy()))
-            && crate::versions::previous(Path::new(&path)).ok().flatten().is_some();
+        let new_version = old.is_none() && has_previous;
         // A file seen for the first time is new only if it was just created;
         // an older file first seen because it changed was modified.
         let just_created = metadata.created().ok()
@@ -238,6 +259,12 @@ impl Journal {
     }
 
     pub fn mark_missing(&self, path: &Path) -> io::Result<bool> {
+        let gate = self.read_gate(path);
+        let _read = crate::guard::lock(&gate);
+        self.record_missing(path)
+    }
+
+    fn record_missing(&self, path: &Path) -> io::Result<bool> {
         let recording = crate::guard::lock(&self.recording);
         if !*recording { return Ok(false); }
         self.mark_missing_inner(path)

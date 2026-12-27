@@ -22,6 +22,8 @@ pub(crate) struct InspectorState {
     pub(crate) include_hidden: bool,
     pub(crate) folder: Option<FolderBrief>,
     /// Other files that are versions of the selected document, newest first.
+    pub(crate) version_source: std::sync::Weak<browser::Listing>,
+    version_busy: bool,
     pub(crate) versions: Vec<filemanager_core::versions::Member>,
 }
 
@@ -85,7 +87,7 @@ impl InspectorState {
         self.selection.clear();
         self.preview=None;self.thumbnail=None;
         self.thumbnail_ready=false;self.thumbnail_failed=false;
-        self.folder=None;self.versions.clear();
+        self.folder=None;self.versions.clear();self.version_source=Default::default();
         self.loading=self.path.is_some();
         true
     }
@@ -316,5 +318,44 @@ impl Explorer {
         self.document_preview.take();
         self.status = "Предпросмотр закрыт".into();
         cx.notify();
+    }
+}
+
+// Track the listing separately: sibling changes must not reload a preview or
+// clear selected text. Retire a stale result even when the path is unchanged.
+impl Explorer {
+    pub(crate) fn refresh_version_list(&mut self, cx: &mut Context<Self>) {
+        if !self.inspector.details_visible || self.inspector.loading { return; }
+        let Some(path) = self.selected.clone() else { return };
+        let Some(list) = path.parent().and_then(|p|self.dirs.cache.get(p)).cloned() else {
+            self.inspector.versions.clear();
+            self.inspector.version_source = Default::default();
+            return;
+        };
+        let source = Arc::downgrade(&list);
+        if source.ptr_eq(&self.inspector.version_source) { return; }
+        self.inspector.versions.clear();
+        if self.inspector.version_busy { return; }
+        self.inspector.version_source = source.clone();
+        if list.truncated || matches!(self.inspector.preview.as_ref().map(|v| v.0.as_str()),
+            None | Some("folder" | "archive" | "Файл недоступен")) { return; }
+        self.inspector.version_busy = true;
+        let request = self.inspector.request;
+        let selected = path.clone();
+        let task = cx.background_spawn(async move {
+            filemanager_core::versions::listed_family(&path,&list)
+        });
+        cx.spawn(async move |weak,cx| {
+            let versions = task.await;
+            let _ = weak.update(cx, |this,cx| {
+                this.inspector.version_busy = false;
+                if this.inspector.request == request && this.selected.as_ref() == Some(&selected)
+                    && selected.parent().and_then(|p| this.dirs.cache.get(p))
+                        .is_some_and(|current| source.ptr_eq(&Arc::downgrade(current))) {
+                    this.inspector.versions = versions;
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 }
