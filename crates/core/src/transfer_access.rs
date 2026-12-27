@@ -30,18 +30,36 @@ fn pairwise(a:&[Access],b:&[Access])->bool {
         &&(a.path.starts_with(&b.path)||b.path.starts_with(&a.path))))
 }
 pub fn transfer(sources:&[PathBuf],target:&Path,copy:bool,numbered:bool)->Vec<Access> {
-    let mut accesses=Vec::new();
+    // Resolve the mapped destination once per batch. Do not retain a
+    // drive mapping between jobs. Source paths may belong to other shares.
+    let destination = Access::new(target,true);
+    let mut accesses=Vec::with_capacity(sources.len()*2+usize::from(numbered));
     for source in sources {
         accesses.push(Access::new(source,!copy));
-        accesses.push(Access::new(&target.join(source.file_name().unwrap_or_default()),true));
+        let name = source.file_name().unwrap_or_default();
+        let path = if cfg!(windows) {
+            destination.path.join(name.to_string_lossy().to_lowercase())
+        } else { destination.path.join(name) };
+        accesses.push(Access {path,write:true});
     }
     // Numbered names are allocated by the executor; reserve their directory.
-    if numbered {accesses.push(Access::new(target,true));}
+    if numbered {accesses.push(destination);}
     accesses
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch_preserves_destination_keys() {
+        let target = Path::new("out");
+        let input = [PathBuf::from("in/Отчёт.DWG"), PathBuf::from("more/B.txt")];
+        let batch = transfer(&input,target,true,true);
+        for (i, item) in input.iter().enumerate() {
+            let single = Access::new(&target.join(item.file_name().unwrap()),true);
+            assert_eq!(batch[2*i+1].path,single.path);
+        }
+        assert_eq!(batch.last().unwrap().path,Access::new(target,true).path);
+    }
     #[test]
     fn indexed_matches_pairwise_with_shared_readers_and_nested_writes() {
         let mut a:Vec<_> = (0..64).map(|i| Access{path:format!("a/{i}").into(),write:false}).collect();

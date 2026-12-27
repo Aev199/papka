@@ -854,7 +854,7 @@ impl Explorer {
                 .when_some(settings.error.clone(), |body, error| body.child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER)).child(error)))
                 .child(div().flex().flex_none().items_center().gap_2()
                     .child(div().flex_1().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
-                        .child(match settings.page { 1 => "Фильтры применяются после сохранения", 2 => "↑ ↓ · PgUp/PgDn · Home/End · Esc закрыть", _ => "↑ ↓ флажки · Пробел переключить · Enter сохранить" }))
+                        .child(match settings.page { 1 => "Фильтры применяются после сохранения", 2 => "↑ ↓ · PgUp/PgDn · Home/End · Esc закрыть", _ => "↑ ↓ выбор · Пробел переключить · Enter сохранить" }))
                     .child(crate::view::text_button("cancel-settings", if settings.help_only { "Закрыть" } else { "Отмена" }, crate::view::ButtonKind::Ghost)
                         .on_click(cx.listener(|this, _, window, cx| { this.dismiss_interface(window, cx); })))
                     .when(!settings.help_only, |bar| bar.child(crate::view::text_button("apply-settings", if settings.saving { "Сохранение…" } else { "Сохранить" },

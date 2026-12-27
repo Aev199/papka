@@ -340,6 +340,9 @@ struct FolderView {
     /// The kind of file shown alone.
     kind_filter: Option<filemanager_core::kinds::Kind>,
     base_order: Arc<Vec<usize>>,
+    /// Before labels, manual order and version folding. An extended query
+    /// can narrow this set even when a previously hidden version now wins.
+    name_matches: Option<Arc<Vec<usize>>>,
     indices: Arc<Vec<usize>>,
     /// Rows that head or belong to a stack of versions.
     stacks: Arc<HashMap<PathBuf, filemanager_core::versions::Stacked>>,

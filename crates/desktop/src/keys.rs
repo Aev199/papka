@@ -188,12 +188,16 @@ impl Explorer {
         let size = |entry: &browser::Entry| if entry.is_directory {
             known.get(&entry.path).copied().flatten().map(|s| s.bytes)
         } else { Some(entry.size) };
-        let base_order = self.folder_views.get(&(group, folder.to_owned()))
-            .filter(|v| Arc::ptr_eq(&v.listing,&listing) && v.spec == spec && v.sizes == sizes)
-            .map(|v| Arc::clone(&v.base_order))
+        let previous = self.folder_views.get(&(group, folder.to_owned()))
+            .filter(|v| Arc::ptr_eq(&v.listing,&listing) && v.spec == spec && v.sizes == sizes);
+        let base_order = previous.map(|v| Arc::clone(&v.base_order))
             .unwrap_or_else(|| Arc::new(filemanager_core::sort::sorted_indices_with(&listing.entries,spec,&size)));
+        let narrower = previous.filter(|v| v.show_hidden == self.show_hidden
+                && filter.to_lowercase().starts_with(&v.filter.to_lowercase()))
+            .and_then(|v| v.name_matches.as_deref());
         let mut indices = filemanager_core::selection::filter_order(
-            &listing.entries, &base_order, self.show_hidden, &filter);
+            &listing.entries, narrower.unwrap_or(&base_order), self.show_hidden, &filter);
+        let name_matches = (!filter.is_empty()).then(|| Arc::new(indices.clone()));
         if let Some(label) = label_filter {
             // Folders stay, so the way to labelled files stays open.
             indices.retain(|&row| listing.entries[row].is_directory || self.label_of(&listing.entries[row].path) == Some(label));
@@ -261,6 +265,7 @@ impl Explorer {
             labels_rev,
             kind_filter,
             base_order,
+            name_matches,
             indices: Arc::clone(&indices),
             stacks: Arc::new(stacks),
         });
