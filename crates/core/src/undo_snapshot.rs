@@ -21,6 +21,9 @@ struct Item {
 pub(crate) struct Snapshot(Vec<Item>);
 
 impl Snapshot {
+    pub(crate) fn root_identity(&self) -> (u64, u64) {
+        self.0[0].identity
+    }
     /// Compare the file details reviewed by the user with the very same
     /// snapshot that will guard execution. No second filesystem pass.
     pub(crate) fn matches_file(&self, size: u64, modified: Option<SystemTime>) -> bool {

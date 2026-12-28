@@ -246,6 +246,15 @@ with sqlite3.connect(db, uri=True) as conn:
             $hr = [PapkaWindow]::DwmGetWindowAttribute($window,38,[ref]$backdrop,4)
             Write-Host "Glass $style $mode DWM hr=$hr backdrop=$backdrop"
             Save-Window "glass-$style-$mode"
+            [Windows.Forms.Cursor]::Position = [Drawing.Point]::new(360,143)
+            Start-Sleep -Milliseconds 120
+            [PapkaWindow]::mouse_event(8,0,0,0,[UIntPtr]::Zero)
+            [PapkaWindow]::mouse_event(16,0,0,0,[UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 650
+            Save-Window "glass-menu-$style-$mode"
+            Send-Key '{ESC}'
+            [Windows.Forms.Cursor]::Position = [Drawing.Point]::new(900,550)
+            Start-Sleep -Milliseconds 350
         }
         foreach ($style in @('dark','light')) {
             Measure-Glass $style 'on'

@@ -203,7 +203,7 @@ impl Render for FileDragPreview {
 }
 
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ConflictChoice { Skip, KeepBoth, Replace, Cancel }
 
 struct Undo {
@@ -486,6 +486,7 @@ struct Explorer {
     show_sidebar: bool,
     show_inspector: bool,
     folder_views: HashMap<(GroupId, PathBuf), FolderView>,
+    filter_index: Option<(std::sync::Weak<browser::Listing>, filemanager_core::selection::NameIndex)>,
     scroll_handles: HashMap<(GroupId, PathBuf), UniformListScrollHandle>,
     address_editing: Option<GroupId>,
     /// The name filter field is shown in the bottom bar (Ctrl+F or the magnifier).
@@ -601,6 +602,7 @@ struct Explorer {
     cut: cut::CutState,
     paste_preparing: transfers::Preparation<()>,
     stage_preparing: transfers::Preparation<()>,
+    retry_preparing: transfers::Preparation<u64>,
     drop_preparing: Vec<transfers::Preparation<()>>,
     clipboard_notice: u64,
     status: String,
@@ -826,6 +828,7 @@ impl Explorer {
             show_sidebar: prefs.show_sidebar,
             show_inspector: prefs.show_inspector,
             folder_views: HashMap::new(),
+            filter_index: None,
             scroll_handles: HashMap::new(),
             address_editing: None,
             filter_open: false,
@@ -898,6 +901,7 @@ impl Explorer {
             cut: Default::default(),
             paste_preparing: Default::default(),
             stage_preparing: Default::default(),
+            retry_preparing: Default::default(),
             drop_preparing: Vec::new(),
             clipboard_notice: 0,
             status: prefs_error.unwrap_or_else(|| {
@@ -1317,7 +1321,7 @@ impl Explorer {
     }
 
     fn preparation_notice(&self) -> Option<transfers::Notice> {
-        [self.paste_preparing.notice(), self.stage_preparing.notice(), self.transfers.checking.notice()]
+        [self.paste_preparing.notice(), self.stage_preparing.notice(), self.retry_preparing.notice(), self.transfers.checking.notice()]
             .into_iter().flatten().chain(self.drop_preparing.iter().filter_map(|p|p.notice()))
             .max_by_key(|n|n.order)
     }
@@ -1329,6 +1333,8 @@ impl Explorer {
             self.status = "Вставка отменена".into();
         } else if self.stage_preparing.finish(ticket).is_some() {
             self.status = "Добавление отменено".into();
+        } else if self.retry_preparing.finish(ticket).is_some() {
+            self.status = "Повтор отменён. Ошибки сохранены в отчёте".into();
         } else if let Some(i) = self.drop_preparing.iter().position(|p|p.ticket().is_some_and(|t|t.ptr_eq(ticket))) {
             self.drop_preparing.swap_remove(i);
             self.status = "Перетаскивание отменено".into();
@@ -1708,15 +1714,23 @@ impl Explorer {
                 self.return_to_staging(&transfer);
                 self.status = "Отменено, файлы не изменены".into();
             }
+            ConflictChoice::Skip if conflicts.iter().any(|c| c.source_size.is_none() && c.existing_size.is_none()) => {
+                // A matching directory is a container. Only skip occupied leaves.
+                transfer.reviewed = conflicts;
+                if transfer.copy { self.run_copy(transfer, true, cx); }
+                else { self.run_move(transfer, true, cx); }
+            }
             ConflictChoice::Skip => {
                 let selected: std::collections::HashSet<_> = transfer.zone.items().iter().collect();
                 let conflicts: Vec<PathBuf> = conflicts.into_iter().map(|c| c.source)
                     .filter(|path| selected.contains(path)).collect();
-                transfer.zone.remove(&conflicts);
                 if transfer.restore_failed {
-                    for path in &conflicts {
-                        let _ = self.zone.add(path);
-                    }
+                    let mut skipped = transfer.zone.clone();
+                    transfer.zone.remove(&conflicts);
+                    skipped.remove(transfer.zone.items());
+                    self.zone.restore(skipped);
+                } else {
+                    transfer.zone.remove(&conflicts);
                 }
                 if transfer.zone.items().is_empty() {
                     self.transfers.skipped_note = None;
@@ -1758,8 +1772,8 @@ impl Explorer {
     }
 
     fn execute_transfer(&mut self, transfer: Transfer, cx: &mut Context<Self>) {
-        if transfer.copy { self.run_copy(transfer,cx); }
-        else { self.run_move(transfer,cx); }
+        if transfer.copy { self.run_copy(transfer,false,cx); }
+        else { self.run_move(transfer,false,cx); }
     }
 
     fn parallel_transfer_audit(&mut self)->std::io::Result<Arc<filemanager_core::operation_journal::OperationJournal>> {
@@ -1873,9 +1887,9 @@ impl Explorer {
         }
     }
 
-    fn run_copy(&mut self, transfer: Transfer, cx: &mut Context<Self>) {
+    fn run_copy(&mut self, transfer: Transfer, new_only: bool, cx: &mut Context<Self>) {
         let Transfer { mut zone,target,keep_both,reviewed,restore_failed,import,.. } = transfer;
-        let replace = !reviewed.is_empty();
+        let replace = !new_only && !reviewed.is_empty();
         let audit=match self.parallel_transfer_audit() {
             Ok(audit)=>audit,Err(error)=>{
                 if restore_failed { self.zone.restore(zone); }
@@ -1889,27 +1903,32 @@ impl Explorer {
         self.status="Копирование…".into();
         self.start_job_progress(id,cx);
         let task = cx.background_spawn(async move {
-            let results = if replace {
+            let (results, skipped_count) = if new_only {
+                zone.transfer_new_only_audited(Action::Copy, &target, &control, &audit, &reviewed)
+            } else { (if replace {
                 zone.transfer_with_replacements(Action::Copy, &target, &control, &audit,Some(&reviewed))
             } else if keep_both {
                 zone.copy_to_audited_keep_both(&target, &control, &audit)
             } else {
                 zone.copy_to_audited(&target, &control, &audit)
-            };
+            }, 0) };
             let errors = results.iter().filter(|(_, r)| r.is_err()).count();
             let (failures, cancelled) = transfer_failures(&results, control.is_cancelled(), "Копирование", &target);
             let created: Vec<Receipt> = results.iter()
                 .filter_map(|(_, result)| result.as_ref().ok().filter(|r| !r.merged_directory()).cloned())
                 .collect();
-            (zone, target, created.len(), errors, failures, cancelled, created)
+            (zone, target, skipped_count, created.len(), errors, failures, cancelled, created)
         });
         cx.spawn(async move |weak, cx| {
-            let (zone, target, ok, errors, failures, cancelled, created) = task.await;
+            let (zone, target, skipped_count, ok, errors, failures, cancelled, created) = task.await;
             let _ = weak.update(cx, |this, cx| {
                 // Failed Drop Zone items stay staged; staging done meanwhile is kept.
                 if restore_failed { this.zone.restore(zone.clone()); }
                 let import=this.transfers.import_for(id);
                 let skipped_note=this.transfers.complete_job(id);
+                let skipped_note = if skipped_count > 0 {
+                    Some(format!("Пропущено совпадений: {skipped_count}"))
+                } else { skipped_note };
                 if errors > 0 && !zone.items().is_empty() {
                     this.transfers.retries.push(transfers::Retry { items: zone.items().to_vec(), target: target.clone(), copy: true, keep_both, replace, import:import.clone() });
                 }
@@ -1928,9 +1947,9 @@ impl Explorer {
 
     /// Same-volume rename or verified cross-volume transfer. Each item is prepared again and
     /// journaled before any disk change.
-    fn run_move(&mut self, transfer: Transfer, cx: &mut Context<Self>) {
+    fn run_move(&mut self, transfer: Transfer, new_only: bool, cx: &mut Context<Self>) {
         let Transfer { cut,mut zone,target,keep_both,reviewed,restore_failed,import,.. } = transfer;
-        let replace = !reviewed.is_empty();
+        let replace = !new_only && !reviewed.is_empty();
         let audit=match self.parallel_transfer_audit() {
             Ok(audit)=>audit,Err(error)=>{
                 if restore_failed { self.zone.restore(zone); }
@@ -1944,13 +1963,15 @@ impl Explorer {
         self.start_job_progress(id,cx);
         self.status="Перемещение…".into();
         let task = cx.background_spawn(async move {
-            let results = if replace {
+            let (results, skipped_count) = if new_only {
+                zone.transfer_new_only_audited(Action::Move, &target, &control, &audit, &reviewed)
+            } else { (if replace {
                 zone.transfer_with_replacements(Action::Move, &target, &control, &audit,Some(&reviewed))
             } else if keep_both {
                 zone.move_to_audited_keep_both(&target, &control, &audit)
             } else {
                 zone.move_to_audited(&target, &control, &audit)
-            };
+            }, 0) };
             let moved = results.iter().filter(|(_, result)| result.is_ok()).count();
             let failed = results.len() - moved;
             let (failures, cancelled) = transfer_failures(&results, control.is_cancelled(), "Перемещение", &target);
@@ -1963,14 +1984,17 @@ impl Explorer {
                 .filter_map(|(_, result)| result.as_ref().ok().cloned())
                 .collect();
             let cut_error = cut.filter(|_| moved > 0).and_then(|batch| batch.finish(&sources).err());
-            (zone, target, moved, failed, failures, cancelled, sources, receipts, cut_error)
+            (zone, target, skipped_count, moved, failed, failures, cancelled, sources, receipts, cut_error)
         });
         cx.spawn(async move |weak, cx| {
-            let (zone, target, moved, failed, failures, cancelled, sources, receipts, cut_error) = task.await;
+            let (zone, target, skipped_count, moved, failed, failures, cancelled, sources, receipts, cut_error) = task.await;
             let _ = weak.update(cx, |this, cx| {
                 if restore_failed { this.zone.restore(zone.clone()); }
                 let import=this.transfers.import_for(id);
                 let skipped_note=this.transfers.complete_job(id);
+                let skipped_note = if skipped_count > 0 {
+                    Some(format!("Пропущено совпадений: {skipped_count}"))
+                } else { skipped_note };
                 if failed > 0 && !zone.items().is_empty() {
                     this.transfers.retries.push(transfers::Retry { items: zone.items().to_vec(), target: target.clone(), copy: false, keep_both, replace, import:import.clone() });
                 }
@@ -2449,40 +2473,68 @@ impl Explorer {
     /// Runs the items that failed last time again, through the same safe
     /// copy or move; items that already arrived are not touched.
     pub(crate) fn retry_failed(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.transfers.busy || self.transfers.pending.is_some() { return; }
-        let retries = self.transfers.take_retries(id);
-        if retries.is_empty() { return; }
-        let mut missing = 0;
-        for mut retry in retries {
-            let mut zone = DropZone::default();
-            let mut failures = Vec::new();
-            let action = if retry.copy { "Копирование" } else { "Перемещение" };
-            let route = transfers::failure_route(action,&retry.target);
-            // A share can still be offline on the first retry. Keep the
-            // source, destination and any staged clipboard data until it
-            // actually rejoins a job or the user dismisses the report.
-            retry.items.retain(|path| {
-                let Err(error) = zone.add(path) else { return false };
-                failures.push(transfers::Failure {
-                    route: route.clone(),
-                    path: filemanager_core::path_utils::normalize_extended_path(path),
-                    error: format!("Источник недоступен: {}",messages::localize(&error.to_string())),
-                });
-                true
+        if self.transfers.busy || self.transfers.pending.is_some() || self.retry_preparing.is_some()
+            || self.transfers.report.as_ref().is_none_or(|report| report.id != id)
+            || self.transfers.retries.is_empty() { return; }
+        // Keep the report and its retries intact until preparation succeeds.
+        let retries = self.transfers.retries.clone();
+        self.status = "Проверка источников для повтора · Esc отменить".into();
+        let request = self.retry_preparing.named(id, &self.status);
+        let worker = request.clone();
+        let task = cx.background_spawn(async move {
+            let mut prepared = Vec::new();
+            for mut retry in retries {
+                let mut zone = DropZone::default();
+                let mut failures = Vec::new();
+                let action = if retry.copy { "Копирование" } else { "Перемещение" };
+                let route = transfers::failure_route(action, &retry.target);
+                let mut missing = Vec::new();
+                for path in std::mem::take(&mut retry.items) {
+                    if worker.strong_count() == 0 { return None; }
+                    if let Err(error) = zone.add(&path) {
+                        failures.push(transfers::Failure {
+                            route: route.clone(),
+                            path: filemanager_core::path_utils::normalize_extended_path(&path),
+                            error: format!("Источник недоступен: {}", messages::localize(&error.to_string())),
+                        });
+                        missing.push(path);
+                    }
+                }
+                retry.items = missing;
+                prepared.push((retry, zone, failures));
+            }
+            Some(prepared)
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                let Some(id) = this.retry_preparing.finish(&request) else { return };
+                let Some(prepared) = result else { return };
+                if this.transfers.busy || this.transfers.pending.is_some()
+                    || this.transfers.report.as_ref().is_none_or(|report| report.id != id) {
+                    this.status = "Отчёт изменился. Повторите операцию из текущего отчёта".into();
+                    cx.notify();
+                    return;
+                }
+                let retries = this.transfers.take_retries(id);
+                if retries.is_empty() { cx.notify(); return; }
+                let mut missing = 0;
+                for (retry, zone, failures) in prepared {
+                    if !failures.is_empty() {
+                        missing += failures.len();
+                        this.transfers.finish(format!("Недоступно источников: {}", failures.len()), retry.target.clone(), failures);
+                    }
+                    // Previous permission to replace does not authorize a new replacement.
+                    if !zone.items().is_empty() {
+                        this.request_transfer(Transfer { cut: None, zone, target: retry.target.clone(), copy: retry.copy,
+                            keep_both: retry.keep_both, reviewed: Vec::new(), restore_failed: false, import: retry.import.clone() }, cx);
+                    }
+                    if !retry.items.is_empty() { this.transfers.retries.push(retry); }
+                }
+                if missing > 0 { this.status = format!("Недоступно источников: {missing}. Повторите после подключения."); }
+                cx.notify();
             });
-            if !failures.is_empty() {
-                missing += failures.len();
-                self.transfers.finish(format!("Недоступно источников: {}",failures.len()),retry.target.clone(),failures);
-            }
-            // Keep Both remains safe. Permission to replace belonged to the
-            // previous attempt and a different file may now occupy that name.
-            if !zone.items().is_empty() {
-                self.request_transfer(Transfer { cut: None, zone, target: retry.target.clone(), copy: retry.copy,
-                    keep_both: retry.keep_both, reviewed: Vec::new(), restore_failed: false, import:retry.import.clone() }, cx);
-            }
-            if !retry.items.is_empty() { self.transfers.retries.push(retry); }
-        }
-        if missing > 0 { self.status = format!("Недоступно источников: {missing}. Повторите после подключения."); }
+        }).detach();
         cx.notify();
     }
 
@@ -2873,6 +2925,24 @@ impl Explorer {
                         // A fast refresh can precede the first post-drop render.
                         this.reconcile_file_drag(cx.has_active_drag());
                         this.listing_replaced(&folder);
+                        if this.pane_path(this.active_side()) == folder {
+                            this.filter_index = None;
+                            if let Some(snapshot) = this.dirs.cache.get(&folder).filter(|l| l.entries.len() >= 10_000).cloned() {
+                                let identity = Arc::downgrade(&snapshot);
+                                let task = cx.background_spawn(async move {
+                                    filemanager_core::selection::NameIndex::build(&snapshot.entries)
+                                });
+                                cx.spawn(async move |weak, cx| {
+                                    let Some(index) = task.await else { return };
+                                    let _ = weak.update(cx, |this, _| {
+                                        let current = this.pane_path(this.active_side());
+                                        if this.dirs.cache.get(&current).is_some_and(|l| identity.ptr_eq(&Arc::downgrade(l))) {
+                                            this.filter_index = Some((identity, index));
+                                        }
+                                    });
+                                }).detach();
+                            }
+                        }
                         this.finish_refresh(&folder,cx);
                         cx.notify();
                     }

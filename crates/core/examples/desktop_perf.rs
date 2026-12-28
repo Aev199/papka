@@ -27,6 +27,10 @@ fn main() {
         let query = "97-РАЗ";
         let baseline = || selection::visible_indices(&entries,spec,false,query);
         let cached = || selection::filter_order(&entries,&order,false,query);
+        let index = selection::NameIndex::build(&entries).unwrap();
+        let indexed = || index.filter(&entries, &order, false, query);
+        assert_eq!(cached(), indexed());
+        measure(&format!("indexed_filter_{n}"), || indexed().len());
         let partial = selection::filter_order(&entries,&order,false,"97");
         let narrow = || selection::filter_order(&entries,&partial,false,query);
         assert_eq!(baseline(),cached());

@@ -49,6 +49,53 @@ pub fn filter_order(entries: &[crate::browser::Entry], order: &[usize], show_hid
     }).collect()
 }
 
+/// Compact lowercase names for one immutable listing. Offsets are UTF-8
+/// boundaries, so matching never joins the suffix and prefix of adjacent rows.
+pub struct NameIndex {
+    offsets: Vec<u32>,
+    names: String,
+}
+
+impl NameIndex {
+    pub fn build(entries: &[crate::browser::Entry]) -> Option<Self> {
+        const LIMIT: usize = 8 * 1024 * 1024;
+        if entries.len() > 200_000 { return None; }
+        let mut offsets = Vec::with_capacity(entries.len() + 1);
+        let mut names = String::with_capacity(entries.len() * 24);
+        offsets.push(0);
+        for entry in entries {
+            let folded = entry.name.to_lowercase();
+            if names.len() + folded.len() > LIMIT { return None; }
+            names.push_str(&folded);
+            offsets.push(names.len() as u32);
+        }
+        Some(Self { offsets, names })
+    }
+
+    /// The caller must match the listing snapshot by identity before use.
+    pub fn filter(&self, entries: &[crate::browser::Entry], order: &[usize], show_hidden: bool, query: &str) -> Vec<usize> {
+        let query = query.to_lowercase();
+        order.iter().copied().filter(|&i| {
+            (show_hidden || !entries[i].hidden) &&
+                self.names[self.offsets[i] as usize..self.offsets[i+1] as usize].contains(&query)
+        }).collect()
+    }
+}
+
+#[test]
+fn indexed_filter_matches_full_scan_for_unicode_and_backspace() {
+    let entries: Vec<_> = ["Мост", "Акт", "İstanbul", "Арка", "МОСТ"].into_iter().enumerate()
+        .map(|(i, name)| crate::browser::Entry { name: name.into(), path: name.into(),
+            hidden: i == 4, size: 0, is_directory: false, is_symlink: false, origin: None, modified: None }).collect();
+    let index = NameIndex::build(&entries).unwrap();
+    let order = [3, 1, 4, 2, 0];
+    for query in ["м", "мо", "М", "", "ста", "İ", "так", "тА"] {
+        for hidden in [true,false] {
+            assert_eq!(index.filter(&entries, &order, hidden, query), filter_order(&entries, &order, hidden, query));
+        }
+    }
+}
+
 /// Rows intersecting a vertical marquee, clipped to the list viewport.
 /// Scroll is positive distance from the content top; touching an edge is not intersection.
 pub fn marquee_rows(count: usize, row_height: f32, start_y: f32, end_y: f32, viewport_height: f32, scroll_y: f32) -> std::ops::Range<usize> {

@@ -188,6 +188,7 @@ pub struct Plan {
     replacement: Option<crate::replacement::Guard>,
     new_file_data: Option<Arc<[u8]>>,
     merge_target: Option<crate::browser::EntryOrigin>,
+    merge_ancestors: Vec<(PathBuf, crate::browser::EntryOrigin)>,
 }
 
 /// Best-effort protection against a file being replaced or edited after
@@ -292,7 +293,8 @@ impl OperationQueue {
         };
         while let Some(plan) = self.pending.pop_front() {
             if plan.counts_for_progress() { control.begin_item(&plan); }
-            let result = match journal.queue(&plan) {
+            // Cancellation must not create an intent for work we will not start.
+            let result = match control.check().and_then(|_| journal.queue(&plan)) {
                 Ok(id) => match journal.start(id) {
                     Ok(()) => {
                         let result = control.check()
@@ -540,7 +542,7 @@ impl Plan {
             }
         };
         let stamp = SourceStamp::read(&fs::symlink_metadata(&source)?);
-        Ok(Self { action, source, destination: dest, stamp, replacement: None, new_file_data: None, merge_target: None })
+        Ok(Self { action, source, destination: dest, stamp, replacement: None, new_file_data: None, merge_target: None, merge_ancestors: Vec::new() })
     }
 
     /// Call only after an explicit user click / confirmation; prepare() performs no changes.
@@ -586,6 +588,12 @@ impl Plan {
             return crate::replacement::execute(self, guard, control, checkpoint);
         }
         control.check()?;
+        for (path, origin) in &self.merge_ancestors {
+            let metadata = crate::folder_copy::checked_metadata(path)?;
+            if !metadata.is_dir() || crate::browser::EntryOrigin::read(&metadata) != *origin {
+                return Err(invalid("Папка изменилась во время объединения"));
+            }
+        }
         let meta = fs::symlink_metadata(&self.source)?;
         crate::folder_copy::reject_link(&self.source)?;
         if let Some(target_origin) = &self.merge_target {
@@ -899,6 +907,8 @@ pub struct Pruned {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conflict {
     pub source: PathBuf,
+    pub source_origin: Option<crate::browser::EntryOrigin>,
+    pub existing_origin: Option<crate::browser::EntryOrigin>,
     /// Sizes of files; `None` for folders.
     pub source_size: Option<u64>,
     pub existing_size: Option<u64>,
@@ -916,11 +926,21 @@ impl Conflict {
         let modified = |m: &Option<fs::Metadata>| m.as_ref().and_then(|m| m.modified().ok());
         Self {
             source: source.to_path_buf(),
+            source_origin: source_meta.as_ref().map(crate::browser::EntryOrigin::read),
+            existing_origin: existing_meta.as_ref().map(crate::browser::EntryOrigin::read),
             source_size: size(&source_meta),
             existing_size: size(&existing_meta),
             source_modified: modified(&source_meta),
             existing_modified: modified(&existing_meta),
         }
+    }
+
+    fn matches_review(&self, review: &Self) -> bool {
+        self.source == review.source
+            && self.source_size == review.source_size && self.existing_size == review.existing_size
+            && self.source_modified == review.source_modified && self.existing_modified == review.existing_modified
+            && review.source_origin.is_none_or(|origin| self.source_origin == Some(origin))
+            && review.existing_origin.is_none_or(|origin| self.existing_origin == Some(origin))
     }
 
     /// Whether the incoming item is newer than the one in place; `None`
@@ -1013,6 +1033,64 @@ impl DropZone {
         self.transfer_with_replacements(action,target,control,journal,None)
     }
 
+    /// Copy or move only entries absent from the destination. Existing folder
+    /// pairs are traversed only if their identities were reviewed. Skipped
+    /// entries remain in the source, including their enclosing directories.
+    /// The second result counts skipped entries (an unreviewed tree counts once).
+    pub fn transfer_new_only_audited(&mut self, action: Action, target: &Path,
+        control: &CopyControl, journal: &crate::operation_journal::OperationJournal,
+        reviewed: &[Conflict],
+    ) -> (Vec<(PathBuf, io::Result<Receipt>)>, usize) {
+        let mut results = Vec::new();
+        if !matches!(action, Action::Copy | Action::Move) {
+            return (self.sources.iter().map(|p| (p.clone(), Err(invalid("Only Copy/Move supported")))).collect(), 0);
+        }
+        let approved: std::collections::HashMap<_, _> =
+            reviewed.iter().map(|row| (row.source.as_path(), row)).collect();
+        let mut queue = OperationQueue::default();
+        let mut roots = Vec::new();
+        let mut retained = std::collections::HashSet::new();
+        let mut assigned = std::collections::HashSet::new();
+        let mut skipped = 0;
+        let sources = std::mem::take(&mut self.sources);
+        for source in &sources {
+            let mut plans = Vec::new();
+            let mut root_skipped = 0;
+            let prepared = control.check().and_then(|_| {
+                let leaf = source.file_name().ok_or_else(|| invalid("Missing source name"))?;
+                let destination = target.join(leaf);
+                // Two staged roots with the same name cannot both claim it.
+                if !assigned.insert(crate::path_utils::path_key(&destination)) {
+                    root_skipped += 1;
+                    return Ok(());
+                }
+                plan_new_only(action, source, &destination, &approved, control,
+                    &mut plans, &mut root_skipped, &mut Vec::new(), 0)
+            });
+            match prepared {
+                Ok(()) => {
+                    if root_skipped > 0 {
+                        skipped += root_skipped;
+                        retained.insert(source.clone());
+                    }
+                    let root = Arc::new(source.clone());
+                    for plan in plans { queue.submit(plan); roots.push(root.clone()); }
+                }
+                Err(error) => {
+                    retained.insert(source.clone());
+                    results.push((source.clone(), Err(error)));
+                }
+            }
+        }
+        for ((plan, result), root) in queue.run_all_audited(control, journal).into_iter().zip(roots) {
+            if result.is_err() { retained.insert((*root).clone()); }
+            results.push((plan.source, result));
+        }
+        // Keep the original staged paths for skipped and failed roots.
+        self.sources.extend(sources.into_iter().filter(|source| retained.contains(source)));
+        (results, skipped)
+    }
+
     /// A dialog or folder comparison supplies the exact reviewed versions.
     /// None is reserved for the explicit batch-replace API above.
     pub fn transfer_with_replacements(&mut self, action: Action, target: &Path,
@@ -1028,6 +1106,11 @@ impl DropZone {
         let mut roots = Vec::new();
         let mut names = BatchNames::new(target, &self.sources);
         for source in std::mem::take(&mut self.sources) {
+            if let Err(error) = control.check() {
+                self.sources.push(source.clone());
+                results.push((source, Err(error)));
+                continue;
+            }
             let (destination, numbered) = names.allocate(target, &source, false);
             let mut plans = Vec::new();
             // Approval for the original name never authorizes overwriting
@@ -1210,6 +1293,11 @@ impl DropZone {
         let mut queue = OperationQueue::default();
         let mut names = BatchNames::new(target, &sources);
         for source in &sources {
+            if let Err(error) = control.check() {
+                self.sources.push(source.clone());
+                results.push((source.clone(), Err(error)));
+                continue;
+            }
             let (destination, _) = names.allocate(target, source, keep_both);
             match Plan::prepare(action, source, Some(&destination)) {
                 Ok(plan) => queue.submit(plan),
@@ -1236,30 +1324,91 @@ impl DropZone {
 // cannot take a later source's literal name "a (2).txt".
 struct BatchNames {
     assigned: std::collections::HashSet<PathBuf>,
-    reserved: Vec<PathBuf>,
+    reserved: std::collections::HashSet<PathBuf>,
+    next_number: std::collections::HashMap<PathBuf, usize>,
 }
 
 impl BatchNames {
     fn new(target: &Path, sources: &[PathBuf]) -> Self {
         Self {
             assigned: Default::default(),
-            reserved: sources.iter().map(|p| target.join(p.file_name().unwrap_or_default())).collect(),
+            reserved: sources.iter().map(|p| crate::path_utils::path_key(
+                &target.join(p.file_name().unwrap_or_default()))).collect(),
+            next_number: Default::default(),
         }
     }
 
     fn allocate(&mut self, target: &Path, source: &Path, keep_both: bool) -> (PathBuf, bool) {
         let leaf = Path::new(source.file_name().unwrap_or_default());
         let original = target.join(leaf);
-        let key = if cfg!(windows) {
-            PathBuf::from(leaf.to_string_lossy().to_lowercase())
-        } else { leaf.to_owned() };
-        if self.assigned.insert(key) && (!keep_both || fs::symlink_metadata(&original).is_err()) {
+        let key = crate::path_utils::path_key(&original);
+        if self.assigned.insert(key.clone()) && (!keep_both || fs::symlink_metadata(&original).is_err()) {
             return (original, false);
         }
-        let numbered = free_destination(target, leaf, &self.reserved);
-        self.reserved.push(numbered.clone());
+        let next = self.next_number.entry(key).or_insert(2);
+        let numbered = numbered_destination(target, leaf, &self.reserved, next);
+        self.reserved.insert(crate::path_utils::path_key(&numbered));
         (numbered, true)
     }
+}
+
+fn plan_new_only(action: Action, source: &Path, destination: &Path,
+    approved: &std::collections::HashMap<&Path, &Conflict>, control: &CopyControl,
+    plans: &mut Vec<Plan>, skipped: &mut usize,
+    ancestors: &mut Vec<(PathBuf, crate::browser::EntryOrigin)>, depth: usize) -> io::Result<()> {
+    control.check()?;
+    if depth > 128 || plans.len() >= crate::folder_copy::MAX_ITEMS {
+        return Err(invalid("Слишком большая глубина или число объектов для объединения"));
+    }
+    let incoming = crate::folder_copy::checked_metadata(source)?;
+    let existing = match fs::symlink_metadata(destination) {
+        Ok(_) => crate::folder_copy::checked_metadata(destination)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut plan = Plan::prepare(action, source, Some(destination))?;
+            plan.merge_ancestors = ancestors.clone();
+            plans.push(plan);
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    if !incoming.is_dir() || !existing.is_dir() {
+        *skipped += 1;
+        return Ok(());
+    }
+    let Some(review) = approved.get(source) else {
+        // A new collision was never shown in the dialog.
+        *skipped += 1;
+        return Ok(());
+    };
+    if review.source_origin.is_none() || review.existing_origin.is_none()
+        || !Conflict::from_metadata(source, Some(incoming.clone()), Some(existing.clone())).matches_review(review) {
+        return Err(io::Error::other("Состав папок изменился. Повторите проверку совпадений"));
+    }
+    let source_key = crate::path_utils::canonical(source)?;
+    let destination_key = crate::path_utils::canonical(destination)?;
+    if crate::path_utils::same_path(&source_key, &destination_key)
+        || crate::path_utils::is_inside(&source_key, &destination_key)
+        || crate::path_utils::is_inside(&destination_key, &source_key) {
+        return Err(invalid("Нельзя объединить папку с собой или вложенной папкой"));
+    }
+    let mut marker = Plan::prepare_inner(action, source, Some(destination), true)?;
+    marker.merge_target = Some(crate::browser::EntryOrigin::read(&existing));
+    marker.merge_ancestors = ancestors.clone();
+    let ancestor_count = ancestors.len();
+    ancestors.push((source.to_owned(), crate::browser::EntryOrigin::read(&incoming)));
+    ancestors.push((destination.to_owned(), crate::browser::EntryOrigin::read(&existing)));
+    let before = *skipped;
+    for child in fs::read_dir(source)? {
+        control.check()?;
+        let child = child?;
+        plan_new_only(action, &child.path(), &destination.join(child.file_name()),
+            approved, control, plans, skipped, ancestors, depth + 1)?;
+    }
+    ancestors.truncate(ancestor_count);
+    // Never remove a source directory containing skipped entries. Its
+    // children that were moved successfully may still have their own markers.
+    if *skipped == before { plans.push(marker); }
+    Ok(())
 }
 
 /// Only explicit, reviewed folder pairs may merge. File replacement keeps
@@ -1267,7 +1416,7 @@ impl BatchNames {
 fn plan_merge(action: Action, source: &Path, destination: &Path,
     approved: Option<&std::collections::HashMap<&Path, &Conflict>>,
     control: &CopyControl, plans: &mut Vec<Plan>, depth: usize) -> io::Result<()> {
-    if depth > 0 { control.check()?; }
+    control.check()?;
     if depth > 128 || plans.len() >= crate::folder_copy::MAX_ITEMS {
         return Err(invalid("Слишком большая глубина или число объектов для объединения"));
     }
@@ -1287,7 +1436,7 @@ fn plan_merge(action: Action, source: &Path, destination: &Path,
                 || crate::path_utils::is_inside(destination, source) {
                 return Err(invalid("Нельзя объединить папку с собой или вложенной папкой"));
             }
-            if &Conflict::from_metadata(source,Some(incoming),Some(existing.clone())) != review {
+            if !Conflict::from_metadata(source,Some(incoming),Some(existing.clone())).matches_review(review) {
                 return Err(invalid("Состав папок изменился. Повторите проверку совпадений"));
             }
             let mut marker = Plan::prepare_inner(action,source,Some(destination),true)?;
@@ -1320,17 +1469,21 @@ fn plan_merge(action: Action, source: &Path, destination: &Path,
 /// `target/name`, or the first free "stem (N).ext" for N = 2, 3, …
 /// `reserved` holds names already planned in the same batch.
 pub fn free_destination(target: &Path, name: &Path, reserved: &[PathBuf]) -> PathBuf {
-    let taken = |path: &Path| fs::symlink_metadata(path).is_ok()
-        || reserved.iter().any(|r| crate::path_utils::same_path(r, path));
+    let reserved = reserved.iter().map(|p| crate::path_utils::path_key(p)).collect();
+    numbered_destination(target, name, &reserved, &mut 2)
+}
+
+fn numbered_destination(target: &Path, name: &Path,
+    reserved: &std::collections::HashSet<PathBuf>, next: &mut usize) -> PathBuf {
+    let taken = |path: &Path| reserved.contains(&crate::path_utils::path_key(path))
+        || fs::symlink_metadata(path).is_ok();
     let first = target.join(name);
-    if !taken(&first) {
-        return first;
-    }
+    if *next == 2 && !taken(&first) { return first; }
     let stem = name.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let extension = name.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    (2..).map(|n| {
-        // Leave room for the suffix without splitting a UTF-16 pair.
-        let suffix = format!(" ({n})");
+    loop {
+        let suffix = format!(" ({next})");
+        *next = next.checked_add(1).expect("destination name counter exhausted");
         let mut base = stem.as_str();
         let mut ext = extension.as_str();
         let units = |text: &str| if cfg!(windows) { text.encode_utf16().count() } else { text.len() };
@@ -1341,15 +1494,117 @@ pub fn free_destination(target: &Path, name: &Path, reserved: &[PathBuf]) -> Pat
                 ext = if end <= 1 { "" } else { &ext[..end] };
             } else { break; }
         }
-        target.join(format!("{base}{suffix}{ext}"))
-    })
-        .find(|candidate| !taken(candidate))
-        .expect("an unbounded range always yields a free name")
+        let candidate = target.join(format!("{base}{suffix}{ext}"));
+        if !taken(&candidate) { return candidate; }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_only_merges_without_replacing_or_removing_skipped_entries() {
+        for action in [Action::Copy, Action::Move] {
+            let temp = tempfile::tempdir().unwrap();
+            let source = temp.path().join("folder");
+            let target = temp.path().join("out");
+            fs::create_dir_all(source.join("nested")).unwrap();
+            fs::create_dir_all(target.join("folder/nested")).unwrap();
+            fs::write(source.join("nested/old"), b"incoming").unwrap();
+            fs::write(source.join("nested/new"), b"new").unwrap();
+            fs::write(target.join("folder/nested/old"), b"existing").unwrap();
+            let journal = crate::operation_journal::OperationJournal::open(temp.path().join("audit")).unwrap();
+            let mut zone = DropZone::default();
+            zone.add(&source).unwrap();
+            let reviewed = zone.conflict_details(&target, usize::MAX);
+            let (results, skipped) = zone.transfer_new_only_audited(action, &target, &CopyControl::default(), &journal, &reviewed);
+            assert_eq!(skipped, 1);
+            assert_eq!(results.len(), 1);
+            assert!(results.iter().all(|(_, result)| result.is_ok()), "{results:?}");
+            assert_eq!(fs::read(target.join("folder/nested/old")).unwrap(), b"existing");
+            assert_eq!(fs::read(target.join("folder/nested/new")).unwrap(), b"new");
+            assert_eq!(fs::read(source.join("nested/old")).unwrap(), b"incoming");
+            assert_eq!(source.join("nested/new").exists(), action == Action::Copy);
+            assert_eq!(zone.items().len(), 1);
+        }
+    }
+
+    #[test]
+    fn new_only_never_enters_unreviewed_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("folder");
+        let target = temp.path().join("out");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::create_dir_all(target.join("folder/nested")).unwrap();
+        fs::write(source.join("nested/new"), b"new").unwrap();
+        let journal = crate::operation_journal::OperationJournal::open(temp.path().join("audit")).unwrap();
+        let mut zone = DropZone::default();
+        zone.add(&source).unwrap();
+        let mut reviewed = zone.conflict_details(&target, usize::MAX);
+        reviewed.retain(|row| row.source.file_name() != Some(std::ffi::OsStr::new("nested")));
+        let (results, skipped) = zone.transfer_new_only_audited(Action::Move, &target, &CopyControl::default(), &journal, &reviewed);
+        assert_eq!(skipped, 1);
+        assert!(results.is_empty());
+        assert!(source.join("nested/new").exists());
+        assert!(!target.join("folder/nested/new").exists());
+    }
+
+    #[test]
+    fn new_only_rejects_changed_reviewed_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("folder");
+        let target = temp.path().join("out");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(target.join("folder")).unwrap();
+        fs::write(source.join("new"), b"new").unwrap();
+        let journal = crate::operation_journal::OperationJournal::open(temp.path().join("audit")).unwrap();
+        let mut zone = DropZone::default();
+        zone.add(&source).unwrap();
+        let reviewed = zone.conflict_details(&target, usize::MAX);
+        fs::rename(target.join("folder"), target.join("previous")).unwrap();
+        fs::create_dir(target.join("folder")).unwrap();
+        let (results, _) = zone.transfer_new_only_audited(Action::Copy, &target, &CopyControl::default(), &journal, &reviewed);
+        assert!(results.iter().any(|(_, result)| result.is_err()));
+        assert!(!target.join("folder/new").exists());
+    }
+
+    #[test]
+    fn cancelled_batch_keeps_all_sources_and_does_not_queue_intents() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("out");
+        fs::create_dir(&target).unwrap();
+        let mut zone = DropZone::default();
+        for index in 0..10 {
+            let source = temp.path().join(format!("{index}.txt"));
+            fs::write(&source, b"data").unwrap();
+            zone.add(&source).unwrap();
+        }
+        let originals = zone.items().to_vec();
+        let journal = crate::operation_journal::OperationJournal::open(temp.path().join("audit")).unwrap();
+        let control = CopyControl::default();
+        control.cancel();
+        let results = zone.copy_to_audited(&target, &control, &journal);
+        assert_eq!(results.len(), originals.len());
+        assert!(results.iter().all(|(_, result)| result.as_ref().err().is_some_and(|e| e.kind() == io::ErrorKind::Interrupted)));
+        assert_eq!(zone.items(), originals);
+        assert!(journal.recent(100).unwrap().is_empty());
+    }
+
+    #[test]
+    fn batch_numbering_reserves_literal_names_and_advances_per_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path();
+        let mut sources: Vec<_> = (0..100).map(|n| PathBuf::from(format!("{n}/a.txt"))).collect();
+        sources.push(PathBuf::from("other/a (2).txt"));
+        let mut names = BatchNames::new(target, &sources);
+        for (index, source) in sources.iter().take(100).enumerate() {
+            let (destination, _) = names.allocate(target, source, true);
+            let expected = if index == 0 { "a.txt".to_owned() } else { format!("a ({}).txt", index + 2) };
+            assert_eq!(destination, target.join(expected));
+        }
+        assert_eq!(names.allocate(target, &sources[100], true).0, target.join("a (2).txt"));
+    }
 
     #[test]
     fn prune_leaves_out_nested_items_and_moves_in_place() {
@@ -1551,25 +1806,22 @@ mod tests {
         for index in [1,2,3,5] {
             fs::write(target.join(format!("{index}.txt")),"someone else's edit").unwrap();
         }
-        // Stop before execution: we inspect only the preflight and journal,
-        // never send a file to a real Recycle Bin.
-        let control = CopyControl::default();
-        control.cancel();
-        let results = zone.transfer_with_replacements(Action::Copy,&target,&control,&journal,Some(&reviewed));
-        assert_eq!(results.len(),7);
-        assert_eq!(results.iter().filter(|(_,result)|result.as_ref().err().is_some_and(|error|
-            error.to_string().contains("changed since replace confirmation"))).count(),4);
-        let mut admitted: Vec<_> = journal.recent(10).unwrap().into_iter()
-            .map(|row|row.source.file_name().unwrap().to_string_lossy().into_owned()).collect();
-        admitted.sort();
-        assert_eq!(admitted,["0.txt","6.txt"],"unreviewed replacements reached the executor");
+        // Inspect preflight without performing any replacements.
+        let approved: std::collections::HashMap<_, _> =
+            reviewed.iter().map(|row| (row.source.as_path(), row)).collect();
+        for source in zone.items() {
+            let destination = target.join(source.file_name().unwrap());
+            let mut plans = Vec::new();
+            let result = plan_merge(Action::Copy, source, &destination, Some(&approved),
+                &CopyControl::default(), &mut plans, 0);
+            let name = source.file_name().unwrap().to_string_lossy();
+            assert_eq!(result.is_ok(), name == "0.txt" || name == "6.txt", "{name}");
+        }
+        assert!(journal.recent(10).unwrap().is_empty());
         assert_eq!(zone.items().len(),7);
         assert_eq!(fs::read_to_string(target.join("0.txt")).unwrap(),"old");
         assert!(!target.join("6.txt").exists());
         assert_eq!(fs::read_to_string(target.join("4.txt")).unwrap(),"old");
-        for index in [1,2,3,5] {
-            assert_eq!(fs::read_to_string(target.join(format!("{index}.txt"))).unwrap(),"someone else's edit");
-        }
     }
 
     #[test]

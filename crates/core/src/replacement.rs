@@ -10,6 +10,60 @@ use std::{
     sync::Mutex,
 };
 
+// The checkpoint contains native path units so even non-Unicode names survive
+// a crash without lossy conversion. The journal stores it alongside the phase.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct BackupRecord {
+    units: Vec<u16>,
+    target_units: Vec<u16>,
+    pub(crate) identity: (u64, u64),
+}
+
+impl BackupRecord {
+    pub(crate) fn new(path: &Path, target: &Path, identity: (u64, u64)) -> Self {
+        fn encode(path: &Path) -> Vec<u16> {
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::OsStrExt;
+                path.as_os_str().encode_wide().collect()
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                path.as_os_str().as_bytes().iter().map(|b| *b as u16).collect()
+            }
+            #[cfg(not(any(windows, unix)))]
+            { path.to_string_lossy().encode_utf16().collect() }
+        }
+        Self { units: encode(path), target_units: encode(target), identity }
+    }
+
+    pub(crate) fn path(&self) -> PathBuf {
+        Self::decode(&self.units)
+    }
+
+    pub(crate) fn target(&self) -> PathBuf {
+        Self::decode(&self.target_units)
+    }
+
+    fn decode(units: &[u16]) -> PathBuf {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(units).into()
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(units.iter().map(|u| *u as u8).collect()).into()
+        }
+        #[cfg(not(any(windows, unix)))]
+        { String::from_utf16_lossy(units).into() }
+    }
+}
+
+pub(crate) const BACKUP_CHECKPOINT: &str = "replace_backup_record:";
+
 #[derive(Debug)]
 pub(crate) struct RecoveryError {
     pub(crate) incoming: Option<UndoOutcome>,
@@ -174,11 +228,16 @@ fn replace_in_place(
     } else {
         target.with_file_name(backup_name)
     };
+    let record = BackupRecord::new(&std::path::absolute(&backup)?, &std::path::absolute(target)?,
+        guard.target.root_identity());
+    let encoded = serde_json::to_string(&record).map_err(io::Error::other)?;
+    checkpoint(&format!("{BACKUP_CHECKPOINT}{encoded}"))?;
     checkpoint("replace_setting_old_aside")?;
     control.check()?;
     guard.target.verify(target)?;
     safe_rename(target, &backup)?;
     let incoming = (|| {
+        guard.target.republished(&backup)?;
         checkpoint("replace_incoming")?;
         control.check()?;
         guard.source.verify(&plan.source)?;

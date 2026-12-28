@@ -38,7 +38,8 @@ pub(crate) struct Look {
 pub(crate) struct WindowMaterial {
     applied: Option<(bool, bool, Option<isize>)>,
     wallpaper: Option<Arc<Image>>,
-    wallpaper_loaded: bool,
+    wallpaper_checked: Option<std::time::Instant>,
+    wallpaper_stamp: Option<(std::path::PathBuf, std::time::SystemTime, u64)>,
     wallpaper_loading: bool,
 }
 
@@ -81,6 +82,25 @@ impl WindowMaterial {
         }
     }
 
+    /// Keep the texture behind the scrolling rows, outside their item index space.
+    /// A solid base prevents file names from bleeding through the translucent tint.
+    pub(crate) fn menu_surface(&self, rows: gpui::Stateful<Div>, width: gpui::Pixels) -> Div {
+        let radius = gpui::px(crate::ui_tokens::OVERLAY_RADIUS);
+        let mut surface = div().relative().w(width).rounded(radius).bg(theme::rgb(theme::RAISED));
+        if theme::window_glass() {
+            if let Some(texture) = self.wallpaper.clone() {
+                let amount = if theme::is_light() { 0.19 } else { 0.16 };
+                surface = surface.child(img(texture).absolute().inset_0().size_full()
+                    .rounded(radius).object_fit(ObjectFit::Fill).opacity(amount));
+            } else {
+                // Native Mica may be available without a readable wallpaper.
+                surface = surface.child(div().absolute().inset_0().rounded(radius)
+                    .bg(gpui::rgba((theme::themed(theme::ACCENT) << 8) | 0x12)));
+            }
+        }
+        surface.child(rows)
+    }
+
     /// DWM may return a solid colour even on builds supporting Mica Alt.
     /// Keep the native material underneath a faint, screen-aligned wallpaper.
     pub(crate) fn soft_mica_layer(&self, window: &Window, cx: &App) -> Option<Div> {
@@ -108,31 +128,42 @@ fn is_light(appearance: WindowAppearance) -> bool {
 }
 
 impl Explorer {
-    /// Loads the blurred desktop wallpaper once per window off the UI thread.
+    /// Check on render at most once a minute. No idle timers or UI-thread I/O.
     pub(crate) fn ensure_soft_mica(&mut self, cx: &mut Context<Self>) {
-        if !theme::window_glass()
-            || self.window_material.wallpaper_loaded
-            || self.window_material.wallpaper_loading
-        {
+        let material = &mut self.window_material;
+        if !theme::window_glass() {
+            material.wallpaper_checked = None;
             return;
         }
-        self.window_material.wallpaper_loading = true;
-        let task = cx.background_spawn(async {
-            if filemanager_core::path_utils::TEST_PROFILE
-                && let Some(path) = std::env::var_os("PAPKA_TEST_WALLPAPER") {
-                filemanager_core::wallpaper::load_mica_wallpaper_png_from(std::path::Path::new(&path))
-            } else {
-                filemanager_core::wallpaper::load_mica_wallpaper_png()
-            }
+        if material.wallpaper_loading
+            || material.wallpaper_checked.is_some_and(|at| at.elapsed().as_secs() < 60) {
+            return;
+        }
+        material.wallpaper_checked = Some(std::time::Instant::now());
+        material.wallpaper_loading = true;
+        let previous = material.wallpaper_stamp.clone();
+        let task = cx.background_spawn(async move {
+            let path = filemanager_core::path_utils::TEST_PROFILE
+                .then(|| std::env::var_os("PAPKA_TEST_WALLPAPER").map(std::path::PathBuf::from))
+                .flatten().or_else(filemanager_core::wallpaper::desktop_wallpaper_path);
+            let stamp = path.as_ref().and_then(|path| {
+                let metadata = std::fs::metadata(path).ok()?;
+                Some((path.clone(), metadata.modified().ok()?, metadata.len()))
+            });
+            if stamp.is_some() && stamp == previous { return None; }
+            let png = path.as_deref().and_then(filemanager_core::wallpaper::load_mica_wallpaper_png_from);
+            Some((stamp, png))
         });
         cx.spawn(async move |weak, cx| {
-            let png = task.await;
+            let result = task.await;
             let _ = weak.update(cx, |this, cx| {
-                this.window_material.wallpaper_loading = false;
-                this.window_material.wallpaper_loaded = true;
-                if let Some(bytes) = png {
-                    this.window_material.wallpaper = Some(Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
-                    cx.notify();
+                let material = &mut this.window_material;
+                material.wallpaper_loading = false;
+                if let Some((stamp, png)) = result {
+                    let repaint = png.is_some() || material.wallpaper.is_some();
+                    material.wallpaper_stamp = png.as_ref().and(stamp);
+                    material.wallpaper = png.map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
+                    if repaint { cx.notify(); }
                 }
             });
         }).detach();

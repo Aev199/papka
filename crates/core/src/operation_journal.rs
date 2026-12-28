@@ -36,6 +36,8 @@ pub struct InterruptedAction {
     pub phase: Option<String>,
     pub error: Option<String>,
     pub recovery: Option<String>,
+    pub backup_path: Option<PathBuf>,
+    pub backup_identity: Option<(u64, u64)>,
 }
 
 fn sql_error(error: rusqlite::Error) -> io::Error { io::Error::other(error) }
@@ -89,6 +91,7 @@ impl OperationJournal {
         };
         if !columns.iter().any(|name| name == "phase") { tx.execute_batch("ALTER TABLE operation_jobs ADD COLUMN phase TEXT").map_err(sql_error)?; }
         if !columns.iter().any(|name| name == "recovery") { tx.execute_batch("ALTER TABLE operation_jobs ADD COLUMN recovery TEXT").map_err(sql_error)?; }
+        if !columns.iter().any(|name| name == "backup_info") { tx.execute_batch("ALTER TABLE operation_jobs ADD COLUMN backup_info TEXT").map_err(sql_error)?; }
         tx.commit().map_err(sql_error)?;
         Ok(journal)
     }
@@ -202,6 +205,18 @@ impl OperationJournal {
 
     /// Persist the next phase before its filesystem mutation is allowed.
     pub(crate) fn checkpoint(&self, id: i64, phase: &str) -> io::Result<()> {
+        if let Some(encoded) = phase.strip_prefix(crate::replacement::BACKUP_CHECKPOINT) {
+            // Reject malformed records before allowing any filesystem mutation.
+            let _: crate::replacement::BackupRecord =
+                serde_json::from_str(encoded).map_err(io::Error::other)?;
+            let changed = self.connection()?.execute(
+                "UPDATE operation_jobs SET phase='replace_setting_old_aside',backup_info=?2,updated_ms=?3
+                 WHERE id=?1 AND status='running'",
+                params![id, encoded, clock_ms()],
+            ).map_err(sql_error)?;
+            if changed != 1 { return Err(io::Error::other("Backup location could not be persisted; next filesystem step refused")); }
+            return Ok(());
+        }
         let changed = self.connection()?.execute(
             "UPDATE operation_jobs SET phase=?2,updated_ms=?3 WHERE id=?1 AND status='running'",
             params![id, phase, clock_ms()],
@@ -270,6 +285,41 @@ impl OperationJournal {
         self.records(max, false)
     }
 
+    /// Explicit recovery only. Never replace an occupied destination or move a
+    /// file whose identity differs from the one recorded before publication.
+    pub fn restore_replacement_backup(&self, id: i64) -> io::Result<()> {
+        let _executor_lock = self.lock_executor()?;
+        let conn = self.connection()?;
+        let encoded: String = conn.query_row(
+            "SELECT backup_info FROM operation_jobs
+             WHERE id=?1 AND status IN ('interrupted','failed') AND backup_info IS NOT NULL",
+            params![id], |row| row.get(0),
+        ).map_err(sql_error)?;
+        let record: crate::replacement::BackupRecord =
+            serde_json::from_str(&encoded).map_err(io::Error::other)?;
+        let backup = record.path();
+        let target = record.target();
+        if backup.parent() != target.parent() || backup == target {
+            return Err(io::Error::other("Invalid replacement backup location"));
+        }
+        let snapshot = crate::undo_snapshot::Snapshot::capture(&backup)?;
+        if snapshot.root_identity() != record.identity {
+            return Err(io::Error::other("Replacement backup identity changed; restore refused"));
+        }
+        // Persist intent first. A crash here still leaves both paths visible.
+        conn.execute(
+            "UPDATE operation_jobs SET phase='replace_restoring_backup',updated_ms=?2 WHERE id=?1",
+            params![id, clock_ms()],
+        ).map_err(sql_error)?;
+        snapshot.verify(&backup)?;
+        crate::operations::safe_rename(&backup, &target)?;
+        conn.execute(
+            "UPDATE operation_jobs SET phase='replace_backup_restored',updated_ms=?2 WHERE id=?1",
+            params![id, clock_ms()],
+        ).map_err(sql_error)?;
+        Ok(())
+    }
+
     pub fn recent(&self, max: usize) -> io::Result<Vec<InterruptedAction>> {
         self.records(max, true)
     }
@@ -277,16 +327,21 @@ impl OperationJournal {
     fn records(&self, max: usize, include_finished: bool) -> io::Result<Vec<InterruptedAction>> {
         let conn = self.connection()?;
         let mut stmt = conn.prepare(
-            "SELECT id,action,source,destination,status,phase,error,recovery FROM operation_jobs
+            "SELECT id,action,source,destination,status,phase,error,recovery,backup_info FROM operation_jobs
              WHERE ?2 OR status IN ('queued','running','interrupted') OR (status='failed' AND phase IS NOT NULL)
              ORDER BY id DESC LIMIT ?1"
         ).map_err(sql_error)?;
         let mapped = stmt.query_map(params![max.min(100) as i64, include_finished], |row| {
+            let backup: Option<String> = row.get(8)?;
+            let backup = backup.map(|value| serde_json::from_str::<crate::replacement::BackupRecord>(&value))
+                .transpose().map_err(|error| rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(error)))?;
             Ok(InterruptedAction {
                 id: row.get(0)?, action: row.get(1)?,
                 source: PathBuf::from(row.get::<_, String>(2)?),
                 destination: row.get::<_, Option<String>>(3)?.map(PathBuf::from),
                 status: row.get(4)?, phase: row.get(5)?, error: row.get(6)?, recovery: row.get(7)?,
+                backup_path: backup.as_ref().map(|record| record.path()),
+                backup_identity: backup.map(|record| record.identity),
             })
         }).map_err(sql_error)?;
         mapped.collect::<Result<Vec<_>,_>>().map_err(sql_error)
@@ -307,6 +362,64 @@ impl OperationJournal {
 mod tests {
     use super::*;
     use crate::operations::{Action, Plan};
+    #[test]
+    fn replacement_backup_survives_crash_and_never_overwrites_a_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let target = temp.path().join("target");
+        let backup = temp.path().join(".backup");
+        fs::write(&source, b"incoming").unwrap();
+        fs::write(&target, b"old").unwrap();
+        let plan = Plan::prepare_replace(Action::Copy, &source, &target).unwrap();
+        let db = temp.path().join("jobs.sqlite");
+        let journal = OperationJournal::open(&db).unwrap();
+        let id = journal.queue(&plan).unwrap();
+        journal.start(id).unwrap();
+        let identity = crate::undo_snapshot::Snapshot::capture(&target).unwrap().root_identity();
+        let record = crate::replacement::BackupRecord::new(&backup, &target, identity);
+        journal.checkpoint(id, &format!("{}{}", crate::replacement::BACKUP_CHECKPOINT,
+            serde_json::to_string(&record).unwrap())).unwrap();
+        crate::operations::safe_rename(&target, &backup).unwrap();
+        drop(journal);
+        let reopened = OperationJournal::open(&db).unwrap();
+        reopened.mark_interrupted().unwrap();
+        let entry = &reopened.unresolved(10).unwrap()[0];
+        assert_eq!(entry.backup_path.as_ref(), Some(&backup));
+        assert_eq!(entry.backup_identity, Some(identity));
+        fs::write(&target, b"late writer").unwrap();
+        assert!(reopened.restore_replacement_backup(id).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"late writer");
+        assert_eq!(fs::read(&backup).unwrap(), b"old");
+        fs::remove_file(&target).unwrap();
+        reopened.restore_replacement_backup(id).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn replacement_recovery_refuses_a_different_backup_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let target = temp.path().join("target");
+        let backup = temp.path().join(".backup");
+        fs::write(&source, b"incoming").unwrap();
+        fs::write(&target, b"old").unwrap();
+        let plan = Plan::prepare_replace(Action::Copy, &source, &target).unwrap();
+        let journal = OperationJournal::open(temp.path().join("jobs.sqlite")).unwrap();
+        let id = journal.queue(&plan).unwrap();
+        journal.start(id).unwrap();
+        let identity = crate::undo_snapshot::Snapshot::capture(&target).unwrap().root_identity();
+        let record = crate::replacement::BackupRecord::new(&backup, &target, identity);
+        journal.checkpoint(id, &format!("{}{}", crate::replacement::BACKUP_CHECKPOINT,
+            serde_json::to_string(&record).unwrap())).unwrap();
+        crate::operations::safe_rename(&target, &backup).unwrap();
+        fs::rename(&backup, temp.path().join("original")).unwrap();
+        fs::write(&backup, b"foreign").unwrap();
+        journal.mark_interrupted().unwrap();
+        assert!(journal.restore_replacement_backup(id).is_err());
+        assert_eq!(fs::read(&backup).unwrap(), b"foreign");
+        assert!(!target.exists());
+    }
     #[test]
     fn recent_operations_include_done_and_failed_with_bounded_limit() {
         let temp = tempfile::tempdir().unwrap();

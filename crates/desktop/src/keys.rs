@@ -197,8 +197,13 @@ impl Explorer {
         let narrower = previous.filter(|v| v.show_hidden == self.show_hidden
                 && filter.to_lowercase().starts_with(&v.filter.to_lowercase()))
             .and_then(|v| v.name_matches.as_deref());
-        let mut indices = filemanager_core::selection::filter_order(
-            &listing.entries, narrower.unwrap_or(&base_order), self.show_hidden, &filter);
+        let order = narrower.unwrap_or(&base_order);
+        let mut indices = if let Some((_, index)) = self.filter_index.as_ref()
+            .filter(|(id, _)| !filter.is_empty() && id.ptr_eq(&Arc::downgrade(&listing))) {
+            index.filter(&listing.entries, order, self.show_hidden, &filter)
+        } else {
+            filemanager_core::selection::filter_order(&listing.entries, order, self.show_hidden, &filter)
+        };
         let name_matches = (!filter.is_empty()).then(|| Arc::new(indices.clone()));
         if let Some(label) = label_filter {
             // Folders stay, so the way to labelled files stays open.

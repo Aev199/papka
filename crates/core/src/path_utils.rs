@@ -131,12 +131,13 @@ pub fn remove_permanently(path: &Path) -> std::io::Result<()> {
 /// Whether two paths name the same place: `\\?\` prefixes aside, and
 /// ignoring letter case on Windows, where names are case-insensitive.
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    let (a, b) = (normalize_extended_path(a), normalize_extended_path(b));
-    if cfg!(windows) {
-        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-    } else {
-        a == b
-    }
+    path_key(a) == path_key(b)
+}
+
+/// Lexical key for collections that use the same equality rules as same_path.
+pub(crate) fn path_key(path: &Path) -> PathBuf {
+    let path = normalize_extended_path(path);
+    if cfg!(windows) { PathBuf::from(path.to_string_lossy().to_lowercase()) } else { path }
 }
 
 /// Whether `path` lies somewhere inside `folder` (not `folder` itself),

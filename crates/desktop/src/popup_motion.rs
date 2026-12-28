@@ -45,6 +45,8 @@ pub(crate) struct Bulk {
 }
 #[derive(Clone)]
 pub(crate) struct Conflict {
+    pub focus: Option<crate::ConflictChoice>,
+    pub copy: bool,
     pub scroll: gpui::UniformListScrollHandle,
     pub cursor: Option<usize>,
     pub id: u64,

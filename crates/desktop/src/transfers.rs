@@ -91,6 +91,7 @@ impl Review {
 /// The dialog may be replaced by the next queued job during the same
 /// event. A click from an older frame must never decide the new job.
 pub(crate) struct ConflictPrompt {
+    pub(crate) focus: Option<crate::ConflictChoice>,
     pub(crate) scroll: gpui::UniformListScrollHandle,
     pub(crate) cursor: Option<usize>,
     pub(crate) id: u64,
@@ -359,7 +360,7 @@ impl Transfers {
         self.sequence = self.sequence.wrapping_add(1);
         let Review { conflicts, lines, summary } = review;
         let recycle = filemanager_core::path_utils::has_recycle_bin(&transfer.target);
-        self.pending = Some(ConflictPrompt { scroll: Default::default(), cursor: None, id: self.sequence, transfer, conflicts, lines, recycle, summary });
+        self.pending = Some(ConflictPrompt { focus: None, scroll: Default::default(), cursor: None, id: self.sequence, transfer, conflicts, lines, recycle, summary });
     }
 
     /// Activity that blocks commands requiring exclusive ownership.
@@ -437,7 +438,13 @@ impl Transfers {
         self.copying=!self.running.is_empty();
         self.live=self.running.first().map(|job|job.live.clone());
         self.control=self.running.first().map(|job|job.control.clone());
-        self.fraction=(!self.running.is_empty()).then(||self.running.iter().map(|job|job.fraction).sum::<f64>()/self.running.len() as f64);
+        self.fraction = if self.running.is_empty() || self.running.iter().any(|job| job.live.total_bytes == 0) {
+            None
+        } else {
+            let bytes: u128 = self.running.iter().map(|job| u128::from(job.live.bytes.min(job.live.total_bytes))).sum();
+            let total: u128 = self.running.iter().map(|job| u128::from(job.live.total_bytes)).sum();
+            Some(bytes as f64 / total as f64)
+        };
     }
 
     pub(crate) fn import_for(&self,id:u64)->Option<Arc<filemanager_core::virtual_clipboard::StagedFiles>> {
@@ -601,7 +608,7 @@ mod tests {
 
     fn conflict(source: Option<u64>, existing: Option<u64>) -> Conflict {
         Conflict { source: PathBuf::from("a/x"), source_size: source, existing_size: existing,
-            source_modified: None, existing_modified: None }
+            source_modified: None, existing_modified: None, source_origin: None, existing_origin: None }
     }
 
     #[test]
@@ -857,8 +864,13 @@ mod parallel_tests {
         let second_control=state.running[1].control.clone();
         state.running[0].control.set_paused(true);
         assert!(!second_control.is_paused());assert!(!state.all_paused());
-        state.running[0].fraction=0.4;state.running[1].fraction=0.8;state.refresh_running();
-        assert!((state.fraction.unwrap()-0.6).abs()<0.0001);
+        state.running[0].live.bytes=40;state.running[0].live.total_bytes=100;
+        state.running[1].live.bytes=720;state.running[1].live.total_bytes=900;
+        state.refresh_running();
+        assert!((state.fraction.unwrap()-0.76).abs()<0.0001);
+        state.running[1].live.total_bytes=0;
+        state.refresh_running();
+        assert!(state.fraction.is_none());
         state.running[0].control.cancel();
         state.complete_job(first);
         assert_eq!(state.running.len(),1);assert_eq!(state.running[0].id,second);
@@ -926,9 +938,33 @@ fn review_row(current: Option<usize>, count: usize, key: &str) -> Option<usize> 
     })
 }
 
+/// No default action. The first Tab explicitly focuses the safe choice.
+fn conflict_focus(current: Option<crate::ConflictChoice>, reverse: bool, replace: bool) -> crate::ConflictChoice {
+    use crate::ConflictChoice::*;
+    let choices = [KeepBoth, Cancel, Skip, Replace];
+    let n = if replace { 4 } else { 3 };
+    let Some(index) = choices[..n].iter().position(|item| Some(*item) == current) else { return KeepBoth };
+    choices[(index + if reverse { n - 1 } else { 1 }) % n]
+}
+
+#[test]
+fn safe_conflict_focus_omits_unavailable_replacement() {
+    use crate::ConflictChoice::*;
+    assert_eq!(conflict_focus(None, false, true), KeepBoth);
+    assert_eq!(conflict_focus(None, true, true), KeepBoth);
+    assert_eq!(conflict_focus(Some(KeepBoth), true, false), Skip);
+    assert_eq!(conflict_focus(Some(Skip), false, false), KeepBoth);
+    assert_eq!(conflict_focus(Some(Skip), false, true), Replace);
+}
+
 impl ConflictPrompt {
+    pub(crate) fn tab(&mut self, reverse: bool) {
+        self.focus = Some(conflict_focus(self.focus, reverse, self.summary.action(self.recycle).is_some()));
+    }
+
     pub(crate) fn navigate(&mut self, key: &str) -> bool {
         let Some(index) = review_row(self.cursor, self.lines.len(), key) else { return false };
+        self.focus = None;
         self.cursor = Some(index);
         self.scroll.scroll_to_item(index, gpui::ScrollStrategy::Nearest);
         true

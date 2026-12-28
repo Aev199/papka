@@ -191,6 +191,7 @@ impl Explorer {
             if let (Some((incoming, existing)), Some(source)) = (sides, zone.items().get(index)) {
                 reviewed.push(Conflict {
                     source: source.clone(),
+                    source_origin: None, existing_origin: None,
                     source_size: Some(incoming.size), source_modified: incoming.modified,
                     existing_size: Some(existing.size), existing_modified: existing.modified,
                 });

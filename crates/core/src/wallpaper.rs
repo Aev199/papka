@@ -19,7 +19,7 @@ pub fn load_mica_wallpaper_png() -> Option<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn desktop_wallpaper_path() -> Option<PathBuf> {
+pub fn desktop_wallpaper_path() -> Option<PathBuf> {
     if let Some(appdata) = std::env::var_os("APPDATA") {
         let transcoded = PathBuf::from(appdata)
             .join("Microsoft")
@@ -48,7 +48,7 @@ fn desktop_wallpaper_path() -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn desktop_wallpaper_path() -> Option<PathBuf> {
+pub fn desktop_wallpaper_path() -> Option<PathBuf> {
     None
 }
 

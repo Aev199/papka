@@ -3441,6 +3441,7 @@ impl Explorer {
             for entry in entries {
                 let (title,destination) = crate::messages::operation_labels(entry);
                 let problem = matches!(entry.status.as_str(),"failed"|"interrupted");
+                let recovery_id = entry.id;
                 let row = div().p_2().rounded(px(ui::CONTROL_RADIUS)).bg(rgb(RAISED))
                     .flex().flex_col().flex_none().gap_1().text_size(px(ui::SECONDARY_TEXT))
                     .child(div().font_weight(gpui::FontWeight::SEMIBOLD)
@@ -3452,6 +3453,9 @@ impl Explorer {
                         Some("undo_restoring_source") => Some("Этап: восстановление исходника"),
                         Some("undo_recycling_copy") => Some("Этап: перенос копии в Корзину"),
                         Some("replace_recycling_old") => Some("Этап: прежний файл в Корзину"),
+                        Some("replace_setting_old_aside") => Some("Этап: перенос прежнего файла в резервный путь"),
+                        Some("replace_restoring_backup") => Some("Этап: восстановление резервного файла"),
+                        Some("replace_backup_restored") => Some("Этап: резервный файл восстановлен"),
                         Some("replace_incoming") => Some("Этап: создание нового файла"),
                         Some("replace_verifying_copy") => Some("Этап: проверка новой копии"),
                         Some("undo_replacement_incoming") => Some("Этап: отмена нового действия"),
@@ -3460,6 +3464,25 @@ impl Explorer {
                     }.map(str::to_owned))
                     .children(entry.error.as_ref().filter(|text|entry.recovery.as_ref()!=Some(text)).cloned())
                     .children(entry.recovery.clone())
+                    .children(entry.backup_path.as_ref().filter(|_| problem).map(|path| div().text_color(rgb(TEXT_MUTED))
+                        .child(format!("Резервный путь: {}", path.display()))))
+                    .children((problem && entry.backup_path.is_some() && entry.phase.as_deref() != Some("replace_backup_restored")).then(|| {
+                        text_button(SharedString::from(format!("restore-backup-{recovery_id}")), "Восстановить прежний файл", ButtonKind::Ghost)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let Some(journal) = this.operation_journal.clone() else { return; };
+                                let task = cx.background_spawn(async move { journal.restore_replacement_backup(recovery_id) });
+                                cx.spawn(async move |weak, cx| {
+                                    let result = task.await;
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.status = match result {
+                                            Ok(()) => "Прежний файл восстановлен".into(),
+                                            Err(error) => format!("Не удалось восстановить файл: {error}"),
+                                        };
+                                        cx.notify();
+                                    });
+                                }).detach();
+                            }))
+                    }))
                     .child(div().text_color(rgb(TEXT_MUTED)).child(format!("Откуда: {}",crate::messages::readable_paths(&entry.source.display().to_string()))))
                     .children(destination.map(|text|div().text_color(rgb(TEXT_MUTED)).child(text)));
                 #[cfg(all(test, target_os = "linux"))]
@@ -3999,12 +4022,13 @@ impl Explorer {
             }))
             .when_some(self.kinds.get(self.browser.active).filter(|_| !card).map(|kind| self.kinds.title(kind)), |this, title| this.child(
                 chrome_control("kind-filter-chip").flex_none().h(px(ui::STATUS_BUTTON_SIZE)).flex().items_center()
-                    .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(HOVER)).text_color(rgb(TEXT))
+                    .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(ACCENT_SOFT)).text_color(rgb(TEXT))
                     .when(kind_caption > 0., |chip| chip.child(div().pl_1().max_w(px(kind_caption)).truncate().child(title.clone())))
                     .tooltip(move |window,cx| Tooltip::new(format!("Тип: {} · Показать файлы всех типов", title)).build(window,cx))
                     .child(chrome_control("kind-filter-clear").flex_none().size(px(ui::STATUS_BUTTON_SIZE)).rounded(px(ui::CONTROL_RADIUS)).flex().items_center().justify_center()
                         .cursor_pointer().hover(|style| style.bg(rgb(PRESSED)))
-                        .child(small_icon("fm/x.svg", TEXT_MUTED))
+                        .tooltip(|window,cx| Tooltip::new("Снять фильтр по типу").build(window,cx))
+                        .child(small_icon("fm/x.svg", ACCENT))
                         .on_click(cx.listener(|this, _, _, cx| this.set_kind_filter(None, cx))))))
             .when_some(self.label_filter(self.browser.active).filter(|_| !card), |this, label| this.child(
                 chrome_control("label-filter").flex_none().h(px(ui::STATUS_BUTTON_SIZE)).pl_1().flex().items_center()
@@ -4085,7 +4109,7 @@ impl Explorer {
                 let caption = if paused { "Передача на паузе".to_string() }
                     else if let Some(fraction) = self.transfers.fraction {
                         format!("Передача · {:.0}%", (fraction.clamp(0., 1.) * 100.).floor())
-                    } else { "Подготовка передачи…".to_string() };
+                    } else { format!("Активных передач: {}", self.transfers.running.len()) };
                 row = row.child(chrome_control("transfer-status").flex_none().w(px(layout.transfer)).h(px(ui::STATUS_BUTTON_SIZE))
                     .flex().items_center().justify_center().relative().rounded_sm().cursor_pointer()
                     .text_color(rgb(ACCENT)).hover(|style| style.bg(rgb(HOVER)))
@@ -4548,7 +4572,7 @@ impl Explorer {
             .is_some_and(|current| current.kind == kind);
         let mut panel = div().id(("cascade-menu", serial as usize * 3 + level)).occlude().w(px(width)).max_h(px(height))
             .overflow_y_scroll().track_scroll(&scroll).p_1().flex().flex_col().rounded(px(ui::OVERLAY_RADIUS))
-            .bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG)).shadow(overlay_shadow(false));
+            .border_1().border_color(rgb(BORDER_STRONG));
         let focus=cascade_menu::focus_index(&rows,open.selected,|row|row.2);
         for (index, (glyph, label, enabled)) in rows.into_iter().enumerate() {
             if separator(index) {
@@ -4621,7 +4645,8 @@ impl Explorer {
             }
             panel = panel.child(item);
         }
-        let panel = panel.relative().opacity(alpha * phase.alpha)
+        let panel = self.window_material.menu_surface(panel, px(width)).shadow(overlay_shadow(false))
+            .opacity(alpha * phase.alpha)
             .when(phase.closing, |panel| panel.child(crate::popup_motion::shield()));
         Some(deferred(anchored().position(gpui::point(px(x), px(y))).snap_to_window_with_margin(px(8.)).child(panel))
             .with_priority(if level == 2 { 3 } else { 2 }).into_any_element())
@@ -4705,8 +4730,7 @@ impl Explorer {
         menu.keyboard.begin_render();
         let mut list = div().id(("context-menu", menu.serial as usize)).occlude().w(px(300.).min(max_width)).max_h(max_height)
             .overflow_y_scroll().track_scroll(&menu.keyboard.scroll).p_1().flex().flex_col()
-            .rounded(px(ui::OVERLAY_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG))
-            .shadow(overlay_shadow(false))
+            .rounded(px(ui::OVERLAY_RADIUS)).border_1().border_color(rgb(BORDER_STRONG))
             .on_scroll_wheel(cx.listener(move |this,_,_,cx| {
                 let Some(menu)=this.context_menu.as_mut().filter(|m|m.serial==serial) else { return };
                 if menu.cascade.open.is_some() || menu.cascade.pending.is_some() {
@@ -5308,7 +5332,9 @@ impl Explorer {
 
     fn context_menu_view(&self, menu: &ContextMenu, phase:crate::popup_motion::Phase, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let list = self.context_menu_list(menu, window, cx);
-        let animated=list.relative().opacity(phase.alpha).mt(px(-6.*(1.-phase.alpha)))
+        let width = px(300.).min((window.viewport_size().width - px(ui::POPUP_MARGIN*2.)).max(px(0.)));
+        let animated=self.window_material.menu_surface(list, width).shadow(overlay_shadow(false))
+            .opacity(phase.alpha).mt(px(-6.*(1.-phase.alpha)))
             .when(phase.closing,|list|list.child(crate::popup_motion::shield()));
         let main = deferred(anchored().position(menu.position).snap_to_window_with_margin(px(8.)).child(animated))
             .with_priority(1);
@@ -5419,6 +5445,8 @@ impl Explorer {
         let action = if transfer.copy { "Копирование" } else { "Перемещение" };
         let display_path = filemanager_core::path_utils::normalize_extended_path;
         Some(crate::popup_motion::Conflict {
+            focus: prompt.focus,
+            copy: transfer.copy,
             id: prompt.id,
             title: format!("{action} · совпадений: {}",conflicts.len()),
             target: display_path(&transfer.target).display().to_string(),
@@ -5438,6 +5466,13 @@ impl Explorer {
         let cursor = state.cursor;
         let lines = state.lines.clone();
         let summary = state.summary;
+        let skip = if summary.folders == 0 { "Пропустить" }
+            else if state.copy { "Копировать только новые" } else { "Переместить только новые" };
+        let action_button = |key: &'static str, text: String, kind: ButtonKind, choice: crate::ConflictChoice| {
+            text_button(key, text, kind)
+                .when(state.focus == Some(choice), |btn| btn.border_2()
+                    .border_color(rgb(if choice == crate::ConflictChoice::KeepBoth { SELECTION_TEXT } else { ACCENT })))
+        };
         let warning = summary.incompatible > 0 || summary.newer_at_destination > 0 || (!recycle && summary.files > 0);
         let list = uniform_list(("conflict-lines", id as usize), state.total, move |range,_,_| {
             range.map(|index| {
@@ -5478,13 +5513,17 @@ impl Explorer {
             .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(if warning {DANGER} else {TEXT_MUTED}))
                 .child(summary.hint(recycle)))
             .child(list)
-            .when_some(summary.action(recycle), |dialog, label| dialog.child(
-                text_button("conflict-replace",label,if warning {ButtonKind::Danger} else {ButtonKind::Ghost})
-                    .on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::Replace,cx)))))
-            .child(div().flex().justify_end().gap_2()
-                .child(text_button("conflict-cancel","Отмена",ButtonKind::Ghost).on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::Cancel,cx))))
-                .child(text_button("conflict-skip","Пропустить",ButtonKind::Ghost).on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::Skip,cx))))
-                .child(text_button("conflict-keep","Сохранить оба",ButtonKind::Primary).on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::KeepBoth,cx)))));
+            .when_some(summary.action(recycle), |dialog, label| {
+                let label = if summary.files > 0 { format!("{label} ({})", summary.files) } else { label.to_owned() };
+                dialog.child(div().flex().justify_end().child(
+                    action_button("conflict-replace",label,ButtonKind::Ghost,crate::ConflictChoice::Replace)
+                        .when(warning, |button| button.text_color(rgb(DANGER)))
+                        .on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::Replace,cx)))))
+            })
+            .child(div().flex().flex_wrap().justify_end().gap_2()
+                .child(action_button("conflict-cancel","Отмена".into(),ButtonKind::Ghost,crate::ConflictChoice::Cancel).on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::Cancel,cx))))
+                .child(action_button("conflict-skip",skip.into(),ButtonKind::Ghost,crate::ConflictChoice::Skip).on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::Skip,cx))))
+                .child(action_button("conflict-keep","Сохранить оба".into(),ButtonKind::Primary,crate::ConflictChoice::KeepBoth).on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::KeepBoth,cx)))));
         crate::popup_motion::backdrop("conflict-backdrop").flex().items_center().justify_center()
             .bg(rgba(0x0000008C)).opacity(phase.alpha).child(dialog)
             .when(phase.closing,|view|view.child(crate::popup_motion::shield())).into_any_element()
@@ -5767,7 +5806,13 @@ impl Render for Explorer {
                         this.resolve_transfer(id,crate::ConflictChoice::Cancel,cx);
                     } else if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
                         if let Some(prompt) = this.transfers.pending.as_mut().filter(|p| p.id == id) {
-                            if prompt.navigate(event.keystroke.key.as_str()) { cx.notify(); }
+                            match event.keystroke.key.as_str() {
+                                "tab" if !event.is_held => { prompt.tab(event.keystroke.modifiers.shift); cx.notify(); }
+                                "enter" | "space" if !event.is_held => {
+                                    if let Some(choice) = prompt.focus { this.resolve_transfer(id, choice, cx); }
+                                }
+                                key => { if prompt.navigate(key) { cx.notify(); } }
+                            }
                         }
                     }
                     cx.stop_propagation();
