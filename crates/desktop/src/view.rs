@@ -3440,8 +3440,9 @@ impl Explorer {
             };
             for entry in entries {
                 let (title,destination) = crate::messages::operation_labels(entry);
-                let problem = matches!(entry.status.as_str(),"failed"|"interrupted");
+                let problem = matches!(entry.status.as_str(),"failed"|"interrupted") && entry.phase.as_deref() != Some("replace_backup_restored");
                 let recovery_id = entry.id;
+                let restored_path = entry.destination.clone();
                 let row = div().p_2().rounded(px(ui::CONTROL_RADIUS)).bg(rgb(RAISED))
                     .flex().flex_col().flex_none().gap_1().text_size(px(ui::SECONDARY_TEXT))
                     .child(div().font_weight(gpui::FontWeight::SEMIBOLD)
@@ -3455,6 +3456,7 @@ impl Explorer {
                         Some("replace_recycling_old") => Some("Этап: прежний файл в Корзину"),
                         Some("replace_setting_old_aside") => Some("Этап: перенос прежнего файла в резервный путь"),
                         Some("replace_restoring_backup") => Some("Этап: восстановление резервного файла"),
+                        Some("replace_rolled_back") => Some("Прежний файл возвращён на место"),
                         Some("replace_backup_restored") => Some("Этап: резервный файл восстановлен"),
                         Some("replace_incoming") => Some("Этап: создание нового файла"),
                         Some("replace_verifying_copy") => Some("Этап: проверка новой копии"),
@@ -3470,12 +3472,16 @@ impl Explorer {
                         text_button(SharedString::from(format!("restore-backup-{recovery_id}")), "Восстановить прежний файл", ButtonKind::Ghost)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let Some(journal) = this.operation_journal.clone() else { return; };
+                                let target = restored_path.clone();
                                 let task = cx.background_spawn(async move { journal.restore_replacement_backup(recovery_id) });
                                 cx.spawn(async move |weak, cx| {
                                     let result = task.await;
                                     let _ = weak.update(cx, |this, cx| {
                                         this.status = match result {
-                                            Ok(()) => "Прежний файл восстановлен".into(),
+                                            Ok(()) => {
+                                                if let Some(path) = target.as_deref() { this.refresh_parent_of(path, cx); }
+                                                "Прежний файл восстановлен".into()
+                                            },
                                             Err(error) => format!("Не удалось восстановить файл: {error}"),
                                         };
                                         cx.notify();

@@ -261,8 +261,11 @@ fn replace_in_place(
             // the final name. Never unlink it, even when the user cancels.
             let restore = guard.target.republished(&backup).and_then(|_| safe_rename(&backup, target));
             match restore {
-                Ok(()) => Err(io::Error::new(error.kind(),
-                    format!("Замена не выполнена (прежний файл на месте): {error}"))),
+                Ok(()) => {
+                    let _ = checkpoint("replace_rolled_back");
+                    Err(io::Error::new(error.kind(),
+                        format!("Замена не выполнена (прежний файл на месте): {error}")))
+                }
                 Err(reason) => Err(io::Error::other(format!(
                     "Не удалось вернуть прежний файл. Проверьте {} и {}. Причина: {reason}. Замена прервана: {error}",
                     backup.display(), target.display()
@@ -346,6 +349,44 @@ impl UndoState {
 mod tests {
     use crate::operations::{Action, CopyControl, OperationQueue, Plan};
     use std::{fs, io};
+
+    #[test]
+    fn lost_worker_after_rename_can_restore_long_unicode_name() {
+        use crate::operation_journal::OperationJournal;
+        // Run the real in-place path in a child. Immediate process exit bypasses
+        // rollback and destructors, just like losing a worker during replacement.
+        const CHILD: &str = "PAPKA_TEST_REPLACEMENT_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = std::path::PathBuf::from(root);
+            let target = root.join(format!("{}.dwg", "План".repeat(32)));
+            let source = root.join("new.dwg");
+            fs::write(&target, b"original").unwrap();
+            fs::write(&source, b"new").unwrap();
+            let journal = OperationJournal::open(root.join("jobs.db")).unwrap();
+            let plan = Plan::prepare_replace(Action::Copy, &source, &target).unwrap();
+            let guard = super::Guard::prepare(&source, &target).unwrap();
+            let id = journal.queue(&plan).unwrap();
+            journal.start(id).unwrap();
+            let _ = super::replace_in_place(&plan, &guard, &target, &CopyControl::default(), &|phase| {
+                if phase == "replace_incoming" { std::process::exit(39); }
+                journal.checkpoint(id, phase)
+            });
+            panic!("child did not reach the post-rename checkpoint");
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact").arg("replacement::tests::lost_worker_after_rename_can_restore_long_unicode_name")
+            .env(CHILD, temp.path()).status().unwrap();
+        assert_eq!(status.code(), Some(39));
+        let journal = OperationJournal::open(temp.path().join("jobs.db")).unwrap();
+        assert_eq!(journal.mark_interrupted().unwrap(), 1);
+        let entry = journal.unresolved(1).unwrap().remove(0);
+        let path = entry.backup_path.unwrap();
+        assert_eq!(path.extension().unwrap(), "tmp");
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        journal.restore_replacement_backup(entry.id).unwrap();
+        assert_eq!(fs::read(temp.path().join(format!("{}.dwg", "План".repeat(32)))).unwrap(), b"original");
+    }
 
     #[test]
     fn in_place_replacement_swaps_contents_and_cannot_be_undone() {

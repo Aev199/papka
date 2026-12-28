@@ -1111,7 +1111,14 @@ impl DropZone {
                 results.push((source, Err(error)));
                 continue;
             }
-            let (destination, numbered) = names.allocate(target, &source, false);
+            let (destination, numbered) = match names.allocate(target, &source, false, control) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    self.sources.push(source.clone());
+                    results.push((source.clone(), Err(error)));
+                    continue;
+                }
+            };
             let mut plans = Vec::new();
             // Approval for the original name never authorizes overwriting
             // a newly allocated name, even if a late writer claims it.
@@ -1298,7 +1305,14 @@ impl DropZone {
                 results.push((source.clone(), Err(error)));
                 continue;
             }
-            let (destination, _) = names.allocate(target, source, keep_both);
+            let (destination, _) = match names.allocate(target, source, keep_both, control) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    self.sources.push(source.clone());
+                    results.push((source.clone(), Err(error)));
+                    continue;
+                }
+            };
             match Plan::prepare(action, source, Some(&destination)) {
                 Ok(plan) => queue.submit(plan),
                 Err(error) => {
@@ -1338,17 +1352,17 @@ impl BatchNames {
         }
     }
 
-    fn allocate(&mut self, target: &Path, source: &Path, keep_both: bool) -> (PathBuf, bool) {
+    fn allocate(&mut self, target: &Path, source: &Path, keep_both: bool, control: &CopyControl) -> io::Result<(PathBuf, bool)> {
         let leaf = Path::new(source.file_name().unwrap_or_default());
         let original = target.join(leaf);
         let key = crate::path_utils::path_key(&original);
         if self.assigned.insert(key.clone()) && (!keep_both || fs::symlink_metadata(&original).is_err()) {
-            return (original, false);
+            return Ok((original, false));
         }
         let next = self.next_number.entry(key).or_insert(2);
-        let numbered = numbered_destination(target, leaf, &self.reserved, next);
+        let numbered = numbered_destination(target, leaf, &self.reserved, next, Some(control))?;
         self.reserved.insert(crate::path_utils::path_key(&numbered));
-        (numbered, true)
+        Ok((numbered, true))
     }
 }
 
@@ -1470,18 +1484,19 @@ fn plan_merge(action: Action, source: &Path, destination: &Path,
 /// `reserved` holds names already planned in the same batch.
 pub fn free_destination(target: &Path, name: &Path, reserved: &[PathBuf]) -> PathBuf {
     let reserved = reserved.iter().map(|p| crate::path_utils::path_key(p)).collect();
-    numbered_destination(target, name, &reserved, &mut 2)
+    numbered_destination(target, name, &reserved, &mut 2, None).expect("no cancellation token")
 }
 
 fn numbered_destination(target: &Path, name: &Path,
-    reserved: &std::collections::HashSet<PathBuf>, next: &mut usize) -> PathBuf {
+    reserved: &std::collections::HashSet<PathBuf>, next: &mut usize, control: Option<&CopyControl>) -> io::Result<PathBuf> {
     let taken = |path: &Path| reserved.contains(&crate::path_utils::path_key(path))
         || fs::symlink_metadata(path).is_ok();
     let first = target.join(name);
-    if *next == 2 && !taken(&first) { return first; }
+    if *next == 2 && !taken(&first) { return Ok(first); }
     let stem = name.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let extension = name.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     loop {
+        if let Some(control) = control { control.check()?; }
         let suffix = format!(" ({next})");
         *next = next.checked_add(1).expect("destination name counter exhausted");
         let mut base = stem.as_str();
@@ -1495,7 +1510,7 @@ fn numbered_destination(target: &Path, name: &Path,
             } else { break; }
         }
         let candidate = target.join(format!("{base}{suffix}{ext}"));
-        if !taken(&candidate) { return candidate; }
+        if !taken(&candidate) { return Ok(candidate); }
     }
 }
 
@@ -1599,11 +1614,11 @@ mod tests {
         sources.push(PathBuf::from("other/a (2).txt"));
         let mut names = BatchNames::new(target, &sources);
         for (index, source) in sources.iter().take(100).enumerate() {
-            let (destination, _) = names.allocate(target, source, true);
+            let (destination, _) = names.allocate(target, source, true, &CopyControl::default()).unwrap();
             let expected = if index == 0 { "a.txt".to_owned() } else { format!("a ({}).txt", index + 2) };
             assert_eq!(destination, target.join(expected));
         }
-        assert_eq!(names.allocate(target, &sources[100], true).0, target.join("a (2).txt"));
+        assert_eq!(names.allocate(target, &sources[100], true, &CopyControl::default()).unwrap().0, target.join("a (2).txt"));
     }
 
     #[test]

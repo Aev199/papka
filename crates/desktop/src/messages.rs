@@ -106,6 +106,7 @@ pub fn operation_labels(entry: &crate::InterruptedAction) -> (String,Option<Stri
         "queued" => "в очереди",
         "running" => "выполняется",
         "done" => "завершено",
+        "interrupted" | "failed" if entry.phase.as_deref() == Some("replace_backup_restored") => "прежний файл восстановлен",
         "failed" => "ошибка",
         "interrupted" => "прервано",
         other => other,
@@ -154,7 +155,7 @@ mod tests {
     #[test]
     fn the_journal_never_substitutes_a_recycle_bin_for_undo_or_unknown_targets() {
         let mut entry=crate::InterruptedAction{id:7,action:"undo_create_file".into(),source:"a.txt".into(),destination:None,
-            status:"interrupted".into(),phase:None,error:None,recovery:None};
+            status:"interrupted".into(),phase:None,error:None,recovery:None,backup_path:None,backup_identity:None};
         assert_eq!(super::operation_labels(&entry),("#7 · Отмена создания файла · прервано".into(),None));
         entry.action="rename".into();
         entry.destination=Some(r"\\?\UNC\srv\share\Destination already exists.txt".into());

@@ -232,7 +232,8 @@ impl OperationJournal {
         });
         let recovery = result.as_ref().err().and_then(crate::replacement::recovery).map(ToString::to_string);
         let changed = self.connection()?.execute(
-            "UPDATE operation_jobs SET status=?2,error=?3,updated_ms=?4,recovery=?5
+            "UPDATE operation_jobs SET status=?2,error=?3,updated_ms=?4,recovery=?5,
+                 backup_info=CASE WHEN ?2='done' OR phase='replace_rolled_back' THEN NULL ELSE backup_info END
              WHERE id=?1 AND status='running'",
             params![id, status, error, clock_ms(), recovery],
         ).map_err(sql_error)?;
@@ -300,11 +301,14 @@ impl OperationJournal {
         let backup = record.path();
         let target = record.target();
         if backup.parent() != target.parent() || backup == target {
-            return Err(io::Error::other("Invalid replacement backup location"));
+            return Err(io::Error::other("Резервный путь не соответствует исходной папке"));
+        }
+        if !crate::folder_copy::checked_metadata(&backup)?.is_file() {
+            return Err(io::Error::other("Резервный путь не указывает на обычный файл"));
         }
         let snapshot = crate::undo_snapshot::Snapshot::capture(&backup)?;
         if snapshot.root_identity() != record.identity {
-            return Err(io::Error::other("Replacement backup identity changed; restore refused"));
+            return Err(io::Error::other("По резервному пути находится другой файл. Восстановление отменено"));
         }
         // Persist intent first. A crash here still leaves both paths visible.
         conn.execute(
@@ -314,7 +318,7 @@ impl OperationJournal {
         snapshot.verify(&backup)?;
         crate::operations::safe_rename(&backup, &target)?;
         conn.execute(
-            "UPDATE operation_jobs SET phase='replace_backup_restored',updated_ms=?2 WHERE id=?1",
+            "UPDATE operation_jobs SET phase='replace_backup_restored',backup_info=NULL,error=NULL,updated_ms=?2 WHERE id=?1",
             params![id, clock_ms()],
         ).map_err(sql_error)?;
         Ok(())
@@ -328,8 +332,10 @@ impl OperationJournal {
         let conn = self.connection()?;
         let mut stmt = conn.prepare(
             "SELECT id,action,source,destination,status,phase,error,recovery,backup_info FROM operation_jobs
-             WHERE ?2 OR status IN ('queued','running','interrupted') OR (status='failed' AND phase IS NOT NULL)
-             ORDER BY id DESC LIMIT ?1"
+             WHERE ?2 OR (phase IS NOT 'replace_backup_restored' AND
+                 (status IN ('queued','running','interrupted') OR (status='failed' AND phase IS NOT NULL)))
+             ORDER BY (backup_info IS NOT NULL AND status IN ('interrupted','failed','running')) DESC,
+                 id DESC LIMIT ?1"
         ).map_err(sql_error)?;
         let mapped = stmt.query_map(params![max.min(100) as i64, include_finished], |row| {
             let backup: Option<String> = row.get(8)?;
@@ -394,6 +400,8 @@ mod tests {
         reopened.restore_replacement_backup(id).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"old");
         assert!(!backup.exists());
+        assert!(reopened.unresolved(10).unwrap().is_empty());
+        assert!(reopened.restore_replacement_backup(id).is_err());
     }
 
     #[test]

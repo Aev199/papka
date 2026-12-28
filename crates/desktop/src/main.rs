@@ -1808,7 +1808,8 @@ impl Explorer {
                     job.live.left=(fraction>0.02 && fraction<1. && active.as_secs()>=3 && !progress.is_paused())
                         .then(||remaining(active.as_secs_f64()*(1.-fraction)/fraction));
                     this.transfers.refresh_running();
-                    this.status=format!("Передачи: {}{}",this.transfers.running.len(),this.transfers.queue_note());
+                    // Progress has its own lane. Preserve feedback from a rename,
+                    // creation or other command performed during the transfer.
                     cx.notify();true
                 }).unwrap_or(false);
                 if !keep {break;}
@@ -3074,7 +3075,19 @@ impl Explorer {
                     break;
                 }
                 let worker_journal = journal.clone();
-                let result = cx.background_spawn(async move { worker_journal.recent(30) }).await;
+                let result = cx.background_spawn(async move {
+                    let rows = worker_journal.recent(30)?;
+                    // A crashed writer leaves a running record. A live writer
+                    // holds the cross-window lock, so its rows cannot be claimed.
+                    if rows.iter().any(|r| r.status == "running" && r.backup_path.is_some()) {
+                        match worker_journal.mark_interrupted() {
+                            Ok(_) => return worker_journal.recent(30),
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {},
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Ok(rows)
+                }).await;
                 let active = weak.update(cx, |this, cx| {
                     if !this.operation_review || this.operation_review_epoch != epoch { return false; }
                     // A read problem belongs to this panel. Background retries
