@@ -39,7 +39,7 @@ pub(super) async fn check_retry(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindow
         ui.transfers = Default::default();
         ui.transfers.retries.push(transfers::Retry {
             items:vec![source.clone()],target:target.clone(),copy:true,
-            keep_both:false,replace:true,import:None,
+            keep_both: false, new_only: false, folder: false,replace:true,import:None,
         });
         ui.transfers.finish("Ошибка копирования".into(),target.clone(),
             vec![transfers::Failure {route:transfers::failure_route("Копирование",&target),path:source.clone(),error:"нет доступа".into()}]);
@@ -97,14 +97,14 @@ pub(super) async fn check_retry(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindow
     let other = std::fs::read_dir(&target).unwrap().map(|e|e.unwrap().path()).filter(|p|p!=&occupied).collect::<Vec<_>>();
     assert_eq!(other.len(),1);
     assert_eq!(std::fs::read_to_string(&other[0]).unwrap(),"source");
-    cx.update_window(handle,|_,win,cx| {
+    let journal = cx.update_window(handle,|_,win,cx| {
         let journal = entity.update(cx,|ui,_| {
             let audit = ui.operation_journal.take().unwrap();
             assert!(audit.recent(8).unwrap().iter().any(|job|job.destination.as_ref()==Some(&other[0]) && job.status=="done"));
             ui.transfers = Default::default();
             ui.transfers.retries.push(transfers::Retry {
                 items:vec![source.clone()],target:target.clone(),copy:false,
-                keep_both:false,replace:true,import:None,
+                keep_both: false, new_only: false, folder: false,replace:true,import:None,
             });
             ui.transfers.finish("Ошибка перемещения".into(),target.clone(),
                 vec![transfers::Failure {route:transfers::failure_route("Перемещение",&target),path:source.clone(),error:"нет доступа".into()}]);
@@ -113,6 +113,14 @@ pub(super) async fn check_retry(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindow
         });
         draw(win,cx);
         click("retry-copy",win,cx);
+        journal
+    }).unwrap();
+    for _ in 0..400 {
+        if cx.update(|cx|entity.read(cx).transfers.pending.is_some()) { break; }
+        cx.background_executor().timer(std::time::Duration::from_millis(20)).await;
+    }
+    let (old_id, first_frame, second, file) = cx.update_window(handle,|_,win,cx| {
+        draw(win,cx);
         let prompt = entity.read(cx).transfers.pending.as_ref().unwrap();
         let old_id = prompt.id;
         let first_frame = entity.read(cx).motion.surfaces.conflict.last().unwrap().clone();
@@ -139,11 +147,19 @@ pub(super) async fn check_retry(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindow
             let mut zone = DropZone::default();
             zone.add(&source).unwrap();
             ui.request_transfer(Transfer {
-                cut: None, zone,target:second.clone(),copy:true,keep_both:false,reviewed:Vec::new(),restore_failed:false,import:None,
+                cut: None, zone,target:second.clone(),copy:true,keep_both: false, new_only: false,reviewed:Vec::new(),restore_failed:false,import:None,
             },cx);
             assert_eq!(ui.transfers.queue.len(),1);
         });
         send_key(win,cx,"escape");
+        (old_id, first_frame, second, file)
+    }).unwrap();
+    for _ in 0..400 {
+        if cx.update(|cx|entity.read(cx).transfers.pending.is_some()) { break; }
+        cx.background_executor().timer(std::time::Duration::from_millis(20)).await;
+    }
+    cx.update_window(handle,|_,win,cx| {
+        draw(win,cx);
         let next = entity.read(cx).transfers.pending.as_ref().unwrap();
         assert_ne!(next.id,old_id);
         assert_eq!(next.transfer.target,second);
@@ -190,9 +206,15 @@ pub(super) async fn check_replacement(cx: &mut gpui::AsyncApp, handle: gpui::Any
             ui.transfers = Default::default();
             ui.transfers.parallel=Some(Arc::new(audit));
             ui.request_transfer(Transfer {
-                cut: None, zone,target:target.clone(),copy:true,keep_both:false,reviewed:Vec::new(),restore_failed:false,import:None,
+                cut: None, zone,target:target.clone(),copy:true,keep_both: false, new_only: false,reviewed:Vec::new(),restore_failed:false,import:None,
             },cx);
         });
+    }).unwrap();
+    for _ in 0..400 {
+        if cx.update(|cx|entity.read(cx).transfers.pending.is_some()) { break; }
+        cx.background_executor().timer(std::time::Duration::from_millis(20)).await;
+    }
+    cx.update_window(handle,|_,win,cx| {
         draw(win,cx);
         assert_eq!(entity.read(cx).transfers.pending.as_ref().unwrap().conflicts.len(),1);
         for name in ["A.txt","B.txt"] { std::fs::write(target.join(name),"new revision").unwrap(); }
@@ -420,7 +442,7 @@ pub(super) async fn check_missing_retry(cx:&mut gpui::AsyncApp,handle:gpui::AnyW
     entity.update(cx,|ui,cx| {
         ui.transfers=Default::default();
         ui.request_transfer(Transfer {
-            cut: None, zone,target:target.clone(),copy:true,keep_both:false,reviewed:Vec::new(),restore_failed:false,import:None,
+            cut: None, zone,target:target.clone(),copy:true,keep_both: false, new_only: false,reviewed:Vec::new(),restore_failed:false,import:None,
         },cx);
     });
     // Original request; both missing on retry; then C and finally B recover.

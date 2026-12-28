@@ -192,7 +192,7 @@ impl Explorer {
                             this.status = "Текст ошибок скопирован".into();
                             cx.notify();
                         })))
-                    .when_some(retry, |row, count| row.child(text_button("transfer-retry", format!("Повторить сбойные ({count})"), ButtonKind::Primary)
+                    .when_some(retry, |row, count| row.child(text_button("transfer-retry", self.transfers.retry_label(count), ButtonKind::Primary)
                         .tooltip(move |window,cx| Tooltip::new(hint.clone()).build(window,cx))
                         .on_click(cx.listener(move |this, _, _, cx| { this.retry_failed(id,cx); })))));
             }

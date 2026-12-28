@@ -24,7 +24,7 @@ pub enum Difference {
 }
 
 #[derive(Clone, Debug)]
-pub struct Side { pub size: u64, pub modified: Option<SystemTime> }
+pub struct Side { pub size: u64, pub modified: Option<SystemTime>, pub identity: Option<(u64, u64)> }
 
 #[derive(Clone, Debug)]
 pub struct Row {
@@ -46,7 +46,7 @@ impl Row {
 }
 
 #[derive(Default)]
-struct Entry { name: String, is_dir: bool, size: u64, modified: Option<SystemTime> }
+struct Entry { name: String, is_dir: bool, size: u64, modified: Option<SystemTime>, identity: Option<(u64, u64)> }
 
 fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
     if cancel.load(Ordering::Relaxed) {
@@ -68,6 +68,14 @@ fn read(folder: &Path, cancel: &AtomicBool) -> io::Result<BTreeMap<String, Entry
         let meta = item.metadata().map_err(|error| at(&item.path(), error))?;
         check_cancel(cancel)?;
         crate::folder_copy::reject_link(&item.path()).map_err(|error| at(&item.path(), error))?;
+        // Comparison is a background review. Bind each file's displayed
+        // metadata to its identity; an unavailable identity forbids replacement.
+        let identity = if meta.is_file() {
+            crate::undo_snapshot::identity(&item.path()).ok().and_then(|(id, current)| {
+                (current.is_file() && current.len() == meta.len()
+                    && current.modified().ok() == meta.modified().ok()).then_some(id)
+            })
+        } else { None };
         // We match Windows names without case. A case-sensitive directory can
         // contain *both* spellings; picking one would hide a file and make
         // the synchronization plan unsafe. Never synthesize a lossy name.
@@ -76,7 +84,7 @@ fn read(folder: &Path, cancel: &AtomicBool) -> io::Result<BTreeMap<String, Entry
         use std::collections::btree_map::Entry as Slot;
         match entries.entry(name.to_lowercase()) {
             Slot::Vacant(slot) => {
-                slot.insert(Entry { name, is_dir: meta.is_dir(), size: meta.len(), modified: meta.modified().ok() });
+                slot.insert(Entry { name, is_dir: meta.is_dir(), size: meta.len(), modified: meta.modified().ok(), identity });
             }
             Slot::Occupied(slot) => return Err(io::Error::new(io::ErrorKind::InvalidData,
                 format!("Имена «{}» и «{name}» совпадают без учёта регистра",slot.get().name))),
@@ -112,7 +120,7 @@ fn walk(left: &Path, right: &Path, relative: &Path, cancel: &AtomicBool, rows: &
         check_cancel(cancel)?;
         let name = &a.get(key).or_else(|| b.get(key)).unwrap().name;
         let path = relative.join(&name);
-        let side = |e: &Entry| Side { size: e.size, modified: e.modified };
+        let side = |e: &Entry| Side { size: e.size, modified: e.modified, identity: e.identity };
         match (a.get(key), b.get(key)) {
             (Some(l), None) => rows.push(Row { relative: path, is_dir: l.is_dir, left: Some(side(l)), right: None, difference: Difference::OnlyLeft }),
             (None, Some(r)) => rows.push(Row { relative: path, is_dir: r.is_dir, left: None, right: Some(side(r)), difference: Difference::OnlyRight }),

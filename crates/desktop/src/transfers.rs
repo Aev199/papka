@@ -14,6 +14,7 @@ pub(crate) struct Transfer {
     pub(crate) copy: bool,
     /// Occupied names get "name (2).ext" instead of being refused.
     pub(crate) keep_both: bool,
+    pub(crate) new_only: bool,
     /// Only the versions the user saw in a conflict dialog or folder comparison.
     /// Empty for ordinary transfers, including retries.
     pub(crate) reviewed: Vec<Conflict>,
@@ -34,11 +35,18 @@ impl ConflictSummary {
     pub fn action(self, recycle: bool) -> Option<&'static str> {
         match (self.incompatible, self.folders, self.files, recycle) {
             (1.., _, _, _) => None,
-            (_, _, 0, _) => Some("Объединить папки"),
+            (_, _, 0, _) => None,
             (_, 0, _, true) => Some("Заменить файлы"),
             (_, 0, _, false) => Some("Заменить файлы безвозвратно"),
             _ => Some("Объединить папки и заменить файлы"),
         }
+    }
+
+    pub fn skip_label(self, copy: bool) -> &'static str {
+        if self.folders == 0 { "Пропустить" }
+        else if self.files == 0 && self.incompatible == 0 { "Объединить папки" }
+        else if copy { "Копировать только новые" }
+        else { "Переместить только новые" }
     }
 
     pub fn hint(self, recycle: bool) -> String {
@@ -109,6 +117,8 @@ pub(crate) struct Retry {
     pub(crate) target: PathBuf,
     pub(crate) copy: bool,
     pub(crate) keep_both: bool,
+    pub(crate) new_only: bool,
+    pub(crate) folder: bool,
     pub(crate) replace: bool,
     pub(crate) import: Option<Arc<filemanager_core::virtual_clipboard::StagedFiles>>,
 }
@@ -163,22 +173,55 @@ fn route(action: &str, target: &std::path::Path, manual_target: Option<PathBuf>)
     Arc::new(FailureRoute { label: format!("{action} → {label}"), manual_target })
 }
 
-/// Failed children need their original root to preserve the relative target.
-/// Deliberately skipped siblings and cancelled items are not retry requests.
-pub(crate) fn retry_roots(remaining: &[PathBuf], failures: &[Failure]) -> Vec<PathBuf> {
+/// Only retry the actual failed unit. The staging area retains whole roots,
+/// but neither a cleanup failure nor an unrelated sibling authorizes a tree walk.
+pub(crate) fn retry_groups(zone: &DropZone, failures: &mut [Failure], target: &std::path::Path,
+    mut steps: std::collections::HashMap<PathBuf, filemanager_core::operations::FailedStep>,
+) -> Vec<(PathBuf, bool, Vec<PathBuf>)> {
+    use filemanager_core::operations::FailedStep;
     if failures.is_empty() { return Vec::new(); }
-    let ancestors: std::collections::HashSet<_> = failures.iter()
-        .flat_map(|failure| failure.path.ancestors()).collect();
-    remaining.iter().filter(|path| ancestors.contains(
-        filemanager_core::path_utils::normalize_extended_path(path).as_path())).cloned().collect()
+    let roots: std::collections::HashMap<_,_> = zone.items().iter()
+        .map(|p| (filemanager_core::path_utils::normalize_extended_path(p), p)).collect();
+    let mut groups = Vec::<(PathBuf, bool, Vec<PathBuf>)>::new();
+    let mut indexes = std::collections::HashMap::new();
+    for failure in failures {
+        let (source, parent, folder) = match steps.remove(&failure.path) {
+            Some(FailedStep::Item { source, parent, folder }) => (source, parent, folder),
+            Some(FailedStep::DirectoryCleanup) => {
+                Arc::make_mut(&mut failure.route).manual_target = Some(target.to_owned());
+                continue;
+            }
+            None => {
+                // A failure before any plan ran covers the selected unit itself.
+                let Some(&root) = roots.get(&failure.path) else { continue };
+                (root.clone(), target.to_owned(), zone.is_folder(root))
+            }
+        };
+        if folder { failure.error.push_str(" · При повторе папка будет прочитана целиком"); }
+        let index = *indexes.entry((parent.clone(), folder)).or_insert_with(|| {
+            groups.push((parent, folder, Vec::new()));
+            groups.len() - 1
+        });
+        groups[index].2.push(source);
+    }
+    groups
 }
 
 #[test]
-fn only_retry_roots_with_failed_children() {
-    let roots = [PathBuf::from("skipped"), PathBuf::from("folder"), PathBuf::from("cancelled")];
-    let failure = Failure { route: failure_route("Перенос", std::path::Path::new("out")),
-        path: roots[1].join("child").join("file"), error: "ошибка".into() };
-    assert_eq!(retry_roots(&roots, &[failure]), vec![roots[1].clone()]);
+fn failed_child_keeps_its_destination_and_cleanup_never_retries_a_tree() {
+    use filemanager_core::operations::FailedStep;
+    let parent = PathBuf::from("out").join("project").join("nested");
+    let root = PathBuf::from("project");
+    let child = root.join("nested").join("B");
+    let mut failures = [child.clone(),root.clone()].map(|path| Failure {
+        route: failure_route("Перенос", std::path::Path::new("out")), path, error: "ошибка".into() });
+    let steps = std::collections::HashMap::from([
+        (child.clone(), FailedStep::Item { source: child.clone(), parent: parent.clone(), folder: false }),
+        (root, FailedStep::DirectoryCleanup),
+    ]);
+    assert_eq!(retry_groups(&DropZone::default(), &mut failures, std::path::Path::new("out"), steps),
+        vec![(parent, false, vec![child])]);
+    assert!(failures[1].route.manual_target.is_some());
 }
 
 /// Keep the panel and the complete, copyable report in the same order.
@@ -553,8 +596,16 @@ impl Transfers {
         self.retries.iter().map(|retry| retry.items.len()).sum()
     }
 
+    pub(crate) fn retry_label(&self, count: usize) -> String {
+        if self.retries.iter().any(|retry|retry.folder) { format!("Повторить с папками ({count})") }
+        else { format!("Повторить сбойные ({count})") }
+    }
+
     pub(crate) fn retry_hint(&self) -> String {
-        let mut text = format!("Повторить сбойные ({})",self.retry_count());
+        let mut text = self.retry_label(self.retry_count());
+        if self.retries.iter().any(|retry|retry.folder) {
+            text.push_str(". Сбойные папки будут прочитаны целиком, включая новые файлы.");
+        }
         if self.retries.iter().any(|retry|retry.replace) {
             text.push_str(". При совпадении имён замену нужно подтвердить заново.");
         }
@@ -576,20 +627,20 @@ mod tests {
     use super::*;
 
     fn transfer(target: &str) -> Transfer {
-        Transfer { cut: None, zone: DropZone::default(), target: target.into(), copy: true, keep_both: false, reviewed: Vec::new(), restore_failed: false, import:None }
+        Transfer { cut: None, zone: DropZone::default(), target: target.into(), copy: true, keep_both: false, new_only: false, reviewed: Vec::new(), restore_failed: false, import:None }
     }
 
     #[test]
     fn failed_jobs_keep_their_targets_and_policy_across_later_results() {
         let mut state = Transfers::default();
         let failure = Failure { route:failure_route("Копирование",std::path::Path::new("first")), path: "a/file".into(), error: "нет доступа".into() };
-        state.retries.push(Retry { items: vec!["a/file".into()], target: "first".into(), copy: true, keep_both: true, replace: false, import:None });
+        state.retries.push(Retry { items: vec!["a/file".into()], target: "first".into(), copy: true, keep_both: true, new_only: false, folder: false, replace: false, import:None });
         state.finish("Ошибка".into(), "first".into(), vec![failure.clone()]);
         state.begin("Перемещение", "second".into());
         state.finish("Успешно".into(), "second".into(), Vec::new());
         assert_eq!(state.retry_count(), 1);
         assert_eq!(state.report.as_ref().unwrap().targets, [PathBuf::from("first")]);
-        state.retries.push(Retry { items: vec!["b/file".into()], target: "second".into(), copy: false, keep_both: false, replace: true, import:None });
+        state.retries.push(Retry { items: vec!["b/file".into()], target: "second".into(), copy: false, keep_both: false, new_only: false, folder: false, replace: true, import:None });
         state.finish("Ошибка".into(), "second".into(), vec![Failure { route:failure_route("Перемещение",std::path::Path::new("second")), path:"b/file".into(), ..failure }]);
         assert_eq!(state.retry_count(), 2);
         assert_eq!(state.report.as_ref().unwrap().targets.len(), 2);
@@ -626,7 +677,7 @@ mod tests {
 
     fn conflict(source: Option<u64>, existing: Option<u64>) -> Conflict {
         Conflict { source: PathBuf::from("a/x"), source_size: source, existing_size: existing,
-            source_modified: None, existing_modified: None, source_origin: None, existing_origin: None }
+            source_modified: None, existing_modified: None, source_origin: None, existing_origin: None, source_identity: None, existing_identity: None }
     }
 
     #[test]
@@ -649,7 +700,13 @@ mod tests {
     #[test]
     fn conflict_actions_follow_types_and_cancel_preparation() {
         let only_folders = Review::prepare(vec![conflict(None,None)], || false).unwrap();
-        assert_eq!(only_folders.summary.action(false), Some("Объединить папки"));
+        for copy in [true, false] {
+            assert_eq!(only_folders.summary.action(copy), None);
+            assert_eq!(only_folders.summary.skip_label(copy), "Объединить папки");
+        }
+        let both = Review::prepare(vec![conflict(None,None), conflict(Some(1),Some(2))], || false).unwrap();
+        assert_eq!(both.summary.skip_label(true), "Копировать только новые");
+        assert_eq!(both.summary.skip_label(false), "Переместить только новые");
         for row in [conflict(Some(0), None), conflict(None, Some(1))] {
             let mixed = Review::prepare(vec![row, conflict(Some(1),Some(2))], || false).unwrap();
             assert_eq!(mixed.summary.action(true), None);
@@ -760,7 +817,7 @@ mod tests {
             state.finish("Ошибка распаковки".into(),folder,vec![failure]);
         }
         let stale = state.report.as_ref().unwrap().id;
-        state.retries.push(Retry { items: vec!["plan.zip".into()], target: target.clone(), copy:true, keep_both:false, replace:false, import:None });
+        state.retries.push(Retry { items: vec!["plan.zip".into()], target: target.clone(), copy:true, keep_both: false, new_only: false, folder: false, replace:false, import:None });
         let copy = Failure { route:failure_route("Копирование",&target), path:"plan.zip".into(), error:"offline".into() };
         state.finish("Ошибка копирования".into(),target,vec![copy]);
         assert!(state.take_retries(stale).is_empty());
@@ -853,7 +910,7 @@ mod parallel_tests {
         fn transfer(&self,name:&str,target:&str,copy:bool)->Transfer {
             let source=self.0.join(name);std::fs::write(&source,b"data").unwrap();
             let mut zone=DropZone::default();zone.add(&source).unwrap();
-            Transfer{cut: None, zone,target:self.0.join(target),copy,keep_both:false,reviewed:Vec::new(),restore_failed:false,import:None}
+            Transfer{cut: None, zone,target:self.0.join(target),copy,keep_both: false, new_only: false,reviewed:Vec::new(),restore_failed:false,import:None}
         }
     }
     impl Drop for Temp {fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}

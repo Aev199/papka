@@ -1314,7 +1314,7 @@ impl Explorer {
                 };
                 let copy = !files.cut;
                 let cut = files.cut.then(|| this.cut.begin(sequence,files.paths));
-                this.request_transfer(Transfer { cut, zone, target, copy, keep_both: false,
+                this.request_transfer(Transfer { cut, zone, target, copy, keep_both: false, new_only: false,
                     reviewed: Vec::new(), restore_failed: false, import:None }, cx);
             });
         }).detach();
@@ -1363,7 +1363,7 @@ impl Explorer {
             let _=weak.update(cx,|this,cx|{
                 if this.paste_preparing.finish(&request).is_none() { return; }
                 match result {
-                    Ok((staged,zone)) => this.request_transfer(Transfer{cut: None, zone,target,copy:true,keep_both:false,reviewed:Vec::new(),
+                    Ok((staged,zone)) => this.request_transfer(Transfer{cut: None, zone,target,copy:true,keep_both: false, new_only: false,reviewed:Vec::new(),
                         restore_failed:false,import:Some(staged)},cx),
                     Err(error)=>{this.status=format!("Не удалось получить файлы из буфера Windows: {error}");cx.notify();}
                 }
@@ -1544,7 +1544,7 @@ impl Explorer {
                         let items: std::collections::HashSet<_> = this.zone.items().iter().collect();
                         let staged = paths.iter().all(|path| items.contains(path));
                         if staged { this.zone.remove(&paths); }
-                        this.request_transfer(Transfer { cut: None, zone, target: folder, copy, keep_both: false,
+                        this.request_transfer(Transfer { cut: None, zone, target: folder, copy, keep_both: false, new_only: false,
                             reviewed: Vec::new(), restore_failed: staged, import:None }, cx);
                     }
                 }
@@ -1609,7 +1609,7 @@ impl Explorer {
         }
         let zone = std::mem::take(&mut self.zone);
         let target = self.browser.active().active().path.clone();
-        self.request_transfer(Transfer { cut: None, zone, target, copy, keep_both: false, reviewed: Vec::new(), restore_failed: true, import:None }, cx);
+        self.request_transfer(Transfer { cut: None, zone, target, copy, keep_both: false, new_only: false, reviewed: Vec::new(), restore_failed: true, import:None }, cx);
     }
 
     /// Checks a transfer before running it: copying into the items' own
@@ -1669,34 +1669,34 @@ impl Explorer {
             self.execute_transfer(transfer,cx);
             return;
         }
-        if transfer.zone.items().iter().any(|p| transfer.zone.is_folder(p)) || transfer.zone.items().len() > 16 || filemanager_core::path_utils::is_network_path(&transfer.target)
-            || transfer.zone.items().iter().any(|p| filemanager_core::path_utils::is_network_path(p)) {
-            let zone = transfer.zone.clone();
-            let target = transfer.target.clone();
-            self.status = format!("Проверка совпадений · {} · Esc отменить", zone.items().len());
-            let request = self.transfers.checking.named(transfer, &self.status);
-            cx.notify();
-            let worker = request.clone();
-            let task = cx.background_spawn(async move {
-                zone.scan_conflicts(&target, usize::MAX, || worker.strong_count() == 0)
-                    .and_then(|rows| transfers::Review::prepare(rows, || worker.strong_count() == 0))
+        // Even one local collision may need to open two handles for identity checks.
+        let zone = transfer.zone.clone();
+        let target = transfer.target.clone();
+        self.status = format!("Проверка совпадений · {} · Esc отменить", zone.items().len());
+        let request = self.transfers.checking.named(transfer, &self.status);
+        cx.notify();
+        let worker = request.clone();
+        let task = cx.background_spawn(async move {
+            zone.scan_conflicts(&target, usize::MAX, || worker.strong_count() == 0)
+                .and_then(|rows| transfers::Review::prepare(rows, || worker.strong_count() == 0))
+        });
+        cx.spawn(async move |weak,cx| {
+            let Some(conflicts) = task.await else { return };
+            let _ = weak.update(cx, |this,cx| {
+                let Some(transfer) = this.transfers.checking.finish(&request) else { return };
+                this.confirm_or_start(transfer,conflicts,cx);
+                this.start_queued(cx);
             });
-            cx.spawn(async move |weak,cx| {
-                let Some(conflicts) = task.await else { return };
-                let _ = weak.update(cx, |this,cx| {
-                    let Some(transfer) = this.transfers.checking.finish(&request) else { return };
-                    this.confirm_or_start(transfer,conflicts,cx);
-                    this.start_queued(cx);
-                });
-            }).detach();
-            return;
-        }
-        let conflicts = transfer.zone.conflict_details(&transfer.target,usize::MAX);
-        self.confirm_or_start(transfer,transfers::Review::prepare(conflicts, || false).unwrap(),cx);
+        }).detach();
     }
 
-    fn confirm_or_start(&mut self, transfer: Transfer, review: transfers::Review, cx: &mut Context<Self>) {
-        if review.conflicts.is_empty() {
+    fn confirm_or_start(&mut self, mut transfer: Transfer, review: transfers::Review, cx: &mut Context<Self>) {
+        if transfer.new_only {
+            // A retry may see new collisions. Never promote a skip to replacement.
+            transfer.reviewed = review.conflicts;
+            if transfer.copy { self.run_copy(transfer, true, cx); }
+            else { self.run_move(transfer, true, cx); }
+        } else if review.conflicts.is_empty() {
             self.execute_transfer(transfer,cx);
         } else {
             self.transfers.show_review(transfer, review);
@@ -1908,11 +1908,11 @@ impl Explorer {
             } else {
                 zone.copy_to_audited(&target, &control, &audit)
             }, 0) };
-            let (failures, cancelled) = transfer_failures(&results, control.is_cancelled(), "Копирование", &target);
+            let (mut failures, cancelled) = transfer_failures(&results, control.is_cancelled(), "Копирование", &target);
             let created: Vec<Receipt> = results.iter()
                 .filter_map(|(_, result)| result.as_ref().ok().filter(|r| !r.merged_directory()).cloned())
                 .collect();
-            let retry_items = transfers::retry_roots(zone.items(), &failures);
+            let retry_items = transfers::retry_groups(&zone, &mut failures, &target, control.take_failed_steps());
             (zone, target, skipped_count, created.len(), retry_items, failures, cancelled, created)
         });
         cx.spawn(async move |weak, cx| {
@@ -1925,8 +1925,10 @@ impl Explorer {
                 let skipped_note = if skipped_count > 0 {
                     Some(format!("Пропущено совпадений: {skipped_count}"))
                 } else { skipped_note };
-                if !retry_items.is_empty() {
-                    this.transfers.retries.push(transfers::Retry { items: retry_items, target: target.clone(), copy: true, keep_both, replace, import:import.clone() });
+                for (target, folder, items) in retry_items {
+                    this.transfers.retries.push(transfers::Retry {
+                        items, target, folder, copy: true, keep_both, new_only, replace, import: import.clone(),
+                    });
                 }
                 this.refresh_transfer_paths(&target, &[], &created, cx);
                 this.finish_transfer("Скопировано", ok, cancelled, target, failures, skipped_note, cx);
@@ -1969,7 +1971,7 @@ impl Explorer {
                 zone.move_to_audited(&target, &control, &audit)
             }, 0) };
             let moved = results.iter().filter(|(_, result)| result.is_ok()).count();
-            let (failures, cancelled) = transfer_failures(&results, control.is_cancelled(), "Перемещение", &target);
+            let (mut failures, cancelled) = transfer_failures(&results, control.is_cancelled(), "Перемещение", &target);
             let sources = results.iter()
                 .filter(|(_, result)| result.is_ok())
                 .map(|(path, _)| path.clone())
@@ -1979,7 +1981,7 @@ impl Explorer {
                 .filter_map(|(_, result)| result.as_ref().ok().cloned())
                 .collect();
             let cut_error = cut.filter(|_| moved > 0).and_then(|batch| batch.finish(&sources).err());
-            let retry_items = transfers::retry_roots(zone.items(), &failures);
+            let retry_items = transfers::retry_groups(&zone, &mut failures, &target, control.take_failed_steps());
             (zone, target, skipped_count, moved, retry_items, failures, cancelled, sources, receipts, cut_error)
         });
         cx.spawn(async move |weak, cx| {
@@ -1991,8 +1993,10 @@ impl Explorer {
                 let skipped_note = if skipped_count > 0 {
                     Some(format!("Пропущено совпадений: {skipped_count}"))
                 } else { skipped_note };
-                if !retry_items.is_empty() {
-                    this.transfers.retries.push(transfers::Retry { items: retry_items, target: target.clone(), copy: false, keep_both, replace, import:import.clone() });
+                for (target, folder, items) in retry_items {
+                    this.transfers.retries.push(transfers::Retry {
+                        items, target, folder, copy: false, keep_both, new_only, replace, import: import.clone(),
+                    });
                 }
                 this.refresh_transfer_paths(&target, &sources, &receipts, cx);
                 this.finish_transfer("Перемещено", moved, cancelled, target, failures, skipped_note, cx);
@@ -2480,8 +2484,12 @@ impl Explorer {
         let task = cx.background_spawn(async move {
             let mut prepared = Vec::new();
             for mut retry in retries {
-                let (zone, errors) = DropZone::prepare_retry(std::mem::take(&mut retry.items),
+                let (mut zone, mut errors) = DropZone::prepare_retry(std::mem::take(&mut retry.items),
                     || worker.strong_count() == 0)?;
+                // A file replaced with a directory must never expand a retry.
+                let changed: Vec<_> = zone.items().iter().filter(|p| zone.is_folder(p) != retry.folder).cloned().collect();
+                zone.remove(&changed);
+                errors.extend(changed.into_iter().map(|p| (p, std::io::Error::other("Тип объекта изменился"))));
                 let action = if retry.copy { "Копирование" } else { "Перемещение" };
                 let route = transfers::failure_route(action, &retry.target);
                 let mut failures = Vec::with_capacity(errors.len());
@@ -2519,7 +2527,7 @@ impl Explorer {
                     // Previous permission to replace does not authorize a new replacement.
                     if !zone.items().is_empty() {
                         this.request_transfer(Transfer { cut: None, zone, target: retry.target.clone(), copy: retry.copy,
-                            keep_both: retry.keep_both, reviewed: Vec::new(), restore_failed: false, import: retry.import.clone() }, cx);
+                            keep_both: retry.keep_both, new_only: retry.new_only, reviewed: Vec::new(), restore_failed: false, import: retry.import.clone() }, cx);
                     }
                     if !retry.items.is_empty() { this.transfers.retries.push(retry); }
                 }
@@ -3060,25 +3068,29 @@ impl Explorer {
         cx.notify();
         let epoch = self.operation_review_epoch;
         cx.spawn(async move |weak, cx| {
+            let mut cache = filemanager_core::operation_journal::ReviewCache::default();
             loop {
                 // Closing during the timer must not start one more hidden read.
                 if !weak.update(cx, |this,_| this.operation_review && this.operation_review_epoch == epoch).unwrap_or(false) {
                     break;
                 }
                 let worker_journal = journal.clone();
-                let result = cx.background_spawn(async move {
-                    let rows = worker_journal.recent(30)?;
-                    // A crashed writer leaves a running record. A live writer
-                    // holds the cross-window lock, so its rows cannot be claimed.
-                    if rows.iter().any(|r| r.status == "running" && r.backup_path.is_some()) {
-                        match worker_journal.mark_interrupted() {
-                            Ok(_) => return worker_journal.recent(30),
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {},
-                            Err(error) => return Err(error),
+                let (result, returned_cache) = cx.background_spawn(async move {
+                    let result = (|| {
+                        // A live writer holds the executor lock. Only claim
+                        // abandoned jobs after acquiring it.
+                        if worker_journal.has_running_backup()? {
+                            match worker_journal.mark_interrupted() {
+                                Ok(_) => {},
+                                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {},
+                                Err(error) => return Err(error),
+                            }
                         }
-                    }
-                    Ok(rows)
+                        worker_journal.review(30, &mut cache)
+                    })();
+                    (result, cache)
                 }).await;
+                cache = returned_cache;
                 let active = weak.update(cx, |this, cx| {
                     if !this.operation_review || this.operation_review_epoch != epoch { return false; }
                     // A read problem belongs to this panel. Background retries

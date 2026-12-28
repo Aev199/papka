@@ -76,8 +76,32 @@ pub struct CopyControl {
     batch_total_bytes: AtomicU64,
     phase: AtomicU8,
     progress: Mutex<TransferProgress>,
+    failed_steps: Mutex<std::collections::HashMap<PathBuf, FailedStep>>,
 }
+
+/// The unit which actually failed, before a merged tree is collapsed for staging.
+#[derive(Debug)]
+pub enum FailedStep {
+    Item { source: PathBuf, parent: PathBuf, folder: bool },
+    DirectoryCleanup,
+}
+
 impl CopyControl {
+    fn remember_failure(&self, plan: &Plan) {
+        let Some(parent) = plan.destination.as_deref().and_then(Path::parent) else { return };
+        let step = if plan.merge_target.is_some() {
+            FailedStep::DirectoryCleanup
+        } else {
+            FailedStep::Item { source: plan.source.clone(), parent: parent.to_owned(), folder: plan.stamp.is_dir }
+        };
+        self.failed_steps.lock().unwrap_or_else(|e| e.into_inner())
+            .insert(crate::path_utils::normalize_extended_path(&plan.source), step);
+    }
+
+    pub fn take_failed_steps(&self) -> std::collections::HashMap<PathBuf, FailedStep> {
+        std::mem::take(&mut *self.failed_steps.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     pub fn progress(&self) -> TransferProgress {
         // Hold the item boundary stable while sampling the counters and path.
         let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
@@ -277,9 +301,15 @@ impl OperationQueue {
         control: &CopyControl,
         journal: &crate::operation_journal::OperationJournal,
     ) -> Vec<(Plan, io::Result<Receipt>)> {
-        let mut results = Vec::new();
         control.begin_batch(self.pending.iter().filter(|p| p.counts_for_progress()).count());
         if let Some(total) = batch_size(&self.pending, control) { control.set_batch_total_bytes(total); }
+        self.run_pending_audited(control, journal)
+    }
+
+    fn run_pending_audited(&mut self, control: &CopyControl,
+        journal: &crate::operation_journal::OperationJournal,
+    ) -> Vec<(Plan, io::Result<Receipt>)> {
+        let mut results = Vec::new();
         // Fail closed if another Filemanager process owns the executor lock.
         // Hold the lock for the entire batch, not one file at a time.
         let _executor_lock = match journal.lock_batch(self.pending.iter()) {
@@ -356,6 +386,44 @@ fn batch_size(plans: &VecDeque<Plan>, control: &CopyControl) -> Option<u64> {
             if index >= MAX_ITEMS { return None; }
             let metadata = checked_metadata(entry.ok()?.path()).ok()?;
             if metadata.is_file() { total = total.checked_add(metadata.len())?; }
+        }
+    }
+    Some(total)
+}
+
+/// Multiple source trees can claim the same leaf. Only count its first
+/// publication. This estimate never grants permission to write or merge.
+fn new_only_bytes(sources: &[PathBuf], target: &Path, control: &CopyControl) -> Option<u64> {
+    use crate::folder_copy::{MAX_ITEMS, checked_metadata};
+    let mut claimed = std::collections::HashMap::<PathBuf, bool>::new();
+    let mut total = 0u64;
+    let mut visited = 0;
+    for source in sources {
+        let base = target.join(source.file_name()?);
+        let mut walk = walkdir::WalkDir::new(source).follow_links(false).follow_root_links(false).into_iter();
+        while let Some(entry) = walk.next() {
+            control.check().ok()?;
+            visited += 1;
+            if visited > MAX_ITEMS { return None; }
+            let entry = entry.ok()?;
+            let meta = checked_metadata(entry.path()).ok()?;
+            let path = if entry.depth() == 0 { base.clone() }
+                else { base.join(entry.path().strip_prefix(source).ok()?) };
+            let key = crate::path_utils::path_key(&path);
+            if let Some(&directory) = claimed.get(&key) {
+                if meta.is_dir() && !directory { walk.skip_current_dir(); }
+                continue;
+            }
+            let directory = match fs::symlink_metadata(&path) {
+                Ok(_) => checked_metadata(&path).ok()?.is_dir(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if meta.is_file() { total = total.checked_add(meta.len())?; }
+                    meta.is_dir()
+                }
+                _ => return None,
+            };
+            claimed.insert(key, directory);
+            if meta.is_dir() && !directory { walk.skip_current_dir(); }
         }
     }
     Some(total)
@@ -909,6 +977,8 @@ pub struct Conflict {
     pub source: PathBuf,
     pub source_origin: Option<crate::browser::EntryOrigin>,
     pub existing_origin: Option<crate::browser::EntryOrigin>,
+    pub source_identity: Option<(u64, u64)>,
+    pub existing_identity: Option<(u64, u64)>,
     /// Sizes of files; `None` for folders.
     pub source_size: Option<u64>,
     pub existing_size: Option<u64>,
@@ -918,7 +988,23 @@ pub struct Conflict {
 
 impl Conflict {
     pub fn read(source: &Path, existing: &Path) -> Self {
-        Self::from_metadata(source,fs::metadata(source).ok(),fs::metadata(existing).ok())
+        Self::review_paths(source, existing, fs::symlink_metadata(source).ok(), fs::symlink_metadata(existing).ok())
+    }
+
+    // Open only files in the background review, never during ordinary listing.
+    // Metadata and identity come from the same handle on Windows.
+    fn review_paths(source: &Path, existing: &Path, source_meta: Option<fs::Metadata>, existing_meta: Option<fs::Metadata>) -> Self {
+        let capture = |path: &Path, meta: Option<fs::Metadata>| {
+            if meta.as_ref().is_some_and(|m| m.is_file()) {
+                match crate::undo_snapshot::identity(path) {
+                    Ok((id, meta)) if meta.is_file() => (Some(meta), Some(id)),
+                    _ => (meta, None),
+                }
+            } else { (meta, None) }
+        };
+        let (source_meta, source_identity) = capture(source, source_meta);
+        let (existing_meta, existing_identity) = capture(existing, existing_meta);
+        Self { source_identity, existing_identity, ..Self::from_metadata(source, source_meta, existing_meta) }
     }
 
     fn from_metadata(source: &Path, source_meta: Option<fs::Metadata>, existing_meta: Option<fs::Metadata>) -> Self {
@@ -926,6 +1012,8 @@ impl Conflict {
         let modified = |m: &Option<fs::Metadata>| m.as_ref().and_then(|m| m.modified().ok());
         Self {
             source: source.to_path_buf(),
+            source_identity: None,
+            existing_identity: None,
             source_origin: source_meta.as_ref().map(crate::browser::EntryOrigin::read),
             existing_origin: existing_meta.as_ref().map(crate::browser::EntryOrigin::read),
             source_size: size(&source_meta),
@@ -939,6 +1027,8 @@ impl Conflict {
         self.source == review.source
             && self.source_size == review.source_size && self.existing_size == review.existing_size
             && self.source_modified == review.source_modified && self.existing_modified == review.existing_modified
+            && (review.source_identity.is_none() || self.source_identity == review.source_identity)
+            && (review.existing_identity.is_none() || self.existing_identity == review.existing_identity)
             && review.source_origin.is_none_or(|origin| self.source_origin == Some(origin))
             && review.existing_origin.is_none_or(|origin| self.existing_origin == Some(origin))
     }
@@ -1063,46 +1153,114 @@ impl DropZone {
         }
         let approved: std::collections::HashMap<_, _> =
             reviewed.iter().map(|row| (row.source.as_path(), row)).collect();
-        let mut queue = OperationQueue::default();
-        let mut roots = Vec::new();
+        // Defer only repeat names. A later root can merge into a
+        // directory published by an earlier root only after its identity has
+        // been recorded from a successful operation.
+        let mut trusted = std::collections::HashMap::new();
+        let mut published = std::collections::HashMap::new();
         let mut retained = std::collections::HashSet::new();
-        let mut assigned = std::collections::HashSet::new();
         let mut skipped = 0;
         let sources = std::mem::take(&mut self.sources);
+        let mut counts = std::collections::HashMap::new();
+        let mut rounds = Vec::<Vec<&PathBuf>>::new();
         for source in &sources {
-            let mut plans = Vec::new();
-            let mut root_skipped = 0;
-            let prepared = control.check().and_then(|_| {
-                let leaf = source.file_name().ok_or_else(|| invalid("Missing source name"))?;
-                let destination = target.join(leaf);
-                // Two staged roots with the same name cannot both claim it.
-                if !assigned.insert(crate::path_utils::path_key(&destination)) {
-                    root_skipped += 1;
-                    return Ok(());
-                }
-                plan_new_only(action, source, &destination, &approved, control,
-                    &mut plans, &mut root_skipped, &mut Vec::new(), 0)
-            });
-            match prepared {
-                Ok(()) => {
-                    if root_skipped > 0 {
-                        skipped += root_skipped;
-                        retained.insert(source.clone());
-                    }
-                    let root = Arc::new(source.clone());
-                    for plan in plans { queue.submit(plan); roots.push(root.clone()); }
-                }
-                Err(error) => {
-                    retained.insert(source.clone());
-                    results.push((source.clone(), Err(error)));
+            let key = crate::path_utils::path_key(&target.join(source.file_name().unwrap_or_default()));
+            let index = counts.entry(key).or_insert(0usize);
+            if *index == rounds.len() { rounds.push(Vec::new()); }
+            rounds[*index].push(source);
+            *index += 1;
+        }
+        let multiple = rounds.len() > 1;
+        let mut pending_roots = sources.len();
+        if multiple {
+            control.begin_batch(pending_roots);
+            if action == Action::Copy {
+                if let Some(total) = new_only_bytes(&sources, target, control) {
+                    control.set_batch_total_bytes(total);
                 }
             }
         }
-        for ((plan, result), root) in queue.run_all_audited(control, journal).into_iter().zip(roots) {
-            if result.is_err() { retained.insert((*root).clone()); }
-            results.push((plan.source, result));
+        for round in rounds {
+            pending_roots -= round.len();
+            let mut queue = OperationQueue::default();
+            let mut roots = Vec::new();
+            for source in round {
+                let mut plans = Vec::new();
+                let mut root_skipped = 0;
+                let prepared = control.check().and_then(|_| {
+                    let leaf = source.file_name().ok_or_else(|| invalid("Missing source name"))?;
+                    let destination = target.join(leaf);
+                    plan_new_only(action, source, &destination, &approved, &trusted, &published, control,
+                        &mut plans, &mut root_skipped, &mut Vec::new(), 0)
+                });
+                if let Err(error) = prepared {
+                    retained.insert(source.clone());
+                    results.push((source.clone(), Err(error)));
+                    continue;
+                }
+                skipped += root_skipped;
+                if root_skipped > 0 { retained.insert(source.clone()); }
+                let key = crate::path_utils::path_key(&target.join(source.file_name().unwrap_or_default()));
+                let repeated = counts.get(&key).copied().unwrap_or(0) > 1;
+                for plan in plans {
+                    queue.submit(plan);
+                    roots.push((source, repeated));
+                }
+            }
+            let finished = if multiple {
+                let count = queue.pending.iter().filter(|p| p.counts_for_progress()).count();
+                {
+                    let mut progress = control.progress.lock().unwrap_or_else(|e| e.into_inner());
+                    progress.total = progress.processed + count + pending_roots;
+                }
+                queue.run_pending_audited(control, journal)
+            } else {
+                queue.run_all_audited(control, journal)
+            };
+            let mut touched = std::collections::HashMap::new();
+            for ((plan, result), (source, repeated)) in finished.into_iter().zip(roots) {
+                if let Ok(receipt) = &result {
+                    if repeated {
+                        for (path, origin) in &plan.merge_ancestors {
+                            touched.insert(path.clone(), *origin);
+                        }
+                        if let (Some(dest), Some(origin)) = (&plan.destination, plan.merge_target) {
+                            touched.insert(dest.clone(), origin);
+                        }
+                        if plan.merge_target.is_none() && plan.stamp.is_dir {
+                            if let Some(dest) = &plan.destination {
+                                // Remember only directories listed by the publication snapshot.
+                                // Recheck their IDs lazily if another root needs to enter them.
+                                let moved = if action == Action::Move && receipt.created_snapshot.is_none() {
+                                    crate::folder_copy::checked_metadata(dest).ok()
+                                        .filter(|m| m.is_dir() && receipt.completed_stamp.as_ref() == Some(&SourceStamp::read(m)))
+                                        .and_then(|_| crate::undo_snapshot::Snapshot::capture(dest).ok())
+                                } else { None };
+                                if let Some(snapshot) = receipt.created_snapshot.as_ref().or(moved.as_ref()) {
+                                    for (relative, id) in snapshot.directories() {
+                                        if control.check().is_err() { break; }
+                                        published.insert(crate::path_utils::path_key(&dest.join(relative)), id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    control.remember_failure(&plan);
+                    retained.insert(source.clone());
+                }
+                results.push((plan.source, result));
+            }
+            // Refresh each modified container once, never once per child.
+            for (path, origin) in touched {
+                if control.check().is_err() { break; }
+                if let Ok(meta) = crate::folder_copy::checked_metadata(&path) {
+                    if meta.is_dir() && crate::browser::EntryOrigin::read(&meta) == origin {
+                        trusted.insert(crate::path_utils::path_key(&path), SourceStamp::read(&meta));
+                    }
+                }
+            }
         }
-        // Keep the original staged paths for skipped and failed roots.
         self.sources.extend(sources.into_iter().filter(|source| retained.contains(source)));
         (results, skipped)
     }
@@ -1153,7 +1311,10 @@ impl DropZone {
         }
         let mut failed = std::collections::HashSet::new();
         for ((plan, result), root) in queue.run_all_audited(control, journal).into_iter().zip(roots) {
-            if result.is_err() && failed.insert(root.clone()) { self.sources.push((*root).clone()); }
+            if result.is_err() {
+                control.remember_failure(&plan);
+                if failed.insert(root.clone()) { self.sources.push((*root).clone()); }
+            }
             results.push((plan.source, result));
         }
         results
@@ -1257,7 +1418,7 @@ impl DropZone {
             let Ok(existing) = fs::symlink_metadata(target.join(name)) else { continue };
             let incoming = if found.len() < detailed { fs::metadata(source).ok() } else { None };
             let nested = detailed == usize::MAX && existing.is_dir() && self.is_folder(source);
-            found.push(Conflict::from_metadata(source,incoming,Some(existing)));
+            found.push(Conflict::review_paths(source,&target.join(name),incoming,Some(existing)));
             if nested {
                 let mut stack = vec![(source.clone(), target.join(name))];
                 let mut visited = 0;
@@ -1273,8 +1434,8 @@ impl DropZone {
                         let dst = to.join(child.file_name());
                         let Ok(old) = fs::symlink_metadata(&dst) else { continue };
                         let Ok(new) = fs::symlink_metadata(&src) else { continue };
-                        if new.is_dir() && old.is_dir() { stack.push((src.clone(),dst)); }
-                        found.push(Conflict::from_metadata(&src,Some(new),Some(old)));
+                        if new.is_dir() && old.is_dir() { stack.push((src.clone(),dst.clone())); }
+                        found.push(Conflict::review_paths(&src,&dst,Some(new),Some(old)));
                     }
                 }
             }
@@ -1392,7 +1553,9 @@ impl BatchNames {
 }
 
 fn plan_new_only(action: Action, source: &Path, destination: &Path,
-    approved: &std::collections::HashMap<&Path, &Conflict>, control: &CopyControl,
+    approved: &std::collections::HashMap<&Path, &Conflict>,
+    trusted: &std::collections::HashMap<PathBuf, SourceStamp>,
+    published: &std::collections::HashMap<PathBuf, (u64, u64)>, control: &CopyControl,
     plans: &mut Vec<Plan>, skipped: &mut usize,
     ancestors: &mut Vec<(PathBuf, crate::browser::EntryOrigin)>, depth: usize) -> io::Result<()> {
     control.check()?;
@@ -1414,14 +1577,27 @@ fn plan_new_only(action: Action, source: &Path, destination: &Path,
         *skipped += 1;
         return Ok(());
     }
-    let Some(review) = approved.get(source) else {
-        // A new collision was never shown in the dialog.
+    let current = SourceStamp::read(&existing);
+    let key = crate::path_utils::path_key(destination);
+    let trusted_here = trusted.get(&key).is_some_and(|stamp| *stamp == current);
+    if let Some(review) = approved.get(source) {
+        let mut observed = Conflict::from_metadata(source, Some(incoming.clone()), Some(existing.clone()));
+        // A reviewed destination directory may have changed its timestamp
+        // through an earlier successful merge in this batch.
+        if trusted_here && review.existing_origin == observed.existing_origin {
+            observed.existing_modified = review.existing_modified;
+        }
+        if review.source_origin.is_none() || review.existing_origin.is_none() || !observed.matches_review(review) {
+            return Err(io::Error::other("Состав папок изменился. Повторите проверку совпадений"));
+        }
+    } else if let Some(id) = published.get(&key) {
+        let (observed, meta) = crate::undo_snapshot::identity(destination)?;
+        if *id != observed || !meta.is_dir() || SourceStamp::read(&meta) != current {
+            return Err(io::Error::other("Папка изменилась во время объединения"));
+        }
+    } else {
         *skipped += 1;
         return Ok(());
-    };
-    if review.source_origin.is_none() || review.existing_origin.is_none()
-        || !Conflict::from_metadata(source, Some(incoming.clone()), Some(existing.clone())).matches_review(review) {
-        return Err(io::Error::other("Состав папок изменился. Повторите проверку совпадений"));
     }
     let source_key = crate::path_utils::canonical(source)?;
     let destination_key = crate::path_utils::canonical(destination)?;
@@ -1441,7 +1617,7 @@ fn plan_new_only(action: Action, source: &Path, destination: &Path,
         control.check()?;
         let child = child?;
         plan_new_only(action, &child.path(), &destination.join(child.file_name()),
-            approved, control, plans, skipped, ancestors, depth + 1)?;
+            approved, trusted, published, control, plans, skipped, ancestors, depth + 1)?;
     }
     ancestors.truncate(ancestor_count);
     // Never remove a source directory containing skipped entries. Its
@@ -1561,6 +1737,56 @@ mod tests {
     }
 
     #[test]
+    fn retry_a_failed_merged_leaf_after_new_siblings_appear() {
+        for action in [Action::Copy, Action::Move] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("project");
+            let nested = root.join("nested");
+            let target = tmp.path().join("out");
+            let out = target.join("project/nested");
+            fs::create_dir_all(&nested).unwrap();
+            fs::create_dir_all(&out).unwrap();
+            for name in ["A", "B", "C"] { fs::write(nested.join(name), name).unwrap(); }
+            fs::write(out.join("C"), b"keep").unwrap();
+            let db = tmp.path().join("journal.db");
+            let journal = crate::operation_journal::OperationJournal::open(&db).unwrap();
+            // Refuse exactly one audit intent, after the whole tree has been planned.
+            rusqlite::Connection::open(&db).unwrap().execute_batch(
+                "CREATE TRIGGER refuse_b BEFORE INSERT ON operation_jobs
+                 WHEN substr(NEW.source,-1) = 'B' BEGIN SELECT RAISE(ABORT,'offline'); END;"
+            ).unwrap();
+            let mut zone = DropZone::from_paths(&[root]).unwrap();
+            let control = CopyControl::default();
+            let reviewed = zone.conflict_details(&target, usize::MAX);
+            let (results, skipped) = zone.transfer_new_only_audited(action, &target, &control, &journal, &reviewed);
+            assert_eq!(skipped, 1);
+            assert_eq!(results.iter().filter(|(_, r)| r.is_err()).count(), 1);
+            assert_eq!(fs::read(out.join("A")).unwrap(), b"A");
+            fs::write(out.join("A"), b"already copied").unwrap();
+            fs::write(nested.join("D"), b"late").unwrap();
+            rusqlite::Connection::open(&db).unwrap().execute_batch("DROP TRIGGER refuse_b;").unwrap();
+            let steps = control.take_failed_steps();
+            assert_eq!(steps.len(), 1);
+            let FailedStep::Item { source, parent, folder: false } = steps.into_values().next().unwrap()
+                else { panic!("expected just the failed file") };
+            assert!(crate::path_utils::same_path(&parent, &out));
+            let (mut retry, missing) = DropZone::prepare_retry(vec![source], || false).unwrap();
+            assert!(missing.is_empty());
+            let reviewed = retry.conflict_details(&parent, usize::MAX);
+            let (done, skipped) = retry.transfer_new_only_audited(action, &parent,
+                &CopyControl::default(), &journal, &reviewed);
+            assert_eq!((done.len(), skipped), (1, 0));
+            assert!(done[0].1.is_ok());
+            assert_eq!(fs::read(out.join("A")).unwrap(), b"already copied");
+            assert_eq!(fs::read(out.join("B")).unwrap(), b"B");
+            assert_eq!(fs::read(out.join("C")).unwrap(), b"keep");
+            assert!(!out.join("D").exists());
+            assert_eq!(nested.join("B").exists(), action == Action::Copy);
+            assert!(nested.join("C").exists() && nested.join("D").exists());
+        }
+    }
+
+    #[test]
     fn new_only_merges_without_replacing_or_removing_skipped_entries() {
         for action in [Action::Copy, Action::Move] {
             let temp = tempfile::tempdir().unwrap();
@@ -1584,6 +1810,92 @@ mod tests {
             assert_eq!(fs::read(source.join("nested/old")).unwrap(), b"incoming");
             assert_eq!(source.join("nested/new").exists(), action == Action::Copy);
             assert_eq!(zone.items().len(), 1);
+        }
+    }
+
+    #[test]
+    fn new_only_duplicate_roots_merge_in_staging_order() {
+        for action in [Action::Copy, Action::Move] {
+            for reverse in [false, true] {
+                for existing_root in [false, true] {
+                    let temp = tempfile::tempdir().unwrap();
+                    let a = temp.path().join("a/folder");
+                    let b = temp.path().join("b/folder");
+                    let target = temp.path().join("out");
+                    fs::create_dir_all(a.join("nested/deep")).unwrap();
+                    fs::create_dir_all(b.join("nested/deep")).unwrap();
+                    fs::create_dir_all(&target).unwrap();
+                    if existing_root { fs::create_dir(target.join("folder")).unwrap(); }
+                    for (root, label) in [(&a, "a"), (&b, "b")] {
+                        fs::write(root.join(format!("{label}.txt")), label).unwrap();
+                        fs::write(root.join(format!("nested/{label}.txt")), label).unwrap();
+                        fs::write(root.join(format!("nested/deep/{label}.txt")), label).unwrap();
+                        fs::write(root.join("nested/deep/shared.txt"), label).unwrap();
+                    }
+                    let journal = crate::operation_journal::OperationJournal::open(temp.path().join("audit")).unwrap();
+                    let mut zone = DropZone::default();
+                    let (first, second) = if reverse { (&b, &a) } else { (&a, &b) };
+                    zone.add(first).unwrap();
+                    zone.add(second).unwrap();
+                    let reviewed = zone.conflict_details(&target, usize::MAX);
+                    let control = CopyControl::default();
+                    let (results, skipped) = zone.transfer_new_only_audited(
+                        action, &target, &control, &journal, &reviewed);
+                    if action == Action::Copy {
+                        assert_eq!(control.progress().batch_total_bytes, 7);
+                        assert_eq!(control.progress().batch_bytes, 7);
+                    }
+                    assert!(results.iter().all(|(_, result)| result.is_ok()), "{results:?}");
+                    assert_eq!(skipped, 1);
+                    let out = target.join("folder");
+                    for label in ["a", "b"] {
+                        for relative in [format!("{label}.txt"), format!("nested/{label}.txt"), format!("nested/deep/{label}.txt")] {
+                            assert_eq!(fs::read(out.join(relative)).unwrap(), label.as_bytes());
+                        }
+                    }
+                    let first_label = if reverse { "b" } else { "a" };
+                    assert_eq!(fs::read(out.join("nested/deep/shared.txt")).unwrap(), first_label.as_bytes());
+                    assert!(second.join("nested/deep/shared.txt").exists());
+                    assert_eq!(first.exists(), action == Action::Copy);
+                    assert_eq!(zone.items(), &[second.clone()]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn new_only_duplicate_roots_merge_existing_nested_directories() {
+        for action in [Action::Copy, Action::Move] {
+            for reverse in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let a = temp.path().join("a/folder");
+                let b = temp.path().join("b/folder");
+                let target = temp.path().join("out");
+                for root in [&a, &b, &target.join("folder")] {
+                    fs::create_dir_all(root.join("nested")).unwrap();
+                }
+                fs::write(a.join("nested/a"), b"a").unwrap();
+                fs::write(b.join("nested/b"), b"b").unwrap();
+                fs::write(a.join("nested/shared"), b"a").unwrap();
+                fs::write(b.join("nested/shared"), b"b").unwrap();
+                fs::write(target.join("folder/nested/existing"), b"existing").unwrap();
+                let journal = crate::operation_journal::OperationJournal::open(temp.path().join("audit")).unwrap();
+                let mut zone = DropZone::default();
+                let (first, second) = if reverse { (&b, &a) } else { (&a, &b) };
+                zone.add(first).unwrap();
+                zone.add(second).unwrap();
+                let reviewed = zone.conflict_details(&target, usize::MAX);
+                let (results, skipped) = zone.transfer_new_only_audited(
+                    action, &target, &CopyControl::default(), &journal, &reviewed);
+                assert!(results.iter().all(|(_, result)| result.is_ok()), "{results:?}");
+                assert_eq!(skipped, 1);
+                let out = target.join("folder/nested");
+                assert_eq!(fs::read(out.join("a")).unwrap(), b"a");
+                assert_eq!(fs::read(out.join("b")).unwrap(), b"b");
+                assert_eq!(fs::read(out.join("existing")).unwrap(), b"existing");
+                assert_eq!(fs::read(out.join("shared")).unwrap(), if reverse { b"b" } else { b"a" });
+                assert!(second.join("nested/shared").exists());
+            }
         }
     }
 
@@ -2870,5 +3182,82 @@ mod parallel_transfer_tests {
         drop(lease);
         assert!(session.lock_batch(std::iter::once(&a)).is_ok());
         drop(reader);
+    }
+}
+
+#[cfg(test)]
+mod reviewed_identity_tests {
+    use super::*;
+
+    #[test]
+    fn replacements_reject_same_size_and_time_substitution_on_either_side() {
+        for comparison in [false, true] {
+            for replace_source in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let left = temp.path().join("left");
+                let right = temp.path().join("right");
+                fs::create_dir(&left).unwrap();
+                fs::create_dir(&right).unwrap();
+                let source = left.join("plan.dwg");
+                let target = right.join("plan.dwg");
+                fs::write(&source, b"first").unwrap();
+                fs::write(&target, b"older").unwrap();
+                let old_time = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+                let new_time = filetime::FileTime::from_unix_time(1_600_000_100, 0);
+                filetime::set_file_mtime(&source, new_time).unwrap();
+                filetime::set_file_mtime(&target, old_time).unwrap();
+                let review = if comparison {
+                    let rows = crate::folder_compare::compare(&left, &right,
+                        &std::sync::atomic::AtomicBool::new(false)).unwrap();
+                    let row = &rows[0];
+                    assert_eq!(row.difference, crate::folder_compare::Difference::LeftNewer);
+                    let incoming = row.left.as_ref().unwrap();
+                    let existing = row.right.as_ref().unwrap();
+                    Conflict {
+                        source: source.clone(), source_origin: None, existing_origin: None,
+                        source_identity: incoming.identity, existing_identity: existing.identity,
+                        source_size: Some(incoming.size), existing_size: Some(existing.size),
+                        source_modified: incoming.modified, existing_modified: existing.modified,
+                    }
+                } else {
+                    let mut zone = DropZone::default();
+                    zone.add(&source).unwrap();
+                    zone.conflict_details(&right, usize::MAX).remove(0)
+                };
+                assert!(review.source_identity.is_some() && review.existing_identity.is_some());
+                let changed = if replace_source { &source } else { &target };
+                let saved_time = if replace_source { new_time } else { old_time };
+                // Keep the old file alive so its identity cannot be reused.
+                fs::rename(changed, temp.path().join("saved.dwg")).unwrap();
+                fs::write(changed, b"other").unwrap();
+                filetime::set_file_mtime(changed, saved_time).unwrap();
+                let approved: std::collections::HashMap<_, _> =
+                    [(review.source.as_path(), &review)].into_iter().collect();
+                let mut plans = Vec::new();
+                assert!(plan_merge(Action::Copy, &source, &target, Some(&approved),
+                    &CopyControl::default(), &mut plans, 0).is_err());
+                assert!(plans.is_empty());
+                assert_eq!(fs::read(changed).unwrap(), b"other");
+                assert!(temp.path().join("saved.dwg").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn missing_review_identity_refuses_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let target = temp.path().join("target");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        let mut review = Conflict::read(&source, &target);
+        let guard = crate::replacement::Guard::prepare(&source, &target).unwrap();
+        assert!(guard.matches_review(&review));
+        let source_identity = review.source_identity;
+        review.source_identity = None;
+        assert!(!guard.matches_review(&review));
+        review.source_identity = source_identity;
+        review.existing_identity = None;
+        assert!(!guard.matches_review(&review));
     }
 }

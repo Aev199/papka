@@ -106,8 +106,8 @@ pub(crate) struct Guard {
 }
 impl Guard {
     pub(crate) fn matches_review(&self, shown: &crate::operations::Conflict) -> bool {
-        shown.existing_size.is_some_and(|size| self.target.matches_file(size,shown.existing_modified))
-            && shown.source_size.is_some_and(|size| self.source.matches_file(size,shown.source_modified))
+        shown.existing_size.is_some_and(|size| self.target.matches_file(size,shown.existing_modified,shown.existing_identity))
+            && shown.source_size.is_some_and(|size| self.source.matches_file(size,shown.source_modified,shown.source_identity))
     }
 
     pub(crate) fn prepare(source: &Path, target: &Path) -> io::Result<Self> {
@@ -250,9 +250,13 @@ fn replace_in_place(
     })();
     match incoming {
         Ok(incoming) => {
-            // Do not clean up a backup replaced by somebody else during the transfer.
-            if guard.target.republished(&backup).is_ok() {
-                let _ = crate::path_utils::remove_permanently(&backup);
+            // Keep the persisted intent if cleanup fails or the backup has
+            // changed. The journal can then show the surviving file.
+            if checkpoint("replace_cleaning_backup").is_ok()
+                && guard.target.republished(&backup).is_ok()
+                && crate::path_utils::remove_permanently(&backup).is_ok()
+            {
+                let _ = checkpoint("replace_backup_removed");
             }
             Ok(incoming.without_undo())
         }
@@ -402,6 +406,36 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"new model");
         assert!(!receipt.can_undo());
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2, "no backup left behind");
+    }
+
+    #[test]
+    fn in_place_cleanup_failure_keeps_a_discoverable_backup() {
+        use crate::operation_journal::{BackupState, OperationJournal, ReviewCache};
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("target");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        let plan = Plan::prepare_replace(Action::Copy, &source, &target).unwrap();
+        let guard = super::Guard::prepare(&source, &target).unwrap();
+        let journal = OperationJournal::open(tmp.path().join("jobs.db")).unwrap();
+        let id = journal.queue(&plan).unwrap();
+        journal.start(id).unwrap();
+        let result = super::replace_in_place(&plan, &guard, &target, &CopyControl::default(), &|phase| {
+            if phase == "replace_cleaning_backup" {
+                return Err(io::Error::other("cleanup unavailable"));
+            }
+            journal.checkpoint(id, phase)
+        });
+        assert!(result.is_ok());
+        journal.finish(id, &result).unwrap();
+        let rows = journal.review(30, &mut ReviewCache::default()).unwrap();
+        let row = rows.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.backup_state, Some(BackupState::BothVersions));
+        assert_eq!(fs::read(row.backup_path.as_ref().unwrap()).unwrap(), b"old");
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(journal.restore_replacement_backup(id).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
     }
 
     #[test]

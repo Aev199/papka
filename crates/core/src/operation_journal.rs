@@ -38,6 +38,54 @@ pub struct InterruptedAction {
     pub recovery: Option<String>,
     pub backup_path: Option<PathBuf>,
     pub backup_identity: Option<(u64, u64)>,
+    pub backup_state: Option<BackupState>,
+}
+
+/// Filesystem observations for a persisted replacement intent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupState {
+    OriginalAtTarget,
+    Available,
+    BothVersions,
+    ForeignBackup,
+    Missing,
+    Unavailable,
+}
+
+#[derive(Default)]
+pub struct ReviewCache {
+    entries: std::collections::HashMap<i64, (String, Option<String>, BackupState)>,
+}
+
+fn inspect_backup(record: &crate::replacement::BackupRecord) -> BackupState {
+    use BackupState::*;
+    let backup = record.path();
+    let target = record.target();
+    if backup.parent() != target.parent() || backup == target {
+        return Unavailable;
+    }
+    // Check the parent too: a missing mount or inaccessible share must not
+    // be mistaken for a missing file.
+    if !backup.parent().and_then(|p| fs::metadata(p).ok()).is_some_and(|m| m.is_dir()) {
+        return Unavailable;
+    }
+    let identity = |path: &Path| -> io::Result<Option<(u64,u64)>> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() =>
+                Ok(Some(crate::undo_snapshot::Snapshot::capture(path)?.root_identity())),
+            Ok(_) => Ok(Some((u64::MAX, u64::MAX))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    match (identity(&backup), identity(&target)) {
+        (Ok(Some(b)), Ok(_)) if b != record.identity => ForeignBackup,
+        (Ok(Some(_)), Ok(None)) => Available,
+        (Ok(Some(_)), Ok(Some(_))) => BothVersions,
+        (Ok(None), Ok(Some(t))) if t == record.identity => OriginalAtTarget,
+        (Ok(None), Ok(_)) => Missing,
+        _ => Unavailable,
+    }
 }
 
 fn sql_error(error: rusqlite::Error) -> io::Error { io::Error::other(error) }
@@ -92,6 +140,7 @@ impl OperationJournal {
         if !columns.iter().any(|name| name == "phase") { tx.execute_batch("ALTER TABLE operation_jobs ADD COLUMN phase TEXT").map_err(sql_error)?; }
         if !columns.iter().any(|name| name == "recovery") { tx.execute_batch("ALTER TABLE operation_jobs ADD COLUMN recovery TEXT").map_err(sql_error)?; }
         if !columns.iter().any(|name| name == "backup_info") { tx.execute_batch("ALTER TABLE operation_jobs ADD COLUMN backup_info TEXT").map_err(sql_error)?; }
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS operation_jobs_backups ON operation_jobs(id DESC) WHERE backup_info IS NOT NULL;").map_err(sql_error)?;
         tx.commit().map_err(sql_error)?;
         Ok(journal)
     }
@@ -233,7 +282,7 @@ impl OperationJournal {
         let recovery = result.as_ref().err().and_then(crate::replacement::recovery).map(ToString::to_string);
         let changed = self.connection()?.execute(
             "UPDATE operation_jobs SET status=?2,error=?3,updated_ms=?4,recovery=?5,
-                 backup_info=CASE WHEN ?2='done' OR phase='replace_rolled_back' THEN NULL ELSE backup_info END
+                 backup_info=CASE WHEN phase IN ('replace_backup_removed','replace_rolled_back') THEN NULL ELSE backup_info END
              WHERE id=?1 AND status='running'",
             params![id, status, error, clock_ms(), recovery],
         ).map_err(sql_error)?;
@@ -293,7 +342,7 @@ impl OperationJournal {
         let conn = self.connection()?;
         let encoded: String = conn.query_row(
             "SELECT backup_info FROM operation_jobs
-             WHERE id=?1 AND status IN ('interrupted','failed') AND backup_info IS NOT NULL",
+             WHERE id=?1 AND status IN ('interrupted','failed','done') AND backup_info IS NOT NULL",
             params![id], |row| row.get(0),
         ).map_err(sql_error)?;
         let record: crate::replacement::BackupRecord =
@@ -324,20 +373,30 @@ impl OperationJournal {
         Ok(())
     }
 
+    pub fn has_running_backup(&self) -> io::Result<bool> {
+        self.connection()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_jobs WHERE backup_info IS NOT NULL AND status='running')",
+            [], |row| row.get(0),
+        ).map_err(sql_error)
+    }
+
     pub fn recent(&self, max: usize) -> io::Result<Vec<InterruptedAction>> {
         self.records(max, true)
     }
 
     fn records(&self, max: usize, include_finished: bool) -> io::Result<Vec<InterruptedAction>> {
         let conn = self.connection()?;
-        let mut stmt = conn.prepare(
+        // Read the ordinary history in primary-key order and fetch backup
+        // candidates through a partial index, independently of the history cap.
+        let query = if include_finished {
+            "SELECT id,action,source,destination,status,phase,error,recovery,backup_info FROM operation_jobs ORDER BY id DESC LIMIT ?1"
+        } else {
             "SELECT id,action,source,destination,status,phase,error,recovery,backup_info FROM operation_jobs
-             WHERE ?2 OR (phase IS NOT 'replace_backup_restored' AND
-                 (status IN ('queued','running','interrupted') OR (status='failed' AND phase IS NOT NULL)))
-             ORDER BY (backup_info IS NOT NULL AND status IN ('interrupted','failed','running')) DESC,
-                 id DESC LIMIT ?1"
-        ).map_err(sql_error)?;
-        let mapped = stmt.query_map(params![max.min(100) as i64, include_finished], |row| {
+             WHERE phase IS NOT 'replace_backup_restored' AND phase IS NOT 'replace_original_at_target' AND
+             (status IN ('queued','running','interrupted') OR (status='failed' AND phase IS NOT NULL))
+             ORDER BY id DESC LIMIT ?1"
+        };
+        let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<InterruptedAction> {
             let backup: Option<String> = row.get(8)?;
             let backup = backup.map(|value| serde_json::from_str::<crate::replacement::BackupRecord>(&value))
                 .transpose().map_err(|error| rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(error)))?;
@@ -348,9 +407,76 @@ impl OperationJournal {
                 status: row.get(4)?, phase: row.get(5)?, error: row.get(6)?, recovery: row.get(7)?,
                 backup_path: backup.as_ref().map(|record| record.path()),
                 backup_identity: backup.map(|record| record.identity),
+                backup_state: None,
             })
-        }).map_err(sql_error)?;
-        mapped.collect::<Result<Vec<_>,_>>().map_err(sql_error)
+        };
+        let mut stmt = conn.prepare(query).map_err(sql_error)?;
+        let mut rows = stmt.query_map(params![max.min(100) as i64], read).map_err(sql_error)?
+            .collect::<Result<Vec<_>,_>>().map_err(sql_error)?;
+        if max == 0 { return Ok(rows); }
+        let mut stmt = conn.prepare(
+            "SELECT id,action,source,destination,status,phase,error,recovery,backup_info FROM operation_jobs
+             WHERE backup_info IS NOT NULL AND status != 'running' ORDER BY id DESC"
+        ).map_err(sql_error)?;
+        let backups = stmt.query_map([], read).map_err(sql_error)?
+            .collect::<Result<Vec<_>,_>>().map_err(sql_error)?;
+        let mut seen: std::collections::HashSet<i64> = rows.iter().map(|row| row.id).collect();
+        for backup in backups {
+            if seen.insert(backup.id) { rows.push(backup); }
+        }
+        Ok(rows)
+    }
+
+    /// Run only on a background executor. Cache filesystem observations for
+    /// the lifetime of the open panel; explicit restore always revalidates.
+    pub fn review(&self, max: usize, cache: &mut ReviewCache) -> io::Result<Vec<InterruptedAction>> {
+        let mut rows = self.recent(max)?;
+        let conn = self.connection()?;
+        for row in &mut rows {
+            if row.backup_path.is_none() || row.status == "running" { continue; }
+            let encoded: String = match conn.query_row(
+                "SELECT backup_info FROM operation_jobs WHERE id=?1 AND backup_info IS NOT NULL",
+                params![row.id], |r| r.get(0)) {
+                Ok(value) => value,
+                Err(rusqlite::Error::QueryReturnedNoRows) => continue,
+                Err(error) => return Err(sql_error(error)),
+            };
+            let state = match cache.entries.get(&row.id) {
+                Some((old, phase, state)) if old == &encoded && phase == &row.phase => *state,
+                _ => {
+                    let record: crate::replacement::BackupRecord = serde_json::from_str(&encoded).map_err(io::Error::other)?;
+                    let state = inspect_backup(&record);
+                    cache.entries.insert(row.id, (encoded.clone(), row.phase.clone(), state));
+                    state
+                }
+            };
+            row.backup_state = Some(state);
+            // A crash after the rename but before the SQLite update is
+            // already restored. Retire the intent only with identity proof.
+            if state == BackupState::OriginalAtTarget {
+                let phase = if matches!(row.phase.as_deref(), Some("replace_restoring_backup" | "replace_rolled_back")) {
+                    "replace_backup_restored"
+                } else {
+                    "replace_original_at_target"
+                };
+                conn.execute("UPDATE operation_jobs SET phase=?3,backup_info=NULL
+                    WHERE id=?1 AND backup_info=?2 AND status != 'running'",
+                    params![row.id, encoded, phase]).map_err(sql_error)?;
+                row.phase = Some(phase.into());
+                row.backup_path = None;
+                row.backup_identity = None;
+            }
+        }
+        // Extra rows exist solely for recovery. Do not show an already
+        // restored old record for one refresh after retiring its intent.
+        let mut position = 0;
+        rows.retain(|row| {
+            position += 1;
+            position <= max.min(100) || row.backup_path.is_some()
+        });
+        let ids: std::collections::HashSet<i64> = rows.iter().map(|row| row.id).collect();
+        cache.entries.retain(|id, _| ids.contains(id));
+        Ok(rows)
     }
 
     /// Removing a diagnostic record does not touch source/target files.
@@ -368,6 +494,110 @@ impl OperationJournal {
 mod tests {
     use super::*;
     use crate::operations::{Action, Plan};
+    #[test]
+    fn review_distinguishes_intent_backup_and_completed_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("target");
+        let backup = tmp.path().join(".backup");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        let plan = Plan::prepare_replace(Action::Copy, &source, &target).unwrap();
+        let journal = OperationJournal::open(tmp.path().join("jobs.sqlite")).unwrap();
+        let id = journal.queue(&plan).unwrap();
+        journal.start(id).unwrap();
+        let identity = crate::undo_snapshot::Snapshot::capture(&target).unwrap().root_identity();
+        let record = crate::replacement::BackupRecord::new(&backup, &target, identity);
+        journal.checkpoint(id, &format!("{}{}", crate::replacement::BACKUP_CHECKPOINT,
+            serde_json::to_string(&record).unwrap())).unwrap();
+        // Cancellation before rename leaves only an intent.
+        journal.finish(id, &Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))).unwrap();
+        let rows = journal.review(30, &mut ReviewCache::default()).unwrap();
+        assert_eq!(rows[0].backup_state, Some(BackupState::OriginalAtTarget));
+        assert!(journal.restore_replacement_backup(id).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(journal.unresolved(30).unwrap().is_empty());
+    }
+
+    #[test]
+    fn review_retains_old_real_backups_and_recognizes_crash_after_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("target");
+        let backup = tmp.path().join(".backup");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        let plan = Plan::prepare_replace(Action::Copy, &source, &target).unwrap();
+        let journal = OperationJournal::open(tmp.path().join("jobs.sqlite")).unwrap();
+        let id = journal.queue(&plan).unwrap();
+        journal.start(id).unwrap();
+        let identity = crate::undo_snapshot::Snapshot::capture(&target).unwrap().root_identity();
+        let record = crate::replacement::BackupRecord::new(&backup, &target, identity);
+        journal.checkpoint(id, &format!("{}{}", crate::replacement::BACKUP_CHECKPOINT,
+            serde_json::to_string(&record).unwrap())).unwrap();
+        crate::operations::safe_rename(&target, &backup).unwrap();
+        journal.mark_interrupted().unwrap();
+        for _ in 0..35 {
+            let other = journal.queue(&plan).unwrap();
+            journal.start(other).unwrap();
+            journal.finish(other, &Err(io::Error::other("unrelated"))).unwrap();
+        }
+        let mut cache = ReviewCache::default();
+        let rows = journal.review(30, &mut cache).unwrap();
+        assert_eq!(rows.len(), 31);
+        assert_eq!(rows.iter().find(|r| r.id == id).unwrap().backup_state, Some(BackupState::Available));
+        fs::write(&target, b"new writer").unwrap();
+        assert!(journal.restore_replacement_backup(id).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"new writer");
+        let rows = journal.review(30, &mut ReviewCache::default()).unwrap();
+        assert_eq!(rows.iter().find(|r| r.id == id).unwrap().backup_state, Some(BackupState::BothVersions));
+        fs::remove_file(&target).unwrap();
+        // Simulate exit after restoring the name and before the SQLite update.
+        journal.connection().unwrap().execute(
+            "UPDATE operation_jobs SET phase='replace_restoring_backup' WHERE id=?1", params![id]).unwrap();
+        crate::operations::safe_rename(&backup, &target).unwrap();
+        let rows = journal.review(30, &mut ReviewCache::default()).unwrap();
+        assert!(!rows.iter().any(|r| r.id == id));
+        assert!(journal.restore_replacement_backup(id).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+    }
+
+    #[test]
+    fn missing_mount_and_foreign_backup_are_never_offered_for_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mount = tmp.path().join("mount");
+        fs::create_dir(&mount).unwrap();
+        let target = mount.join("target");
+        let backup = mount.join(".backup");
+        fs::write(&target, b"old").unwrap();
+        let identity = crate::undo_snapshot::Snapshot::capture(&target).unwrap().root_identity();
+        let record = crate::replacement::BackupRecord::new(&backup, &target, identity);
+        fs::rename(&target, mount.join("original")).unwrap();
+        fs::write(&backup, b"foreign").unwrap();
+        assert_eq!(inspect_backup(&record), BackupState::ForeignBackup);
+        fs::rename(&mount, tmp.path().join("offline")).unwrap();
+        assert_eq!(inspect_backup(&record), BackupState::Unavailable);
+    }
+
+    #[test]
+    fn history_and_backup_queries_use_ordered_indexes_without_sorting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = OperationJournal::open(tmp.path().join("jobs.sqlite")).unwrap();
+        let conn = journal.connection().unwrap();
+        for query in [
+            "EXPLAIN QUERY PLAN SELECT id,action,source,destination,status,phase,error,recovery,backup_info FROM operation_jobs ORDER BY id DESC LIMIT 30",
+            "EXPLAIN QUERY PLAN SELECT id,action,source,destination,status,phase,error,recovery,backup_info FROM operation_jobs WHERE backup_info IS NOT NULL AND status != 'running' ORDER BY id DESC"
+        ] {
+            let mut stmt = conn.prepare(query).unwrap();
+            let plan = stmt.query_map([], |row| row.get::<_, String>(3)).unwrap()
+                .collect::<Result<Vec<_>,_>>().unwrap().join(" ");
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+            if query.contains("backup_info IS NOT NULL") {
+                assert!(plan.contains("operation_jobs_backups"), "{plan}");
+            }
+        }
+    }
+
     #[test]
     fn replacement_backup_survives_crash_and_never_overwrites_a_writer() {
         let temp = tempfile::tempdir().unwrap();

@@ -800,7 +800,7 @@ async fn check_archive_undo(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindowHand
     let original = entity.update(cx,|ui,cx|{
         let original = ui.transfers.report.as_ref().unwrap().failures[0].clone();
         ui.request_transfer(Transfer {
-            cut: None, zone,target:target.clone(),copy:true,keep_both:false,reviewed:Vec::new(),restore_failed:false,import:None,
+            cut: None, zone,target:target.clone(),copy:true,keep_both: false, new_only: false,reviewed:Vec::new(),restore_failed:false,import:None,
         },cx);
         original
     });
@@ -820,7 +820,10 @@ async fn check_archive_undo(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindowHand
         id
     }).unwrap();
     for _ in 0..400 {
-        if !cx.update(|cx|entity.read(cx).transfers.occupied()) { break; }
+        if !cx.update(|cx| {
+            let ui = entity.read(cx);
+            ui.retry_preparing.is_some() || ui.transfers.occupied()
+        }) { break; }
         cx.background_executor().timer(Duration::from_millis(20)).await;
     }
     assert_eq!(std::fs::read_to_string(target.join("retry-after-zip.txt")).unwrap(),"recovered");

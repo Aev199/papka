@@ -155,7 +155,7 @@ mod tests {
     #[test]
     fn the_journal_never_substitutes_a_recycle_bin_for_undo_or_unknown_targets() {
         let mut entry=crate::InterruptedAction{id:7,action:"undo_create_file".into(),source:"a.txt".into(),destination:None,
-            status:"interrupted".into(),phase:None,error:None,recovery:None,backup_path:None,backup_identity:None};
+            status:"interrupted".into(),phase:None,error:None,recovery:None,backup_path:None,backup_identity:None,backup_state:None};
         assert_eq!(super::operation_labels(&entry),("#7 · Отмена создания файла · прервано".into(),None));
         entry.action="rename".into();
         entry.destination=Some(r"\\?\UNC\srv\share\Destination already exists.txt".into());

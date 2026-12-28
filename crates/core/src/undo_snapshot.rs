@@ -24,10 +24,15 @@ impl Snapshot {
     pub(crate) fn root_identity(&self) -> (u64, u64) {
         self.0[0].identity
     }
+    pub(crate) fn directories(&self) -> impl Iterator<Item = (&Path, (u64, u64))> {
+        self.0.iter().filter(|item| item.directory)
+            .map(|item| (item.relative.as_path(), item.identity))
+    }
+
     /// Compare the file details reviewed by the user with the very same
     /// snapshot that will guard execution. No second filesystem pass.
-    pub(crate) fn matches_file(&self, size: u64, modified: Option<SystemTime>) -> bool {
-        matches!(self.0.as_slice(), [item] if !item.directory && item.size == size && item.modified == modified)
+    pub(crate) fn matches_file(&self, size: u64, modified: Option<SystemTime>, identity: Option<(u64, u64)>) -> bool {
+        matches!(self.0.as_slice(), [item] if !item.directory && Some(item.identity) == identity && item.size == size && item.modified == modified)
     }
 
     pub(crate) fn capture(root: &Path) -> io::Result<Self> {
@@ -143,14 +148,15 @@ fn attributes(meta: &fs::Metadata) -> u32 {
 }
 
 #[cfg(unix)]
-fn identity(path: &Path) -> io::Result<((u64, u64), fs::Metadata)> {
+pub(crate) fn identity(path: &Path) -> io::Result<((u64, u64), fs::Metadata)> {
     use std::os::unix::fs::MetadataExt;
     let meta = fs::symlink_metadata(path)?;
+    if meta.ino() == 0 { return Err(io::Error::other("Filesystem did not provide a stable file identity")); }
     Ok(((meta.dev(), meta.ino()), meta))
 }
 
 #[cfg(windows)]
-fn identity(path: &Path) -> io::Result<((u64, u64), fs::Metadata)> {
+pub(crate) fn identity(path: &Path) -> io::Result<((u64, u64), fs::Metadata)> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -174,7 +180,7 @@ fn identity(path: &Path) -> io::Result<((u64, u64), fs::Metadata)> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn identity(_: &Path) -> io::Result<((u64, u64), fs::Metadata)> {
+pub(crate) fn identity(_: &Path) -> io::Result<((u64, u64), fs::Metadata)> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "File identity unavailable; undo disabled",

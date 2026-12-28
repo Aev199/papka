@@ -3417,7 +3417,7 @@ impl Explorer {
                     .child(icon_button("close-review", "fm/x.svg", "Закрыть", false, true)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_operation_review(cx)))))
                 .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
-                    .child("Последние 30 операций"));
+                    .child("Последние 30 операций и незавершённые резервы"));
             if let Some(control) = &self.transfers.control {
                 let progress = control.progress();
                 panel = panel.child(div().child(format!("Обработано: {}/{}", progress.processed, progress.total)))
@@ -3458,6 +3458,9 @@ impl Explorer {
                         Some("replace_restoring_backup") => Some("Этап: восстановление резервного файла"),
                         Some("replace_rolled_back") => Some("Прежний файл возвращён на место"),
                         Some("replace_backup_restored") => Some("Этап: резервный файл восстановлен"),
+                        Some("replace_original_at_target") => Some("Прежний файл на исходном месте"),
+                        Some("replace_cleaning_backup") => Some("Этап: очистка резерва"),
+                        Some("replace_backup_removed") => Some("Резерв удалён"),
                         Some("replace_incoming") => Some("Этап: создание нового файла"),
                         Some("replace_verifying_copy") => Some("Этап: проверка новой копии"),
                         Some("undo_replacement_incoming") => Some("Этап: отмена нового действия"),
@@ -3466,9 +3469,21 @@ impl Explorer {
                     }.map(str::to_owned))
                     .children(entry.error.as_ref().filter(|text|entry.recovery.as_ref()!=Some(text)).cloned())
                     .children(entry.recovery.clone())
-                    .children(entry.backup_path.as_ref().filter(|_| problem).map(|path| div().text_color(rgb(TEXT_MUTED))
+                    .children(entry.backup_path.as_ref().map(|path| div().text_color(rgb(TEXT_MUTED))
                         .child(format!("Резервный путь: {}", path.display()))))
-                    .children((problem && entry.backup_path.is_some() && entry.phase.as_deref() != Some("replace_backup_restored")).then(|| {
+                    .children(entry.backup_state.map(|state| {
+                        use filemanager_core::operation_journal::BackupState::*;
+                        match state {
+                            OriginalAtTarget => "Прежний файл на исходном месте",
+                            Available => "Резерв доступен для восстановления",
+                            BothVersions => "Оба пути заняты. Проверьте версии вручную",
+                            ForeignBackup => "В резервном пути находится другой файл",
+                            Missing => "Прежний файл не найден по проверенным путям",
+                            Unavailable => "Не удалось проверить пути. Проверьте доступ к носителю и откройте журнал снова",
+                        }
+                    }))
+                    .children((entry.backup_state == Some(filemanager_core::operation_journal::BackupState::Available)
+                        && entry.status != "running").then(|| {
                         text_button(SharedString::from(format!("restore-backup-{recovery_id}")), "Восстановить прежний файл", ButtonKind::Ghost)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let Some(journal) = this.operation_journal.clone() else { return; };
@@ -5472,8 +5487,7 @@ impl Explorer {
         let cursor = state.cursor;
         let lines = state.lines.clone();
         let summary = state.summary;
-        let skip = if summary.folders == 0 { "Пропустить" }
-            else if state.copy { "Копировать только новые" } else { "Переместить только новые" };
+        let skip = summary.skip_label(state.copy);
         let action_button = |key: &'static str, text: String, kind: ButtonKind, choice: crate::ConflictChoice| {
             text_button(key, text, kind)
                 .when(state.focus == Some(choice), |btn| btn.border_2()
