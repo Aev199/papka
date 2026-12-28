@@ -1863,7 +1863,7 @@ mod tests {
                     assert_eq!(fs::read(out.join("nested/deep/shared.txt")).unwrap(), first_label.as_bytes());
                     assert!(second.join("nested/deep/shared.txt").exists());
                     assert_eq!(first.exists(), action == Action::Copy);
-                    assert_eq!(zone.items(), &[second.clone()]);
+                    assert_eq!(zone.items(), &[crate::path_utils::canonical(second).unwrap()]);
                 }
             }
         }
