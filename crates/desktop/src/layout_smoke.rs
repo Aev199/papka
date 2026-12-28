@@ -643,7 +643,7 @@ fn check_search_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>) 
     }
     // A second document of the same kind must not inherit the first one's
     // scroll position. Read the visible text with a real selection gesture.
-    let text = || crate::quick_look::QuickContent::Text("FIRST\n".repeat(12)+&"LAST\n".repeat(100));
+    let text = || crate::quick_look::QuickContent::text(std::path::Path::new("sample.txt"), "FIRST\n".repeat(12)+&"LAST\n".repeat(100));
     entity.update(cx,|ui,cx| {
         ui.quick_look = Some(crate::quick_look::QuickLook::new(ui.search.hits[1].path.clone(), text()));
         cx.notify();

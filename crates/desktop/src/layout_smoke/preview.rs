@@ -322,7 +322,7 @@ pub(super) fn check_key_scope(win: &mut Window, cx: &mut App, entity: &Entity<Ex
     // source and separately ensure Ctrl+C cannot reach files during the fade.
     send_key(win,cx,"space");
     entity.update(cx,|ui,_| ui.quick_look.as_mut().unwrap()
-        .stage(crate::quick_look::QuickContent::Text("preview B".into())));
+        .stage(crate::quick_look::QuickContent::text(std::path::Path::new("sample.txt"), "preview B".into())));
     draw(win,cx);
     send_key(win,cx,"ctrl-a");
     assert_eq!(entity.read(cx).selected_text_for_copy().as_deref(),Some("preview B"));

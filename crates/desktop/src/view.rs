@@ -1248,10 +1248,9 @@ impl Explorer {
             QuickContent::Markdown(doc) => div().id(("quick-look-markdown", look.markdown_raw as usize))
                 .size_full().overflow_y_scroll().p_4().child(doc.render(look.markdown_raw, &frame)).into_any_element(),
             QuickContent::Text(text) => {
-                let spans = crate::code_highlight::highlight(&path, text);
                 div().id("quick-look-text").size_full().overflow_y_scroll().p_3()
                     .font_family("Consolas").text_size(px(ui::SECONDARY_TEXT)).line_height(px(18.)).text_color(rgb(TEXT))
-                    .child(frame.styled(text.clone(), spans, '\n')).into_any_element()
+                    .child(frame.styled(text.text.clone(), text.styles(), '\n')).into_any_element()
             }
             QuickContent::Word(preview) => div().id("quick-look-word").size_full().overflow_y_scroll().p_4()
                 .text_size(px(ui::DIALOG_TITLE_TEXT)).line_height(px(23.)).text_color(rgb(TEXT))
@@ -1335,7 +1334,7 @@ impl Explorer {
                     .into_any_element()
             },
             QuickContent::Table(table) if table.cut => div().child("Показано начало таблицы").into_any_element(),
-            QuickContent::Text(_) => if let Some(lang) = crate::code_highlight::language_label(&path) {
+            QuickContent::Text(doc) => if let Some(lang) = doc.language {
                 div().child(lang).into_any_element()
             } else { div().into_any_element() },
             _ => div().into_any_element(),
@@ -4255,11 +4254,25 @@ impl Explorer {
     }
 
     fn show_cascade(&mut self, serial: u64, kind: CascadeKind, cx: &mut Context<Self>) {
-        let Some(menu) = self.context_menu.as_mut().filter(|menu| menu.serial == serial) else { return };
+        let Some(menu) = self.context_menu.as_ref().filter(|menu| menu.serial == serial) else { return };
+        let matched = if menu.keyboard.filter_active() {
+            menu.keyboard.matched_child(&self.cascade_items(menu, kind))
+        } else { None };
+        let Some(menu) = self.context_menu.as_mut() else { return };
         let already_open = menu.cascade.nested.as_ref().or(menu.cascade.open.as_ref())
             .is_some_and(|open|open.kind==kind);
         menu.cascade.show(kind);
-        if !already_open { menu.keyboard.child_scroll(kind).set_offset(Default::default()); }
+        if !already_open {
+            let scroll = menu.keyboard.child_scroll(kind);
+            scroll.set_offset(Default::default());
+            if let Some(index) = matched {
+                let cascade = &mut menu.cascade;
+                if let Some(open) = cascade.nested.as_mut().or(cascade.open.as_mut()).filter(|open|open.kind == kind) {
+                    open.selected = index;
+                    scroll.scroll_to_item(index);
+                }
+            }
+        }
         if !matches!(kind, CascadeKind::ShellChild(..)) {
             menu.keyboard.focused = Some(format!("cascade-{kind:?}"));
         }
@@ -4382,6 +4395,11 @@ impl Explorer {
             return false;
         }
         let serial = menu.serial;
+        // A key burst may arrive before GPUI paints the changed filter.
+        // Register actions from the same list builder used for painting.
+        if menu.keyboard.needs_rows() && matches!(key, "enter" | "right" | "home" | "end" | "up" | "down") {
+            drop(self.context_menu_list(menu, window, cx));
+        }
         if let Some(open) = menu.cascade.nested.as_ref().or(menu.cascade.open.as_ref()) {
             let kind = open.kind;
             let rows = self.cascade_items(menu, kind);
@@ -4428,6 +4446,8 @@ impl Explorer {
             match key {
                 "escape" => {
                     if let Some(menu) = self.context_menu.as_mut() && menu.keyboard.clear_filter() {
+                        menu.cascade.close();
+                        menu.cascade.focused = None;
                         cx.notify();
                         return true;
                     }
@@ -4657,7 +4677,7 @@ impl Explorer {
         row
     }
 
-    fn context_menu_view(&self, menu: &ContextMenu, phase:crate::popup_motion::Phase, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn context_menu_list(&self, menu: &ContextMenu, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         // Never taller than the window: a long menu scrolls instead of
         // running past the bottom edge.
         let max_height = (window.viewport_size().height - px(ui::POPUP_MARGIN*2.)).max(px(0.));
@@ -4692,7 +4712,7 @@ impl Explorer {
         let filtering = menu.keyboard.filter_active();
         let accepts = |label: &str| menu.keyboard.accepts(label);
         let accepts_cascade = |kind: CascadeKind, label: &str| {
-            !filtering || accepts(label) || self.cascade_items(menu, kind).iter().any(|(_, child, _)| accepts(child))
+            !filtering || accepts(label) || menu.keyboard.matched_child(&self.cascade_items(menu, kind)).is_some()
         };
         let sep = |list: Stateful<Div>| if filtering { list } else { list.child(Self::separator()) };
         if filtering {
@@ -4707,6 +4727,8 @@ impl Explorer {
                         .child(small_icon("fm/x.svg", TEXT_MUTED))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(m) = this.context_menu.as_mut().filter(|m| m.serial == serial) && m.keyboard.clear_filter() {
+                                m.cascade.close();
+                                m.cascade.focused = None;
                                 cx.notify();
                             }
                         })))
@@ -5198,8 +5220,8 @@ impl Explorer {
             MenuTarget::Tab(group, index) => {
                 let group = *group;
                 let index = *index;
-                let Some(tabs) = self.browser.group(group).map(|g| &g.tabs) else { return div().into_any_element(); };
-                if index >= tabs.len() { return div().into_any_element(); }
+                let Some(tabs) = self.browser.group(group).map(|g| &g.tabs) else { return list; };
+                if index >= tabs.len() { return list; }
                 let many = tabs.len() > 1;
                 let closable = (many || self.browser.groups.len() > 1) && !tabs[index].pinned;
                 let can_add = self.browser.tab_count() < filemanager_core::panes::MAX_TABS;
@@ -5262,6 +5284,11 @@ impl Explorer {
             list = list.child(div().h(px(ui::MENU_ROW_HEIGHT)).px_2().flex().items_center()
                 .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM)).child("Ничего не найдено"));
         }
+        list
+    }
+
+    fn context_menu_view(&self, menu: &ContextMenu, phase:crate::popup_motion::Phase, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let list = self.context_menu_list(menu, window, cx);
         let animated=list.relative().opacity(phase.alpha).mt(px(-6.*(1.-phase.alpha)))
             .when(phase.closing,|list|list.child(crate::popup_motion::shield()));
         let main = deferred(anchored().position(menu.position).snap_to_window_with_margin(px(8.)).child(animated))

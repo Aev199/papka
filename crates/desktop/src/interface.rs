@@ -31,7 +31,7 @@ const SETTING_FLAGS: [&str; 11] = [
     "Проверять обновления раз в день",
     "Записывать историю изменений файлов",
     "Компактные панели",
-    "Стекло окна (Mica)",
+    "Прозрачный фон окна (Mica)",
 ];
 /// The order arrows walk the rows in, as they are shown.
 const SETTING_ORDER: [usize; 11] = [0, 10, 1, 2, 9, 3, 4, 5, 6, 8, 7];
@@ -626,7 +626,9 @@ impl Explorer {
             // Atlas: search field on top, commands in sections with icons
             // and shortcut keys, key hints at the bottom.
             let results = commands(&palette.query);
-            let mut list = div().id("palette-list").min_h_0().max_h(px(list_height)).overflow_y_scroll().py_1()
+            // Section headings occupy one command row too. The initial viewport
+            // therefore ends at a row boundary even with several sections.
+            let mut list = div().id("palette-list").min_h_0().max_h(px(ui::command_list_height(list_height))).overflow_y_scroll()
                 .track_scroll(&palette.scroll);
             if results.is_empty() {
                 list = list.child(div().px_4().py_3().text_color(rgb(TEXT_MUTED)).child("Команды не найдены"));
@@ -637,7 +639,8 @@ impl Explorer {
                 if command.group != group {
                     group = command.group;
                     list = list.child(
-                        div().px_4().pt_2().pb_1().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).child(group),
+                        div().h(px(ui::PALETTE_ROW_HEIGHT)).flex_none().flex().items_center().px_4()
+                            .text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).child(group),
                     );
                 }
                 let enabled = self.command_enabled(&command);
@@ -647,7 +650,7 @@ impl Explorer {
                     div()
                         .id(("palette-command", index))
                         .mx_1()
-                        .h(px(ui::PALETTE_ROW_HEIGHT))
+                        .h(px(ui::PALETTE_ROW_HEIGHT)).flex_none()
                         .px_3()
                         .flex()
                         .items_center()
@@ -735,7 +738,7 @@ impl Explorer {
                 .child(div().px_1().text_size(px(ui::CAPTION_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(TEXT_DIM)).child(title))
                 .child(card.p_1().rounded(px(ui::PANEL_RADIUS)).bg(rgb(SURFACE)).border_1().border_color(rgb(BORDER)));
-            let mut body = div().flex().flex_col().gap_3().text_size(px(ui::BODY_TEXT));
+            let mut body = div().flex().flex_col().gap_2().text_size(px(ui::BODY_TEXT));
 
             // Appearance, with the accent colours chosen separately for each theme.
             let choices = |id: &'static str, label: &'static str, names: &[&'static str], chosen: usize, pick: fn(&mut Settings, usize), cx: &mut Context<Self>| {
@@ -765,11 +768,11 @@ impl Explorer {
                 });
             #[cfg(all(test, target_os = "linux"))]
             let theme_row = theme_row.when(settings.selected == 0, |row| row.child(crate::layout_smoke::probe("setting-focus")));
-            let mut look = div().flex().flex_col().gap_0p5()
+            let mut look = div().flex().flex_col()
                 .child(theme_row)
-                .child(check(10, cx))
-                .child(div().px_2p5().pb_1().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
-                    .child("На Windows 11 — системный Mica Alt, на Windows 10 — мягкая подсветка обоями рабочего стола. Список файлов остаётся плотным."))
+                .child(check(10, cx).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(
+                    "Windows 11 с версии 22H2 использует Mica Alt. На более ранних версиях фон берётся из обоев. Список файлов остаётся непрозрачным."
+                ).build(window, cx)))
                 .child(check(1, cx)).child(check(2, cx)).child(check(9, cx));
             for (light, label, chosen) in [(false, "Акцент тёмной темы", settings.accent_dark), (true, "Акцент светлой темы", settings.accent_light)] {
                 let swatches = theme::ACCENT_SCHEMES.iter().enumerate().map(|(index, scheme)| {

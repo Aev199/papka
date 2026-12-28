@@ -23,6 +23,8 @@ impl Row {
 #[derive(Clone)]
 pub(crate) struct Keyboard {
     rows: Rc<RefCell<Vec<Row>>>,
+    dirty: Rc<Cell<bool>>,
+    pub shell_expanded: bool,
     pub focused: Option<String>,
     pub filter: String,
     pub scroll: ScrollHandle,
@@ -33,6 +35,8 @@ impl Default for Keyboard {
     fn default() -> Self {
         Self {
             rows: Default::default(),
+            dirty: Rc::new(Cell::new(true)),
+            shell_expanded: false,
             focused: None,
             filter: String::new(),
             scroll: ScrollHandle::new(),
@@ -65,7 +69,24 @@ fn next_index(count: usize, current: Option<usize>, direction: isize) -> Option<
 }
 
 impl Keyboard {
-    pub fn begin_render(&self) { self.rows.borrow_mut().clear(); }
+    pub fn begin_render(&self) {
+        self.rows.borrow_mut().clear();
+        self.dirty.set(false);
+    }
+    pub fn needs_rows(&self) -> bool { self.dirty.get() }
+    pub fn invalidate(&self) {
+        self.rows.borrow_mut().clear();
+        self.dirty.set(true);
+    }
+    fn filter_changed(&mut self) {
+        self.invalidate();
+        self.focused = None;
+        self.scroll.set_offset(Default::default());
+    }
+    pub fn matched_child(&self, rows: &[(&str, String, bool)]) -> Option<usize> {
+        if self.filter.trim().is_empty() { return None; }
+        rows.iter().position(|(_, label, enabled)| *enabled && self.accepts(label))
+    }
     pub fn filter_active(&self) -> bool { !self.filter.is_empty() }
     pub fn accepts(&self, text: &str) -> bool { matches_filter(text, &self.filter) }
     pub fn row_count(&self) -> usize { self.rows.borrow().len() }
@@ -79,15 +100,13 @@ impl Keyboard {
             }
         }
         if added {
-            self.focused = None;
-            self.scroll.set_offset(Default::default());
+            self.filter_changed();
         }
         added
     }
     pub fn pop_filter(&mut self) -> bool {
         if self.filter.pop().is_some() {
-            self.focused = None;
-            self.scroll.set_offset(Default::default());
+            self.filter_changed();
             true
         } else {
             false
@@ -96,8 +115,7 @@ impl Keyboard {
     pub fn clear_filter(&mut self) -> bool {
         if self.filter.is_empty() { return false; }
         self.filter.clear();
-        self.focused = None;
-        self.scroll.set_offset(Default::default());
+        self.filter_changed();
         true
     }
     pub fn child_scroll(&self, kind: Kind) -> ScrollHandle {
@@ -166,6 +184,7 @@ impl MenuRow for Stateful<Div> {
             })
             .on_mouse_move(cx.listener(move |this, _, _, cx| {
                 let Some(menu) = this.context_menu.as_mut().filter(|menu| menu.serial == serial) else { return };
+                if !menu.keyboard.rows.borrow().iter().any(|row| row.key == hover_key) { return; }
                 if menu.keyboard.focused.as_ref() != Some(&hover_key) {
                     menu.keyboard.focused = Some(hover_key.clone());
                     if kind.is_none() { menu.cascade.close(); menu.cascade.focused = None; }
@@ -184,6 +203,38 @@ impl MenuRow for Stateful<Div> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn editing_filter_retires_actions_before_the_next_paint() {
+        let mut k = Keyboard::default();
+        for change in 0..3 {
+            k.begin_render();
+            k.rows.borrow_mut().push(Row {
+                key: "previous".into(), kind: None, bounds: Default::default(),
+                action: Rc::new(|_,_,_,_| panic!("stale command")),
+            });
+            assert!(k.selected().is_some());
+            assert!(match change {
+                0 => k.push_filter("rjg"),
+                1 => k.pop_filter(),
+                _ => k.clear_filter(),
+            });
+            assert!(k.needs_rows() && k.selected().is_none() && k.edge(false).is_none());
+        }
+    }
+
+    #[test]
+    fn child_match_keeps_the_original_index_for_execution() {
+        let mut k = Keyboard::default();
+        let rows = [("", "Новая папка".into(), true), ("", "Текстовый документ".into(), true)];
+        assert!(k.push_filter("текст"));
+        assert_eq!(k.matched_child(&rows), Some(1));
+        k.clear_filter();
+        k.push_filter("gthtvtc");
+        let staged = [("", "Копировать сюда".into(), true), ("", "Переместить сюда".into(), true)];
+        assert_eq!(k.matched_child(&staged), Some(1));
+        assert_eq!(k.matched_child(&[("", "Переместить сюда".into(),false)]), None);
+    }
+
     #[test]
     fn arrow_focus_wraps_and_empty_menu_is_safe() {
         assert_eq!(next_index(0, None, 1), None);

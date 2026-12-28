@@ -172,6 +172,9 @@ fn check_menu_focus(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
         });
         draw(win,cx);
         send_key(win,cx,"end");
+        assert_eq!(entity.read(cx).context_menu.as_ref().unwrap().keyboard.selected().unwrap().key, "shell-toggle");
+        send_key(win,cx,"enter");
+        send_key(win,cx,"end");
         let outer = mark();
         send_key(win,cx,"right");
         let middle = mark();

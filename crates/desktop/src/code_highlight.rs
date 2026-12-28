@@ -112,21 +112,53 @@ fn is_keyword(lang: Lang, word: &str) -> bool {
     }
 }
 
-/// Returns sorted, non-overlapping UTF-8 byte ranges for Quick Look `StyledText`.
-pub(crate) fn highlight(path: &Path, source: &str) -> Vec<(Range<usize>, HighlightStyle)> {
+// The worker owns parsing. Each crossfade layer carries its original
+// language and spans even after the next file changes the window title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Token { Comment, String, Number, Keyword, Key, Accent }
+
+pub(crate) struct TextPreview {
+    pub text: String,
+    pub language: Option<&'static str>,
+    spans: Vec<(Range<usize>, Token)>,
+}
+
+impl TextPreview {
+    pub fn new(path: &Path, text: String) -> Self {
+        let spans = highlight(path, &text);
+        Self { text, language: language_label(path), spans }
+    }
+
+    // Resolve only the colours at paint time, so changing the Windows
+    // theme while reading a document never leaves stale foreground colours.
+    pub fn styles(&self) -> Vec<(Range<usize>, HighlightStyle)> {
+        if self.spans.is_empty() { return Vec::new(); }
+        let comment = style(TEXT_DIM, None, true);
+        let string = style(KIND_SHEET, None, false);
+        let number = style(KIND_MEDIA, None, false);
+        let keyword = style(KIND_IMAGE, Some(FontWeight::MEDIUM), false);
+        let key = style(KIND_DOCUMENT, None, false);
+        let accent = style(KIND_CODE, None, false);
+        self.spans.iter().map(|(range, token)| {
+            let face = match token {
+                Token::Comment => &comment,
+                Token::String => &string,
+                Token::Number => &number,
+                Token::Keyword => &keyword,
+                Token::Key => &key,
+                Token::Accent => &accent,
+            };
+            (range.clone(), (*face).clone())
+        }).collect()
+    }
+}
+
+fn highlight(path: &Path, source: &str) -> Vec<(Range<usize>, Token)> {
     let Some((lang, _)) = detect(path) else { return Vec::new() };
-    if source.is_empty() { return Vec::new() }
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut spans = Vec::new();
     let mut i = 0;
-
-    let comment = || style(TEXT_DIM, None, true);
-    let string = || style(KIND_SHEET, None, false);
-    let number = || style(KIND_MEDIA, None, false);
-    let keyword = || style(KIND_IMAGE, Some(FontWeight::MEDIUM), false);
-    let key_style = || style(KIND_DOCUMENT, None, false);
-    let accent_token = || style(KIND_CODE, None, false);
 
     while i < len {
         let b = bytes[i];
@@ -151,7 +183,7 @@ pub(crate) fn highlight(path: &Path, source: &str) -> Vec<(Range<usize>, Highlig
         if is_line_comment {
             let start = i;
             while i < len && bytes[i] != b'\n' { i += 1; }
-            spans.push((start..i, comment()));
+            spans.push((start..i, Token::Comment));
             continue;
         }
 
@@ -163,13 +195,13 @@ pub(crate) fn highlight(path: &Path, source: &str) -> Vec<(Range<usize>, Highlig
             i += 2;
             while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
             i = (i + 2).min(len);
-            spans.push((start..i, comment()));
+            spans.push((start..i, Token::Comment));
             continue;
         }
         if lang == Lang::Markup && source[i..].starts_with("<!--") {
             let start = i;
             i = source[start + 4..].find("-->").map_or(len, |off| start + 4 + off + 3);
-            spans.push((start..i, comment()));
+            spans.push((start..i, Token::Comment));
             continue;
         }
 
@@ -180,7 +212,7 @@ pub(crate) fn highlight(path: &Path, source: &str) -> Vec<(Range<usize>, Highlig
             let name_start = j;
             while j < len && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b'_' | b':')) { j += 1; }
             if j > name_start {
-                spans.push((i..j, accent_token()));
+                spans.push((i..j, Token::Accent));
                 i = j;
                 continue;
             }
@@ -193,7 +225,7 @@ pub(crate) fn highlight(path: &Path, source: &str) -> Vec<(Range<usize>, Highlig
             if i < len && bytes[i] == b']' {
                 i += 1;
                 if i < len && bytes[i] == b']' { i += 1; }
-                spans.push((start..i, key_style()));
+                spans.push((start..i, Token::Key));
                 continue;
             }
         }
@@ -224,7 +256,7 @@ pub(crate) fn highlight(path: &Path, source: &str) -> Vec<(Range<usize>, Highlig
             let mut after = i;
             while after < len && matches!(bytes[after], b' ' | b'\t') { after += 1; }
             let is_json_key = lang == Lang::Json && after < len && bytes[after] == b':';
-            spans.push((start..i, if is_json_key { key_style() } else { string() }));
+            spans.push((start..i, if is_json_key { Token::Key } else { Token::String }));
             continue;
         }
 
@@ -234,17 +266,19 @@ pub(crate) fn highlight(path: &Path, source: &str) -> Vec<(Range<usize>, Highlig
         {
             let start = i;
             while i < len && bytes[i] != b'\n' { i += 1; }
-            spans.push((start..i, accent_token()));
+            spans.push((start..i, Token::Accent));
             continue;
         }
         if matches!(lang, Lang::Python | Lang::JsTs | Lang::Css) && b == b'@' {
             let start = i;
             i += 1;
-            while i < len && (is_ident_continue(bytes[i]) || bytes[i] == b'-') { i += 1; }
-            if i > start + 1 {
-                spans.push((start..i, accent_token()));
-                continue;
+            for ch in source[i..].chars() {
+                if !(ch.is_alphanumeric() || matches!(ch, '_' | '-')) { break; }
+                i += ch.len_utf8();
             }
+            if i > start + 1 { spans.push((start..i, Token::Accent)); }
+            // Even a bare @ was consumed. Reprocess the next codepoint.
+            continue;
         }
 
         // Numbers
@@ -256,7 +290,7 @@ pub(crate) fn highlight(path: &Path, source: &str) -> Vec<(Range<usize>, Highlig
             } else {
                 while i < len && (bytes[i].is_ascii_digit() || matches!(bytes[i], b'.' | b'_')) { i += 1; }
             }
-            spans.push((start..i, number()));
+            spans.push((start..i, Token::Number));
             continue;
         }
 
@@ -271,13 +305,13 @@ pub(crate) fn highlight(path: &Path, source: &str) -> Vec<(Range<usize>, Highlig
             while after < len && matches!(bytes[after], b' ' | b'\t') { after += 1; }
             if lang == Lang::Rust && i < len && bytes[i] == b'!' {
                 i += 1;
-                spans.push((start..i, accent_token()));
+                spans.push((start..i, Token::Accent));
             } else if is_keyword(lang, word) {
-                spans.push((start..i, keyword()));
+                spans.push((start..i, Token::Keyword));
             } else if matches!(lang, Lang::Yaml | Lang::Css) && after < len && bytes[after] == b':'
                 || matches!(lang, Lang::Toml | Lang::Ini) && after < len && bytes[after] == b'='
             {
-                spans.push((start..i, key_style()));
+                spans.push((start..i, Token::Key));
             }
             continue;
         }
@@ -291,13 +325,28 @@ pub(crate) fn highlight(path: &Path, source: &str) -> Vec<(Range<usize>, Highlig
 mod tests {
     use super::*;
 
-    fn assert_valid_spans(source: &str, spans: &[(Range<usize>, HighlightStyle)]) {
+    fn assert_valid_spans(source: &str, spans: &[(Range<usize>, Token)]) {
         let mut prev_end = 0;
         for (range, _) in spans {
             assert!(range.start < range.end && range.end <= source.len());
             assert!(range.start >= prev_end, "overlapping or unsorted spans");
             assert!(source.is_char_boundary(range.start) && source.is_char_boundary(range.end));
             prev_end = range.end;
+        }
+    }
+
+    #[test]
+    fn decorators_and_bare_at_signs_keep_utf8_boundaries() {
+        for name in ["report.py", "ui.ts", "theme.css"] {
+            let path = Path::new(name);
+            for decorator in ["@проверка", "@属性", "@abcЯ", "@δοκιμή"] {
+                let spans = highlight(path, decorator);
+                assert_eq!(spans, vec![(0..decorator.len(), Token::Accent)]);
+            }
+            for text in ["@", "@🧭", "@́", "@@", "@\n", "a@б", "@_имя(42)"] {
+                assert_valid_spans(text, &highlight(path,text));
+            }
+            assert_eq!(highlight(path, "@'abc'"), vec![(1..6, Token::String)]);
         }
     }
 

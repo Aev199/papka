@@ -22,7 +22,7 @@ pub(crate) const SECTION_TITLE_TEXT: f32 = 14.;
 pub(crate) const DIALOG_TITLE_TEXT: f32 = 15.;
 pub(crate) const MENU_ROW_HEIGHT: f32 = 28.;
 pub(crate) const PALETTE_ROW_HEIGHT: f32 = 30.;
-pub(crate) const SETTINGS_ROW_HEIGHT: f32 = 30.;
+pub(crate) const SETTINGS_ROW_HEIGHT: f32 = 28.;
 pub(crate) const CHOICE_HEIGHT: f32 = 24.;
 pub(crate) const PALETTE_HEADER_HEIGHT: f32 = 44.;
 pub(crate) const PALETTE_FOOTER_HEIGHT: f32 = 28.;
@@ -169,6 +169,11 @@ pub(crate) fn palette_geometry(viewport_height: f32) -> (f32,f32,f32) {
 }
 
 
+pub(crate) fn command_list_height(available: f32) -> f32 {
+    if available < PALETTE_ROW_HEIGHT { return available.max(0.); }
+    (available / PALETTE_ROW_HEIGHT).floor() * PALETTE_ROW_HEIGHT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +233,12 @@ mod tests {
             assert!(list <= available);
         }
         assert_eq!(palette_geometry(1080.).2,380.);
+        for h in 160..=1200 {
+            let limit = palette_geometry(h as f32).2;
+            let rows = command_list_height(limit);
+            assert!(rows <= limit && limit - rows < PALETTE_ROW_HEIGHT);
+            assert_eq!(rows % PALETTE_ROW_HEIGHT, 0.);
+        }
     }
 
     #[test]

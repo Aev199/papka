@@ -14,7 +14,7 @@ use crate::Explorer;
 pub(crate) enum QuickContent {
     Loading,
     Image(PathBuf),
-    Text(String),
+    Text(Arc<crate::code_highlight::TextPreview>),
     Markdown(Arc<crate::markdown_preview::Document>),
     Word(Arc<filemanager_core::word_text::Preview>),
     Message(String),
@@ -22,6 +22,12 @@ pub(crate) enum QuickContent {
     Table(Arc<filemanager_core::table::Table>),
     /// A page of a PDF, drawn by Windows.
     Pdf { image: PathBuf, page: u32, pages: u32 },
+}
+
+impl QuickContent {
+    pub(crate) fn text(path: &Path, source: String) -> Self {
+        Self::Text(Arc::new(crate::code_highlight::TextPreview::new(path, source)))
+    }
 }
 
 pub(crate) struct QuickLook {
@@ -284,7 +290,7 @@ fn load(path: &Path, current: &dyn Fn() -> bool) -> QuickContent {
             QuickContent::Markdown(Arc::new(crate::markdown_preview::Document::parse(
                 text, metadata.len() > TEXT_LIMIT as u64)))
         }
-        Some(text) => QuickContent::Text(text),
+        Some(text) => QuickContent::text(path, text),
         None => QuickContent::Message("Быстрый просмотр для этого типа файлов недоступен.".into()),
     }
 }
@@ -466,8 +472,22 @@ impl Explorer {
 
 #[cfg(test)]mod motion_tests {
     use super::*;
+    #[test]
+    fn outgoing_text_keeps_its_parsed_document() {
+        let mut look = QuickLook::new("one.py".into(), QuickContent::text(Path::new("one.py"), "@проверка".into()));
+        let QuickContent::Text(first) = look.content.clone() else { panic!() };
+        look.path = "two.json".into();
+        look.begin_load();
+        look.stage(QuickContent::text(&look.path, "{}".into()));
+        let Some(QuickContent::Text(old)) = &look.previous else { panic!() };
+        assert!(Arc::ptr_eq(old,&first));
+        assert_eq!(old.language, Some("Python"));
+        assert_eq!(old.styles().len(), 1);
+        assert!(matches!(&look.content,QuickContent::Text(new) if new.language == Some("JSON")));
+    }
+
     #[test]fn close_continues_from_visible_shell_and_disabled_motion_finishes(){
-        let mut look=QuickLook::new(PathBuf::from("a.txt"),QuickContent::Text("a".into()));let now=Instant::now();
+        let mut look=QuickLook::new(PathBuf::from("a.txt"),QuickContent::text(Path::new("file.txt"),"a".into()));let now=Instant::now();
         assert_eq!(look.sample(now,true).0,0.);
         let mid=now+Duration::from_millis(50);let before=look.sample(mid,true).0;
         look.closing=true;assert_eq!(look.sample(mid,true).0,before);
@@ -475,18 +495,18 @@ impl Explorer {
         assert!(look.sample(mid,false).4);
     }
     #[test]fn image_loading_keeps_visible_content_and_pose_until_ready(){
-        let mut look=QuickLook::new(PathBuf::from("a.txt"),QuickContent::Text("old".into()));
+        let mut look=QuickLook::new(PathBuf::from("a.txt"),QuickContent::text(Path::new("file.txt"),"old".into()));
         look.zoom=2.;look.pan=gpui::point(-40.,-30.);let now=Instant::now();
         look.begin_load();look.stage(QuickContent::Image(PathBuf::from("large.png")));
-        assert!(matches!(&look.content,QuickContent::Text(t) if t=="old"));assert!(look.request_pending);
+        assert!(matches!(&look.content,QuickContent::Text(t) if t.text=="old"));assert!(look.request_pending);
         assert_eq!(look.zoom,2.);assert_eq!(look.pan,gpui::point(-40.,-30.));
         let ready=look.pending_content.take().unwrap();look.present(ready,now);
         assert_eq!(look.previous_pose,(2.,gpui::point(-40.,-30.)));assert_eq!(look.zoom,1.);assert!(!look.request_pending);
         look.sample(now+PREVIEW_FADE,true);assert!(look.previous.is_none());
     }
     #[test]fn closing_does_not_interrupt_incoming_crossfade(){
-        let mut look=QuickLook::new(PathBuf::from("a.txt"),QuickContent::Text("old".into()));let now=Instant::now();
-        look.present(QuickContent::Text("new".into()),now);let mid=now+PREVIEW_FADE/2;
+        let mut look=QuickLook::new(PathBuf::from("a.txt"),QuickContent::text(Path::new("file.txt"),"old".into()));let now=Instant::now();
+        look.present(QuickContent::text(Path::new("file.txt"),"new".into()),now);let mid=now+PREVIEW_FADE/2;
         let before=look.sample(mid,true).1;look.closing=true;
         assert_eq!(look.sample(mid,true).1,before);assert!(look.previous.is_some());
         look.closing=false;assert!(!look.sample(mid,true).4);
@@ -513,9 +533,9 @@ impl Explorer {
     }
 
     #[test]fn previous_content_survives_incoming_fade_and_request_ids_are_unique(){
-        let mut a=QuickLook::new(PathBuf::from("a.txt"),QuickContent::Text("a".into()));
+        let mut a=QuickLook::new(PathBuf::from("a.txt"),QuickContent::text(Path::new("file.txt"),"a".into()));
         let b=QuickLook::new(PathBuf::from("a.txt"),QuickContent::Loading);assert!(!a.accepts(&Arc::downgrade(&b.request)));
-        let now=Instant::now();a.previous=Some(QuickContent::Text("old".into()));a.transition=PreviewTransition::FadeIn(now);
+        let now=Instant::now();a.previous=Some(QuickContent::text(Path::new("file.txt"),"old".into()));a.transition=PreviewTransition::FadeIn(now);
         assert_eq!(a.sample(now,true).1,0.);assert!(a.previous.is_some());
         assert_eq!(a.sample(now+PREVIEW_FADE,true).1,1.);assert!(a.previous.is_none());
     }

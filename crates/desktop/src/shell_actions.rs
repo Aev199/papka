@@ -103,6 +103,10 @@ impl Explorer {
             ShellActions::Offer(paths) | ShellActions::Loading(paths) => paths,
             other => { menu.shell = other; return; }
         };
+        if menu.keyboard.focused.as_deref() == Some("shell-offer") {
+            menu.keyboard.focused = Some("shell-toggle".into());
+        }
+        menu.keyboard.invalidate();
         menu.shell = ShellActions::Loading(paths.clone());
         cx.notify();
         #[cfg(windows)]
@@ -122,6 +126,7 @@ impl Explorer {
                         filemanager_core::shell_menu::release();
                         return;
                     };
+                    menu.keyboard.invalidate();
                     menu.shell = match result {
                         Ok((token, items)) => ShellActions::Ready { token, paths, items, loading: Default::default() },
                         Err(error) => ShellActions::Failed(error.to_string()),
@@ -234,7 +239,13 @@ impl Explorer {
                     if !filtering { list = list.child(rule()); }
                     list = list.child(Self::shell_row("shell-offer", "Действия Проводника…", true, 0., false, Some(false))
                         .tooltip(|window, cx| Tooltip::new("Сетевая папка: Проводник отвечает не сразу, поэтому его действия читаются по щелчку").build(window, cx))
-                        .menu_action(menu, "shell-offer", true, None, cx, move |this, _, _, cx| { this.load_shell_actions(serial, cx); }));
+                        .menu_action(menu, "shell-offer", true, None, cx, move |this, _, _, cx| {
+                            if let Some(m) = this.context_menu.as_mut().filter(|m|m.serial == serial) {
+                                m.keyboard.shell_expanded = true;
+                                m.keyboard.clear_filter();
+                            }
+                            this.load_shell_actions(serial, cx);
+                        }));
                 }
             }
             ShellActions::Loading(_) => {
@@ -250,15 +261,29 @@ impl Explorer {
             }
             ShellActions::Ready { items, .. } if items.is_empty() => {}
             ShellActions::Ready { token, paths, items, .. } => {
+                if !filtering {
+                    let expanded = menu.keyboard.shell_expanded;
+                    list = list.child(rule()).child(
+                        Self::shell_row("shell-toggle", "Действия Проводника", true, 0., false, Some(expanded))
+                            .menu_action(menu, "shell-toggle", true, None, cx, move |this, _, _, cx| {
+                                let Some(m) = this.context_menu.as_mut().filter(|m|m.serial == serial) else { return };
+                                m.cascade.close();
+                                m.cascade.focused = None;
+                                m.keyboard.shell_expanded = !m.keyboard.shell_expanded;
+                                m.keyboard.focused = Some("shell-toggle".into());
+                                m.keyboard.invalidate();
+                                cx.notify();
+                            }));
+                    if !expanded { return list; }
+                }
                 let matches_item = |item: &Item| -> bool {
                     if !filtering { return true; }
                     if item.separator { return false; }
                     menu.keyboard.accepts(&item.label)
-                        || item.children.iter().any(|child| !child.separator && menu.keyboard.accepts(&child.label))
+                        || item.children.iter().any(|child| !child.separator && child.enabled && menu.keyboard.accepts(&child.label))
                 };
                 if filtering && !items.iter().any(matches_item) { return list; }
-                if !filtering { list = list.child(rule()); }
-                list = list.child(caption("Проводник"));
+                if filtering { list = list.child(caption("Проводник")); }
                 let token = *token;
                 for (index, item) in items.iter().enumerate() {
                     if item.separator {

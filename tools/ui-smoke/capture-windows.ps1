@@ -302,6 +302,10 @@ from pathlib import Path
 PROJECT = "Ограждение котлована"
 LEVELS = [143.25, 143.10, 142.85, 143.40]
 
+def проверка(fn):
+    return fn
+
+@проверка
 def depths(levels, base=140.0):
     """Глубина до проектной отметки."""
     return [round(level - base, 2) for level in levels]
@@ -336,7 +340,13 @@ if __name__ == "__main__":
             Save-Window "review-search-$style"
             Send-Key '{ESC}'
             Save-Window "review-reset-$style"
-            Send-Key '{ESC}'
+            # "путь" on a US keyboard. One key burst must copy the path,
+            # never run the previously focused action.
+            [Windows.Forms.Clipboard]::Clear()
+            Send-Key 'genm{ENTER}'
+            if (![Windows.Forms.Clipboard]::GetText().EndsWith('\report.py')) {
+                throw 'Menu Enter did not follow the latest query'
+            }
             Send-Key '^,'
             Send-Key ' '
             if ($style -eq 'light') { Send-Key ' ' }
@@ -706,6 +716,16 @@ else:
                 Write-Host "After reversed drag: $([IO.Path]::GetFileName($pointed[0]))"
                 Send-Key '{HOME}'
             }
+            # "текст" matches the second child of Create, not New Folder.
+            Click-At 330 370 8
+            Send-Key 'ntrcn{ENTER}'
+            Assert-MenuDepth 2
+            Save-Window 'review-create-match'
+            Send-Key '{ESC}'
+            Send-Key '{ESC}'
+            Assert-MenuDepth 1
+            Send-Key '{ESC}'
+            Assert-MenuDepth 0
             # With a fresh profile the second enabled folder action is Create.
             Click-At 330 370 8
             Save-Frame '25a-before-keys' 1
