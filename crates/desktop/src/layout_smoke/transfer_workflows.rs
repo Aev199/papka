@@ -59,8 +59,22 @@ pub(super) async fn check_retry(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindow
         click("transfer-copy-errors",win,cx);
         assert_eq!(entity.read(cx).status,"Текст ошибок скопирован");
         click("transfer-retry",win,cx);
-        let ui = entity.read(cx);
-        assert!(ui.transfers.pending.is_some());
+        assert!(entity.read(cx).retry_preparing.is_some());
+        assert!(!entity.update(cx,|ui,cx|ui.prepare_window_close(cx)));
+        assert!(entity.update(cx,|ui,cx|ui.cancel_preparation(cx)));
+        assert_eq!(entity.read(cx).transfers.retry_count(), 1);
+        click("transfer-retry",win,cx);
+    }).unwrap();
+    for _ in 0..400 {
+        if cx.update(|cx|entity.read(cx).transfers.pending.is_some()) { break; }
+        cx.background_executor().timer(std::time::Duration::from_millis(20)).await;
+    }
+    cx.update_window(handle,|_,win,cx| {
+        draw(win,cx);
+        send_key(win,cx,"enter");
+        assert!(entity.read(cx).transfers.pending.is_some());
+        send_key(win,cx,"tab");
+        assert_eq!(entity.read(cx).transfers.pending.as_ref().unwrap().focus,Some(ConflictChoice::KeepBoth));
         assert!(!entity.update(cx,|ui,cx|ui.prepare_window_close(cx)));
         let ui = entity.read(cx);
         let prompt = ui.transfers.pending.as_ref().expect("retry reused destructive permission");
@@ -416,12 +430,15 @@ pub(super) async fn check_missing_retry(cx:&mut gpui::AsyncApp,handle:gpui::AnyW
             cx.update_window(handle,|_,win,cx| { draw(win,cx); click("transfer-retry",win,cx); }).unwrap();
         }
         for _ in 0..400 {
-            if !cx.update(|cx|entity.read(cx).transfers.occupied()) { break; }
+            if !cx.update(|cx| {
+                let ui = entity.read(cx);
+                ui.retry_preparing.is_some() || ui.transfers.occupied()
+            }) { break; }
             cx.background_executor().timer(std::time::Duration::from_millis(20)).await;
         }
         cx.update(|cx| {
             let ui=entity.read(cx);
-            assert!(!ui.transfers.occupied());
+            assert!(!ui.transfers.occupied() && !ui.retry_preparing.is_some());
             assert_eq!(ui.transfers.retry_count(),missing,"unavailable paths lost at {step:?}");
             let report = ui.transfers.report.as_ref().unwrap();
             assert_eq!(report.failures.len(),missing);

@@ -1016,6 +1016,22 @@ impl DropZone {
         self.sources.push(canonical);
     }
 
+    /// Preserve individual errors while deduplicating many valid siblings.
+    pub fn prepare_retry(paths: Vec<PathBuf>, cancelled: impl Fn() -> bool)
+        -> Option<(Self, Vec<(PathBuf, io::Error)>)> {
+        let mut zone = Self::default();
+        let mut seen = std::collections::HashSet::new();
+        let mut failures = Vec::new();
+        for path in paths {
+            if cancelled() { return None; }
+            match Self::checked_source(&path) {
+                Ok(source) => { if seen.insert(source.clone()) { zone.insert_checked(source); } }
+                Err(error) => failures.push((path, error)),
+            }
+        }
+        Some((zone, failures))
+    }
+
     pub fn add(&mut self, source: &Path) -> io::Result<()> {
         let canonical = Self::checked_source(source)?;
         if !self.sources.contains(&canonical) { self.insert_checked(canonical); }
@@ -1277,6 +1293,15 @@ impl DropZone {
         }
     }
 
+    /// Return a subset of already checked items without probing a drive again.
+    pub fn subset(&self, paths: &[PathBuf]) -> Self {
+        let wanted: std::collections::HashSet<_> = paths.iter().collect();
+        Self {
+            sources: self.sources.iter().filter(|p| wanted.contains(*p)).cloned().collect(),
+            folders: self.folders.iter().filter(|p| wanted.contains(*p)).cloned().collect(),
+        }
+    }
+
     /// Drops `paths` from the zone.
     pub fn remove(&mut self, paths: &[PathBuf]) {
         let removed: std::collections::HashSet<_> = paths.iter().collect();
@@ -1517,6 +1542,23 @@ fn numbered_destination(target: &Path, name: &Path,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_preserves_missing_paths_and_staged_directory_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("folder");
+        let missing = temp.path().join("offline");
+        fs::create_dir(&dir).unwrap();
+        let inputs = vec![dir.clone(), missing.clone(), dir.clone()];
+        assert!(DropZone::prepare_retry(inputs.clone(), || true).is_none());
+        let (zone, failed) = DropZone::prepare_retry(inputs, || false).unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, missing);
+        assert_eq!(zone.items().len(), 1);
+        fs::remove_dir(dir).unwrap();
+        let staged = zone.subset(zone.items());
+        assert!(staged.is_folder(&zone.items()[0]));
+    }
 
     #[test]
     fn new_only_merges_without_replacing_or_removing_skipped_entries() {

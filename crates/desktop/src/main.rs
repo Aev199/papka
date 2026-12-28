@@ -1634,17 +1634,18 @@ impl Explorer {
         }
         // A folder and something inside it: the folder brings it along.
         // A move into the folder the item is in: nothing to do for it.
+        let staged = transfer.restore_failed.then(|| transfer.zone.clone());
         let pruned = transfer.zone.prune_for(&transfer.target, !transfer.copy);
         let skipped = crate::transfers::pruned_note(&pruned);
         if transfer.zone.items().is_empty() {
             self.status = if pruned.nested.is_empty() { "Объекты уже находятся в этой папке".into() } else { skipped };
-            if transfer.restore_failed { for path in pruned.nested.iter().chain(&pruned.in_place) { let _ = self.zone.add(path); } }
+            if let Some(staged) = staged { self.zone.restore(staged); }
             cx.notify();
             return;
         }
         // Left-out items of the Drop Zone stay staged; the note is repeated
         // when the transfer ends (its progress replaces the status).
-        if transfer.restore_failed { for path in pruned.in_place.iter() { let _ = self.zone.add(path); } }
+        if let Some(staged) = staged.filter(|_| !pruned.in_place.is_empty()) { self.zone.restore(staged.subset(&pruned.in_place)); }
         let items = transfer.zone.items().to_vec();
         // Staged paths are canonical (\\?\C:\…), the pane's are not.
         if items.iter().all(|path| path.parent().is_some_and(|parent| filemanager_core::path_utils::same_path(parent, &transfer.target))) {
@@ -1724,14 +1725,8 @@ impl Explorer {
                 let selected: std::collections::HashSet<_> = transfer.zone.items().iter().collect();
                 let conflicts: Vec<PathBuf> = conflicts.into_iter().map(|c| c.source)
                     .filter(|path| selected.contains(path)).collect();
-                if transfer.restore_failed {
-                    let mut skipped = transfer.zone.clone();
-                    transfer.zone.remove(&conflicts);
-                    skipped.remove(transfer.zone.items());
-                    self.zone.restore(skipped);
-                } else {
-                    transfer.zone.remove(&conflicts);
-                }
+                if transfer.restore_failed { self.zone.restore(transfer.zone.subset(&conflicts)); }
+                transfer.zone.remove(&conflicts);
                 if transfer.zone.items().is_empty() {
                     self.transfers.skipped_note = None;
                     self.status = "Все объекты пропущены".into();
@@ -1913,25 +1908,25 @@ impl Explorer {
             } else {
                 zone.copy_to_audited(&target, &control, &audit)
             }, 0) };
-            let errors = results.iter().filter(|(_, r)| r.is_err()).count();
             let (failures, cancelled) = transfer_failures(&results, control.is_cancelled(), "Копирование", &target);
             let created: Vec<Receipt> = results.iter()
                 .filter_map(|(_, result)| result.as_ref().ok().filter(|r| !r.merged_directory()).cloned())
                 .collect();
-            (zone, target, skipped_count, created.len(), errors, failures, cancelled, created)
+            let retry_items = transfers::retry_roots(zone.items(), &failures);
+            (zone, target, skipped_count, created.len(), retry_items, failures, cancelled, created)
         });
         cx.spawn(async move |weak, cx| {
-            let (zone, target, skipped_count, ok, errors, failures, cancelled, created) = task.await;
+            let (zone, target, skipped_count, ok, retry_items, failures, cancelled, created) = task.await;
             let _ = weak.update(cx, |this, cx| {
                 // Failed Drop Zone items stay staged; staging done meanwhile is kept.
-                if restore_failed { this.zone.restore(zone.clone()); }
+                if restore_failed { this.zone.restore(zone); }
                 let import=this.transfers.import_for(id);
                 let skipped_note=this.transfers.complete_job(id);
                 let skipped_note = if skipped_count > 0 {
                     Some(format!("Пропущено совпадений: {skipped_count}"))
                 } else { skipped_note };
-                if errors > 0 && !zone.items().is_empty() {
-                    this.transfers.retries.push(transfers::Retry { items: zone.items().to_vec(), target: target.clone(), copy: true, keep_both, replace, import:import.clone() });
+                if !retry_items.is_empty() {
+                    this.transfers.retries.push(transfers::Retry { items: retry_items, target: target.clone(), copy: true, keep_both, replace, import:import.clone() });
                 }
                 this.refresh_transfer_paths(&target, &[], &created, cx);
                 this.finish_transfer("Скопировано", ok, cancelled, target, failures, skipped_note, cx);
@@ -1974,7 +1969,6 @@ impl Explorer {
                 zone.move_to_audited(&target, &control, &audit)
             }, 0) };
             let moved = results.iter().filter(|(_, result)| result.is_ok()).count();
-            let failed = results.len() - moved;
             let (failures, cancelled) = transfer_failures(&results, control.is_cancelled(), "Перемещение", &target);
             let sources = results.iter()
                 .filter(|(_, result)| result.is_ok())
@@ -1985,19 +1979,20 @@ impl Explorer {
                 .filter_map(|(_, result)| result.as_ref().ok().cloned())
                 .collect();
             let cut_error = cut.filter(|_| moved > 0).and_then(|batch| batch.finish(&sources).err());
-            (zone, target, skipped_count, moved, failed, failures, cancelled, sources, receipts, cut_error)
+            let retry_items = transfers::retry_roots(zone.items(), &failures);
+            (zone, target, skipped_count, moved, retry_items, failures, cancelled, sources, receipts, cut_error)
         });
         cx.spawn(async move |weak, cx| {
-            let (zone, target, skipped_count, moved, failed, failures, cancelled, sources, receipts, cut_error) = task.await;
+            let (zone, target, skipped_count, moved, retry_items, failures, cancelled, sources, receipts, cut_error) = task.await;
             let _ = weak.update(cx, |this, cx| {
-                if restore_failed { this.zone.restore(zone.clone()); }
+                if restore_failed { this.zone.restore(zone); }
                 let import=this.transfers.import_for(id);
                 let skipped_note=this.transfers.complete_job(id);
                 let skipped_note = if skipped_count > 0 {
                     Some(format!("Пропущено совпадений: {skipped_count}"))
                 } else { skipped_note };
-                if failed > 0 && !zone.items().is_empty() {
-                    this.transfers.retries.push(transfers::Retry { items: zone.items().to_vec(), target: target.clone(), copy: false, keep_both, replace, import:import.clone() });
+                if !retry_items.is_empty() {
+                    this.transfers.retries.push(transfers::Retry { items: retry_items, target: target.clone(), copy: false, keep_both, replace, import:import.clone() });
                 }
                 this.refresh_transfer_paths(&target, &sources, &receipts, cx);
                 this.finish_transfer("Перемещено", moved, cancelled, target, failures, skipped_note, cx);
@@ -2485,23 +2480,19 @@ impl Explorer {
         let task = cx.background_spawn(async move {
             let mut prepared = Vec::new();
             for mut retry in retries {
-                let mut zone = DropZone::default();
-                let mut failures = Vec::new();
+                let (zone, errors) = DropZone::prepare_retry(std::mem::take(&mut retry.items),
+                    || worker.strong_count() == 0)?;
                 let action = if retry.copy { "Копирование" } else { "Перемещение" };
                 let route = transfers::failure_route(action, &retry.target);
-                let mut missing = Vec::new();
-                for path in std::mem::take(&mut retry.items) {
-                    if worker.strong_count() == 0 { return None; }
-                    if let Err(error) = zone.add(&path) {
-                        failures.push(transfers::Failure {
-                            route: route.clone(),
-                            path: filemanager_core::path_utils::normalize_extended_path(&path),
-                            error: format!("Источник недоступен: {}", messages::localize(&error.to_string())),
-                        });
-                        missing.push(path);
-                    }
+                let mut failures = Vec::with_capacity(errors.len());
+                for (path, error) in errors {
+                    failures.push(transfers::Failure {
+                        route: route.clone(),
+                        path: filemanager_core::path_utils::normalize_extended_path(&path),
+                        error: format!("Источник недоступен: {}", messages::localize(&error.to_string())),
+                    });
+                    retry.items.push(path);
                 }
-                retry.items = missing;
                 prepared.push((retry, zone, failures));
             }
             Some(prepared)

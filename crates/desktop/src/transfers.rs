@@ -163,6 +163,24 @@ fn route(action: &str, target: &std::path::Path, manual_target: Option<PathBuf>)
     Arc::new(FailureRoute { label: format!("{action} → {label}"), manual_target })
 }
 
+/// Failed children need their original root to preserve the relative target.
+/// Deliberately skipped siblings and cancelled items are not retry requests.
+pub(crate) fn retry_roots(remaining: &[PathBuf], failures: &[Failure]) -> Vec<PathBuf> {
+    if failures.is_empty() { return Vec::new(); }
+    let ancestors: std::collections::HashSet<_> = failures.iter()
+        .flat_map(|failure| failure.path.ancestors()).collect();
+    remaining.iter().filter(|path| ancestors.contains(
+        filemanager_core::path_utils::normalize_extended_path(path).as_path())).cloned().collect()
+}
+
+#[test]
+fn only_retry_roots_with_failed_children() {
+    let roots = [PathBuf::from("skipped"), PathBuf::from("folder"), PathBuf::from("cancelled")];
+    let failure = Failure { route: failure_route("Перенос", std::path::Path::new("out")),
+        path: roots[1].join("child").join("file"), error: "ошибка".into() };
+    assert_eq!(retry_roots(&roots, &[failure]), vec![roots[1].clone()]);
+}
+
 /// Keep the panel and the complete, copyable report in the same order.
 pub(crate) fn failure_rows(failures: &[Failure]) -> impl Iterator<Item=(Option<&str>, &Failure)> {
     failures.iter().enumerate().map(move |(index, failure)| {
