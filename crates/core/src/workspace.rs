@@ -43,7 +43,9 @@ impl WorkspaceStore {
             fs::create_dir_all(parent)?;
         }
         let store = Self { path, secondary: false };
-        store.connection()?.execute_batch("
+        let conn = store.connection()?;
+        crate::sqlite_util::enable_wal(&conn).map_err(db_error)?;
+        conn.execute_batch("
             CREATE TABLE IF NOT EXISTS workspaces (
                 name TEXT PRIMARY KEY,
                 active_tab INTEGER NOT NULL,
@@ -60,7 +62,6 @@ impl WorkspaceStore {
                 FOREIGN KEY (workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE
             );
         ").map_err(db_error)?;
-        let conn = store.connection()?;
         // BEGIN IMMEDIATE serializes migration across simultaneous app starts.
         conn.execute_batch("BEGIN IMMEDIATE;").map_err(db_error)?;
         let has_pin = {
@@ -191,6 +192,7 @@ impl WorkspaceStore {
     fn connection(&self) -> io::Result<Connection> {
         let conn = Connection::open(&self.path).map_err(db_error)?;
         conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(db_error)?;
+        crate::sqlite_util::set_synchronous(&conn, false).map_err(db_error)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(db_error)?;
         Ok(conn)
     }

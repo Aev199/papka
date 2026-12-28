@@ -27,10 +27,14 @@ pub(crate) fn tile_height() -> f32 { picture() + 52. }
 const EDGE: u32 = 256;
 const GROUPS_KEY: &str = "thumbnail_panes";
 
+const CACHE_CAP: usize = 4000;
+const EVICT_COUNT: usize = 1000;
+
 #[derive(Default)]
 pub(crate) struct Thumbs {
-    /// None: asked for, or no picture.
-    map: HashMap<PathBuf, Option<PathBuf>>,
+    /// None: asked for, or no picture. Second element is recency stamp for LRU eviction.
+    map: HashMap<PathBuf, (Option<PathBuf>, u64)>,
+    clock: u64,
     queue: VecDeque<PathBuf>,
     // The single worker can still be busy even if every path in its
     // batch was invalidated. Only the remaining paths may publish a result.
@@ -38,13 +42,35 @@ pub(crate) struct Thumbs {
 }
 
 impl Thumbs {
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn get_touch(&mut self, path: &Path) -> Option<Option<PathBuf>> {
+        let stamp = self.tick();
+        self.map.get_mut(path).map(|entry| {
+            entry.1 = stamp;
+            entry.0.clone()
+        })
+    }
+
+    fn evict_oldest(&mut self) {
+        if self.map.len() < CACHE_CAP { return; }
+        let mut by_age: Vec<(u64, PathBuf)> = self.map.iter()
+            .map(|(path, (_, stamp))| (*stamp, path.clone())).collect();
+        let drop_n = EVICT_COUNT.min(by_age.len());
+        by_age.select_nth_unstable_by_key(drop_n.saturating_sub(1), |(stamp, _)| *stamp);
+        let evicted: HashSet<PathBuf> = by_age.into_iter().take(drop_n).map(|(_, p)| p).collect();
+        self.map.retain(|path, _| !evicted.contains(path));
+        self.queue.retain(|path| !evicted.contains(path));
+        if let Some(batch) = &mut self.running { batch.retain(|path| !evicted.contains(path)); }
+    }
+
     fn request(&mut self, path: &Path) {
-        if self.map.len() > 4000 {
-            self.map.clear();
-            self.queue.clear();
-            if let Some(batch) = &mut self.running { batch.clear(); }
-        }
-        self.map.insert(path.to_owned(),None);
+        self.evict_oldest();
+        let stamp = self.tick();
+        self.map.insert(path.to_owned(), (None, stamp));
         self.queue.push_back(path.to_owned());
     }
 
@@ -60,7 +86,7 @@ impl Thumbs {
             if !valid.remove(&path) { continue; }
             let Some(slot) = self.map.get_mut(&path) else { continue };
             if picture.is_some() { arrived(&path); }
-            *slot = picture;
+            slot.0 = picture;
         }
     }
 
@@ -156,7 +182,7 @@ impl Explorer {
     /// The picture of a tile, once made; asks for it otherwise. Only kinds
     /// that have a picture are asked for; the rest keep their icon.
     pub(crate) fn thumb(&mut self, path: &Path, cx: &mut Context<Self>) -> Option<PathBuf> {
-        if let Some(found) = self.thumbs.map.get(path) { return found.clone(); }
+        if let Some(found) = self.thumbs.get_touch(path) { return found; }
         let wanted = crate::wants_shell_thumbnail(path) || is_picture(path)
             || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dwg"));
         if !wanted || filemanager_core::archive::is_inside(path) { return None; }
@@ -226,12 +252,12 @@ mod tests {
         let mut arrived = Vec::new();
         thumbs.finish_batch(vec![(a.clone(),Some("before.png".into())),(b.clone(),Some("beta.png".into()))],
             |path|arrived.push(path.to_owned()));
-        assert_eq!(thumbs.map[&a],None,"obsolete image reached the replacement slot");
-        assert_eq!(thumbs.map[&b],Some("beta.png".into()));
+        assert_eq!(thumbs.map[&a].0,None,"obsolete image reached the replacement slot");
+        assert_eq!(thumbs.map[&b].0,Some("beta.png".into()));
         assert_eq!(arrived,[b],"only a fresh picture should animate");
         assert_eq!(thumbs.begin_batch(),[a.clone()]);
         thumbs.finish_batch(vec![(a.clone(),Some("after.png".into()))],|path|assert_eq!(path,a));
-        assert_eq!(thumbs.map[&a],Some("after.png".into()));
+        assert_eq!(thumbs.map[&a].0,Some("after.png".into()));
     }
 
     #[test]
@@ -241,14 +267,35 @@ mod tests {
         let path = PathBuf::from("active.dwg");
         thumbs.request(&path);
         thumbs.begin_batch();
-        for i in 0..4000 { thumbs.request(&PathBuf::from(format!("{i}.dwg"))); }
-        thumbs.request(&PathBuf::from("new.dwg"));
+        for i in 0..super::CACHE_CAP { thumbs.request(&PathBuf::from(format!("{i}.dwg"))); }
+        let newest = PathBuf::from("new.dwg");
+        thumbs.request(&newest);
         thumbs.request(&path);
         assert!(thumbs.running.as_ref().unwrap().is_empty());
         thumbs.finish_batch(vec![(path.clone(),Some("before.png".into()))], |_| panic!("obsolete arrival"));
         assert!(thumbs.running.is_none());
-        assert_eq!(thumbs.map[&path],None);
-        assert_eq!(thumbs.begin_batch(),[PathBuf::from("new.dwg"),path]);
+        assert_eq!(thumbs.map[&path].0,None);
+        // Recently requested thumbnails survive LRU eviction instead of wiping the whole cache.
+        assert!(thumbs.map.contains_key(&newest));
+        assert!(thumbs.map.contains_key(&PathBuf::from(format!("{}.dwg", super::CACHE_CAP - 1))));
+        assert!(thumbs.map.len() < super::CACHE_CAP);
+    }
+
+    #[test]
+    fn lru_eviction_preserves_touched_thumbnails() {
+        use std::path::PathBuf;
+        let mut thumbs = super::Thumbs::default();
+        let hot = PathBuf::from("hot.dwg");
+        let cold = PathBuf::from("cold.dwg");
+        thumbs.request(&hot);
+        thumbs.request(&cold);
+        for i in 0..(super::CACHE_CAP - 2) {
+            thumbs.request(&PathBuf::from(format!("f{i}.dwg")));
+        }
+        assert!(thumbs.get_touch(&hot).is_some());
+        thumbs.request(&PathBuf::from("trigger.dwg"));
+        assert!(thumbs.map.contains_key(&hot), "recently touched entry must survive eviction");
+        assert!(!thumbs.map.contains_key(&cold), "oldest untouched entry must be evicted");
     }
 
     #[test]

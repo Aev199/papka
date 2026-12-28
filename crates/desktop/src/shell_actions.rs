@@ -280,7 +280,11 @@ impl Explorer {
                     if !filtering { return true; }
                     if item.separator { return false; }
                     menu.keyboard.accepts(&item.label)
-                        || item.children.iter().any(|child| !child.separator && child.enabled && menu.keyboard.accepts(&child.label))
+                        || item.children.iter().any(|child| {
+                            let folds = !child.children.is_empty() || child.submenu.is_some();
+                            !child.separator && child.enabled && (folds || child.command.is_some())
+                                && menu.keyboard.accepts(&child.label)
+                        })
                 };
                 if filtering && !items.iter().any(matches_item) { return list; }
                 if filtering { list = list.child(caption("Проводник")); }

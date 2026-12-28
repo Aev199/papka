@@ -130,6 +130,21 @@ fn overlay_shadow_for(light: bool, modal: bool) -> Vec<gpui::BoxShadow> {
     }
 }
 
+/// Adaptive backdrop scrim for modal overlays: airy cool slate in light mode,
+/// deeper neutral veil in dark mode so dialogs feel consistent across the app.
+pub fn modal_backdrop() -> gpui::Rgba {
+    modal_backdrop_for(is_light())
+}
+
+fn modal_backdrop_for(light: bool) -> gpui::Rgba {
+    gpui::rgba(if light { 0x10193444 } else { 0x0000007C })
+}
+
+/// Consistent keyboard focus border color for action buttons in dialogs.
+pub fn focus_ring(on_accent: bool) -> gpui::Rgba {
+    rgb(if on_accent { SELECTION_TEXT } else { ACCENT })
+}
+
 /// Keys of the saved schemes in the settings database.
 pub const ACCENT_DARK_KEY: &str = "accent_dark";
 pub const ACCENT_LIGHT_KEY: &str = "accent_light";
@@ -154,4 +169,12 @@ fn overlay_shadows_stay_layered_in_both_themes() {
         }
         assert!(menu[1].blur_radius < dialog[1].blur_radius);
     }
+}
+
+#[test]
+fn modal_backdrop_is_lighter_in_light_theme() {
+    let light = modal_backdrop_for(true);
+    let dark = modal_backdrop_for(false);
+    assert!(light.alpha > 0.15 && light.alpha < dark.alpha);
+    assert!(dark.alpha < 0.6);
 }

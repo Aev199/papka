@@ -116,6 +116,7 @@ impl OperationJournal {
         if let Some(parent) = database.parent() { fs::create_dir_all(parent)?; }
         let journal = Self { database, parallel:None };
         let mut conn = journal.connection()?;
+        crate::sqlite_util::enable_wal(&conn).map_err(sql_error)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(sql_error)?;
         tx.execute_batch("
             CREATE TABLE IF NOT EXISTS operation_jobs (
@@ -148,6 +149,7 @@ impl OperationJournal {
     fn connection(&self) -> io::Result<Connection> {
         let conn = Connection::open(&self.database).map_err(sql_error)?;
         conn.busy_timeout(Duration::from_secs(5)).map_err(sql_error)?;
+        crate::sqlite_util::set_synchronous(&conn, true).map_err(sql_error)?;
         Ok(conn)
     }
 

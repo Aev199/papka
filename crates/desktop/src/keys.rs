@@ -740,6 +740,10 @@ impl Explorer {
         // evicted folders in every pane, keeping the replaced folder's old
         // view for selection reconciliation as long as it still has rows.
         self.folder_views.retain(|(_, path), _| self.dirs.cache.contains_key(path));
+        self.scroll_handles.retain(|(group, path), _| {
+            self.dirs.cache.contains_key(path)
+                || self.browser.group(*group).is_some_and(|g| g.tabs.iter().any(|t| t.pane.path == *path))
+        });
         let rename = if self.motion.renamed.as_ref().is_some_and(|(from,_)| from.parent() == Some(folder)) {
             self.motion.renamed.take()
         } else { None };
@@ -1706,18 +1710,10 @@ impl Explorer {
         self.column_scroll_handles.retain(|id,_|ids.contains(id));
         self.history_column_offset.retain(|id,_|ids.contains(id));
 
-        self.motion.grids.retain(|id,_| ids.contains(id));
-        self.motion.rows.retain(|(id,_),_| ids.contains(id));
-        self.motion.lists.retain(|(id,_),_| ids.contains(id));
-        self.motion.tab_reorder.prune(&ids);
-        self.motion.docks.retain(|id,_| ids.contains(id));
-        self.motion.content.retain(|id,_| ids.contains(id));
-        self.motion.modes.retain(|id,_| ids.contains(id));
-        self.motion.tab_scopes.retain(|id,_| ids.contains(id));
-        self.motion.spatial.retain(|id,_| ids.contains(id));
-        self.motion.column_reveals.retain(|id,_| ids.contains(id));
-        self.motion.column_presence.retain(|id,_| ids.contains(id));
+        self.motion.prune_groups(&ids);
         self.manual_drag.prune(&ids);
+        self.sorts.retain(|id,_|ids.contains(id));
+        self.thumb_columns.retain(|id,_|ids.contains(id));
         self.list_scroll_handles.retain(|id,_|ids.contains(id));
         self.column_reveal_keys.retain(|id,_|ids.contains(id));
         self.scroll_handles.retain(|(id,_),_|ids.contains(id));

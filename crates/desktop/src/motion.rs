@@ -473,6 +473,23 @@ impl Motion {
         self.tile_plate.cancel_group(group.0);
     }
 
+    pub(crate) fn prune_groups(&mut self, ids: &[GroupId]) {
+        self.grids.retain(|id, _| ids.contains(id));
+        self.rows.retain(|(id, _), _| ids.contains(id));
+        self.lists.retain(|(id, _), _| ids.contains(id));
+        self.tab_reorder.prune(ids);
+        self.docks.retain(|id, _| ids.contains(id));
+        self.content.retain(|id, _| ids.contains(id));
+        self.modes.retain(|id, _| ids.contains(id));
+        self.tab_scopes.retain(|id, _| ids.contains(id));
+        self.spatial.retain(|id, _| ids.contains(id));
+        self.column_reveals.retain(|id, _| ids.contains(id));
+        self.column_presence.retain(|id, _| ids.contains(id));
+        self.entrances.retain(|id, _| ids.contains(id));
+        self.tab_lines.borrow_mut().retain(|id, _| ids.contains(id));
+        self.tabs_drawn.borrow_mut().retain(|id, _| ids.contains(id));
+    }
+
     /// A new active tab must not inherit another tab's paint-only poses,
     /// even when it occupies the same index and shows the same directory.
     pub(crate) fn scope_tab(&mut self, group: GroupId, tab: u64) -> bool {

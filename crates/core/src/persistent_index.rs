@@ -72,30 +72,37 @@ impl PersistentIndex {
         // Compared against walked paths, which descend from a canonical root.
         let database = canonicalize_parent(&database);
         let index = Self { database };
-        index.connection()?.execute_batch("
-            PRAGMA foreign_keys = ON;
-            CREATE TABLE IF NOT EXISTS index_roots (
-                root TEXT PRIMARY KEY,
-                indexed_at_ms INTEGER NOT NULL,
-                count INTEGER NOT NULL,
-                incomplete INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS index_entries (
-                root TEXT NOT NULL,
-                path TEXT NOT NULL,
-                folded_name TEXT NOT NULL,
-                PRIMARY KEY (root, path),
-                FOREIGN KEY (root) REFERENCES index_roots(root) ON DELETE CASCADE
-            );
-            CREATE INDEX IF NOT EXISTS index_by_name
-                ON index_entries(root, folded_name);
-        ").map_err(sql_error)?;
+        crate::sqlite_util::open_recoverable(&index.database, || {
+            let conn = Connection::open(&index.database)?;
+            conn.busy_timeout(std::time::Duration::from_secs(10))?;
+            crate::sqlite_util::enable_wal(&conn)?;
+            crate::sqlite_util::set_synchronous(&conn, false)?;
+            conn.execute_batch("
+                PRAGMA foreign_keys = ON;
+                CREATE TABLE IF NOT EXISTS index_roots (
+                    root TEXT PRIMARY KEY,
+                    indexed_at_ms INTEGER NOT NULL,
+                    count INTEGER NOT NULL,
+                    incomplete INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS index_entries (
+                    root TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    folded_name TEXT NOT NULL,
+                    PRIMARY KEY (root, path),
+                    FOREIGN KEY (root) REFERENCES index_roots(root) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS index_by_name
+                    ON index_entries(root, folded_name);
+            ")
+        })?;
         Ok(index)
     }
 
     fn connection(&self) -> io::Result<Connection> {
         let conn = Connection::open(&self.database).map_err(sql_error)?;
         conn.busy_timeout(std::time::Duration::from_secs(10)).map_err(sql_error)?;
+        crate::sqlite_util::set_synchronous(&conn, false).map_err(sql_error)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(sql_error)?;
         Ok(conn)
     }

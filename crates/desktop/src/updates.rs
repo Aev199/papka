@@ -506,7 +506,7 @@ impl Explorer {
             Phase::Idle | Phase::Checking => return div().into_any_element(),
         }
         let backdrop = crate::popup_motion::backdrop("update-backdrop").flex().items_start().justify_center().pt(px(80.))
-            .bg(gpui::rgba(0x00000066))
+            .bg(crate::theme::modal_backdrop())
             .opacity(popup.alpha)
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                 // A running download keeps its dialog closable but not cancelled.

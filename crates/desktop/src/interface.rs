@@ -934,7 +934,7 @@ impl Explorer {
                 .items_start()
                 .justify_center()
                 .pt(px(top)).px(px(ui::POPUP_MARGIN))
-                .bg(gpui::rgba(0x00000088)).opacity(phase.alpha)
+                .bg(theme::modal_backdrop()).opacity(phase.alpha)
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(|_, _, _, cx| cx.stop_propagation()),

@@ -306,8 +306,8 @@ pub fn apply_component_theme(cx: &mut App) {
     colors.accent = hsla(HOVER);
     colors.accent_foreground = hsla(TEXT);
     colors.scrollbar = rgb_to_hsla(rgba(0x00000000));
-    colors.scrollbar_thumb = rgb_to_hsla(rgba(if crate::theme::is_light() { 0x00000033 } else { 0xFFFFFF22 }));
-    colors.scrollbar_thumb_hover = rgb_to_hsla(rgba(if crate::theme::is_light() { 0x00000055 } else { 0xFFFFFF40 }));
+    colors.scrollbar_thumb = rgb_to_hsla(rgba(if crate::theme::is_light() { 0x00000038 } else { 0xFFFFFF34 }));
+    colors.scrollbar_thumb_hover = rgb_to_hsla(rgba(if crate::theme::is_light() { 0x0000005C } else { 0xFFFFFF58 }));
     // No glow outside a focused field (it came out reddish); the blue
     // border is enough, as in Atlas.
     cx.global_mut::<Theme>().focus_ring = false;
@@ -1091,7 +1091,7 @@ impl Explorer {
                 .child(text_button("tour-next", "Понятно", ButtonKind::Primary)
                     .on_click(cx.listener(|this,_,_,cx| this.close_tour(cx)))));
         crate::popup_motion::backdrop("tour-backdrop").flex().items_center().justify_center()
-            .bg(rgba(0x0000008C))
+            .bg(modal_backdrop())
             .child(card.mt(px(6.*(1.-phase.alpha))))
             .opacity(phase.alpha).when(phase.closing,|view|view.child(crate::popup_motion::shield()))
             .into_any_element()
@@ -1186,7 +1186,7 @@ impl Explorer {
             .child(body)
             .child(footer);
         crate::popup_motion::backdrop("comparison-backdrop").flex().items_center().justify_center()
-            .bg(rgba(0x0000008C))
+            .bg(modal_backdrop())
             .child(card.mt(px(6.*(1.-phase.alpha))))
             .opacity(phase.alpha).when(phase.closing,|view|view.child(crate::popup_motion::shield()))
             .into_any_element()
@@ -1349,9 +1349,12 @@ impl Explorer {
                     .into_any_element()
             },
             QuickContent::Table(table) if table.cut => div().child("Показано начало таблицы").into_any_element(),
-            QuickContent::Text(doc) => if let Some(lang) = doc.language {
-                div().child(lang).into_any_element()
-            } else { div().into_any_element() },
+            QuickContent::Text(doc) => match (doc.language, doc.truncated) {
+                (Some(lang), true) => div().child(format!("{lang} · показано начало (64 КБ)")).into_any_element(),
+                (Some(lang), false) => div().child(lang).into_any_element(),
+                (None, true) => div().child("Показано начало (64 КБ)").into_any_element(),
+                (None, false) => div().into_any_element(),
+            },
             _ => div().into_any_element(),
         };
         // Reserve the PDF pager and its loading indicator before choosing
@@ -1416,7 +1419,7 @@ impl Explorer {
                         .when(partial,|label|label.text_color(rgb(TEXT_MUTED)).font_weight(gpui::FontWeight::SEMIBOLD))
                         .when(compact_pdf||sheets,|tip|tip.tooltip(move |win,cx|Tooltip::new(full_hint).build(win,cx))))));
         crate::popup_motion::backdrop("quick-look-backdrop").flex().items_center().justify_center()
-            .bg(rgba(0x00000080))
+            .bg(modal_backdrop())
             .on_mouse_down(MouseButton::Left, cx.listener(|this,_,_,cx| {this.close_quick_look(cx);}))
             .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Back), cx.listener(|this,_,_,cx| {
                 cx.stop_propagation();
@@ -2619,7 +2622,8 @@ impl Explorer {
                             }
                         })))
                         .text_color(rgb(TEXT_MUTED)).text_size(px(ui::SECONDARY_TEXT))
-                        .child(glyph)
+                        .child(div().w(px(36.)).h(px(36.)).flex_none().flex().items_center().justify_center()
+                            .rounded_full().bg(rgb(RAISED)).border_1().border_color(rgb(BORDER)).child(glyph))
                         .child(div().max_w_full().text_center().text_size(px(ui::BODY_TEXT))
                             .font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(title))
                         // A pasted name must not wrap and push the recovery action away.
@@ -5391,7 +5395,7 @@ impl Explorer {
                 .flex().flex_col().gap_2().text_size(px(ui::SECONDARY_TEXT));
             for error in state.errors.iter() { rows = rows.child(error.clone()); }
             return crate::popup_motion::backdrop("bulk-rename-result").flex().items_center().justify_center()
-                .bg(rgba(0x0000008C)).opacity(phase.alpha)
+                .bg(modal_backdrop()).opacity(phase.alpha)
                 .child(div().w(px(card_width)).max_h(px(card_height)).min_h_0().p_4().flex().flex_col().gap_3()
                     .rounded(px(ui::OVERLAY_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG)).shadow(overlay_shadow(true))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -5445,7 +5449,7 @@ impl Explorer {
                 .text_color(rgb(TEXT_MUTED)).child(caption));
         }
         crate::popup_motion::backdrop("bulk-rename-backdrop").flex().items_center().justify_center()
-            .bg(rgba(0x0000008C)).opacity(phase.alpha)
+            .bg(modal_backdrop()).opacity(phase.alpha)
             .child(div().w(px(card_width)).max_h(px(card_height)).min_h_0().p_4().flex().flex_col().gap_3().rounded(px(ui::OVERLAY_RADIUS))
                 .bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG)).shadow(overlay_shadow(true))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -5491,7 +5495,7 @@ impl Explorer {
         let action_button = |key: &'static str, text: String, kind: ButtonKind, choice: crate::ConflictChoice| {
             text_button(key, text, kind)
                 .when(state.focus == Some(choice), |btn| btn.border_2()
-                    .border_color(rgb(if choice == crate::ConflictChoice::KeepBoth { SELECTION_TEXT } else { ACCENT })))
+                    .border_color(focus_ring(choice == crate::ConflictChoice::KeepBoth)))
         };
         let warning = summary.incompatible > 0 || summary.newer_at_destination > 0 || (!recycle && summary.files > 0);
         let list = uniform_list(("conflict-lines", id as usize), state.total, move |range,_,_| {
@@ -5545,7 +5549,7 @@ impl Explorer {
                 .child(action_button("conflict-skip",skip.into(),ButtonKind::Ghost,crate::ConflictChoice::Skip).on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::Skip,cx))))
                 .child(action_button("conflict-keep","Сохранить оба".into(),ButtonKind::Primary,crate::ConflictChoice::KeepBoth).on_click(cx.listener(move |this,_,_,cx|this.resolve_transfer(id,crate::ConflictChoice::KeepBoth,cx)))));
         crate::popup_motion::backdrop("conflict-backdrop").flex().items_center().justify_center()
-            .bg(rgba(0x0000008C)).opacity(phase.alpha).child(dialog)
+            .bg(modal_backdrop()).opacity(phase.alpha).child(dialog)
             .when(phase.closing,|view|view.child(crate::popup_motion::shield())).into_any_element()
     }
 
@@ -5614,7 +5618,7 @@ impl Explorer {
         let cancel_default = matches!(state,DeleteProject(_) | DeleteChecking(_) | Delete{approve:false,..});
         let cancel = text_button("dialog-cancel",if submitted { "Скрыть" } else { "Отмена" },if cancel_default { ButtonKind::Primary } else { ButtonKind::Ghost });
         let accept = text_button("dialog-confirm",confirm,kind)
-            .when(matches!(state,Delete{approve:true,..}),|button|button.border_color(rgb(SELECTION_TEXT)));
+            .when(matches!(state,Delete{approve:true,..}),|button|button.border_2().border_color(focus_ring(true)));
         let dialog=div().id("dialog").w(px(card_width)).max_h(px(card_height)).min_h_0().p_4().flex().flex_col().gap_3()
             .rounded(px(ui::OVERLAY_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG))
             .shadow(overlay_shadow(true))
@@ -5648,7 +5652,7 @@ impl Explorer {
                         }
                     })))));
         crate::popup_motion::backdrop("dialog-backdrop").flex().items_center().justify_center()
-            .bg(rgba(0x0000008C)).opacity(phase.alpha)
+            .bg(modal_backdrop()).opacity(phase.alpha)
             .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,cx|this.key_dismiss(&keys::DismissOverlay,window,cx)))
             .child(dialog).when(phase.closing,|surface|surface.child(crate::popup_motion::shield())).into_any_element()
     }
@@ -5757,8 +5761,6 @@ impl Render for Explorer {
         };
         let mut panels=div().id("workspace-panels").size_full().flex().min_w_0().min_h_0()
             .child(div().id("workspace-body").flex_1().min_w_0().min_h_0().overflow_hidden()
-                .when(self.window_material.glass_active(), |body| body.rounded_tl(px(ui::OVERLAY_RADIUS))
-                    .border_t_1().border_l_1().border_color(gpui::rgba(0)))
                 .child(body));
         if inspector_visible || panel_moving {
             let opacity=if desired>0. {(inspector_width/desired).clamp(0.,1.)}else{1.};

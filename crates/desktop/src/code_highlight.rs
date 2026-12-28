@@ -120,13 +120,14 @@ enum Token { Comment, String, Number, Keyword, Key, Accent }
 pub(crate) struct TextPreview {
     pub text: String,
     pub language: Option<&'static str>,
+    pub truncated: bool,
     spans: Vec<(Range<usize>, Token)>,
 }
 
 impl TextPreview {
-    pub fn new(path: &Path, text: String) -> Self {
+    pub fn new(path: &Path, text: String, truncated: bool) -> Self {
         let spans = highlight(path, &text);
-        Self { text, language: language_label(path), spans }
+        Self { text, language: language_label(path), truncated, spans }
     }
 
     // Resolve only the colours at paint time, so changing the Windows
@@ -228,6 +229,30 @@ fn highlight(path: &Path, source: &str) -> Vec<(Range<usize>, Token)> {
                 spans.push((start..i, Token::Key));
                 continue;
             }
+        }
+
+        // Python multiline triple-quoted strings: """...""" and '''...'''
+        if lang == Lang::Python && matches!(b, b'"' | b'\'')
+            && i + 2 < len && bytes[i + 1] == b && bytes[i + 2] == b
+        {
+            let quote = b;
+            let start = i;
+            i += 3;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    let next_len = source[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    i += 1 + next_len;
+                    continue;
+                }
+                if i + 2 < len && bytes[i] == quote && bytes[i + 1] == quote && bytes[i + 2] == quote {
+                    i += 3;
+                    break;
+                }
+                let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            spans.push((start..i, Token::String));
+            continue;
         }
 
         // Strings: "...", '...', `...`
@@ -366,5 +391,19 @@ mod tests {
 
         assert!(highlight(Path::new("notes.txt"), "plain text 123").is_empty());
         assert_eq!(language_label(Path::new("notes.txt")), None);
+    }
+
+    #[test]
+    fn python_multiline_triple_quoted_strings_keep_utf8_boundaries() {
+        let py = "def f():\n    \"\"\"Первая строка\n    Вторая строка \\\"цитата\\\"\"\"\"\n    return 1\n";
+        let spans = highlight(Path::new("report.py"), py);
+        assert_valid_spans(py, &spans);
+        assert!(spans.iter().any(|(r, t)| *t == Token::String && py[r.clone()].contains("Вторая строка")));
+        assert!(spans.iter().any(|(r, t)| *t == Token::Keyword && &py[r.clone()] == "return"));
+
+        let unclosed = "'''Незакрытая\nстрока с кириллицей и 🧭";
+        let spans = highlight(Path::new("cut.py"), unclosed);
+        assert_valid_spans(unclosed, &spans);
+        assert_eq!(spans, vec![(0..unclosed.len(), Token::String)]);
     }
 }

@@ -13,10 +13,14 @@ use crate::Explorer;
 
 pub(crate) const ENABLED_KEY: &str = "system_icons";
 
+const CACHE_CAP: usize = 3000;
+const EVICT_COUNT: usize = 750;
+
 pub(crate) struct Icons {
     pub(crate) enabled: bool,
-    /// None: asked for, or Windows had no icon.
-    map: HashMap<String, Option<Arc<Image>>>,
+    /// None: asked for, or Windows had no icon. Second element is recency stamp.
+    map: HashMap<String, (Option<Arc<Image>>, u64)>,
+    clock: u64,
     queue: VecDeque<(String, PathBuf)>,
     running: Option<Arc<()>>,
     /// Listing each folder was scanned in; a new listing is scanned again.
@@ -28,7 +32,24 @@ pub(crate) struct Icons {
 
 impl Icons {
     pub(crate) fn new(enabled: bool) -> Icons {
-        Icons { enabled, map: HashMap::new(), queue: VecDeque::new(), running: None, scanned: HashMap::new(), large: false, generic: None }
+        Icons { enabled, map: HashMap::new(), clock: 0, queue: VecDeque::new(), running: None, scanned: HashMap::new(), large: false, generic: None }
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn evict_oldest(&mut self) {
+        if self.map.len() < CACHE_CAP { return; }
+        let mut by_age: Vec<(u64, String)> = self.map.iter()
+            .map(|(k, (_, stamp))| (*stamp, k.clone())).collect();
+        let drop_n = EVICT_COUNT.min(by_age.len());
+        by_age.select_nth_unstable_by_key(drop_n.saturating_sub(1), |(stamp, _)| *stamp);
+        let evicted: std::collections::HashSet<String> = by_age.into_iter().take(drop_n).map(|(_, k)| k).collect();
+        self.map.retain(|k, _| !evicted.contains(k));
+        self.queue.retain(|(k, _)| !evicted.contains(k));
+        self.scanned.clear();
     }
 
     fn update_density(&mut self, scale: f32) {
@@ -56,19 +77,14 @@ impl Explorer {
     /// The program icon of `path`, once fetched.
     pub(crate) fn system_icon(&self, path: &Path) -> Option<Arc<Image>> {
         if !self.icons.enabled { return None; }
-        self.icons.map.get(&file_icon::icon_key(path)).cloned().flatten()
+        self.icons.map.get(&file_icon::icon_key(path)).and_then(|(img, _)| img.clone())
     }
 
     /// Queues icons for the files of the folders on screen.
     pub(crate) fn request_icons(&mut self, scale: f32, cx: &mut Context<Self>) {
         if !cfg!(windows) || !self.icons.enabled { return; }
         self.icons.update_density(scale);
-        // Programs and shortcuts have an icon per file: a long browse
-        // through program folders must not keep thousands of them.
-        if self.icons.map.len() > 3000 {
-            self.icons.map.clear();
-            self.icons.scanned.clear();
-        }
+        self.icons.scanned.retain(|folder, _| self.dirs.cache.contains_key(folder));
         for folder in self.visible_directories() {
             let Some(listing) = self.dirs.cache.get(&folder) else { continue };
             let id = Arc::as_ptr(listing) as usize;
@@ -76,8 +92,12 @@ impl Explorer {
             self.icons.scanned.insert(folder, id);
             for entry in listing.entries.iter().filter(|entry| !entry.is_directory) {
                 let key = file_icon::icon_key(&entry.path);
-                if !self.icons.map.contains_key(&key) {
-                    self.icons.map.insert(key.clone(), None);
+                let stamp = self.icons.tick();
+                if let Some(slot) = self.icons.map.get_mut(&key) {
+                    slot.1 = stamp;
+                } else {
+                    self.icons.evict_oldest();
+                    self.icons.map.insert(key.clone(), (None, stamp));
                     self.icons.queue.push_back((key, entry.path.clone()));
                 }
             }
@@ -113,7 +133,8 @@ impl Explorer {
                     this.icons.generic = Some((large, generic));
                     for (key, png) in fetched {
                         let image = png.map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png)));
-                        this.icons.map.insert(key, image);
+                        let stamp = this.icons.tick();
+                        this.icons.map.insert(key, (image, stamp));
                     }
                 }
                 cx.notify();
@@ -136,7 +157,8 @@ mod tests {
     fn monitor_changes_discard_only_stale_icon_requests() {
         let mut icons = Icons::new(true);
         for scale in [1., 1.25, 1.5, 1.75, 2., 1.25, 1.] {
-            icons.map.insert("dwg".into(), None);
+            let stamp = icons.tick();
+            icons.map.insert("dwg".into(), (None, stamp));
             icons.queue.push_back(("dwg".into(), "plan.dwg".into()));
             icons.scanned.insert("plans".into(), 1);
             icons.generic = Some((icons.large, None));
@@ -148,6 +170,22 @@ mod tests {
             assert_eq!(icons.scanned.is_empty(), changed);
             assert_eq!(icons.generic.is_none(), changed);
         }
+    }
+
+    #[test]
+    fn icon_lru_eviction_keeps_recent_keys() {
+        let mut icons = Icons::new(true);
+        for i in 0..CACHE_CAP {
+            let stamp = icons.tick();
+            icons.map.insert(format!("k{i}"), (None, stamp));
+        }
+        // Touch the oldest entry so it stays hot.
+        let hot_stamp = icons.tick();
+        icons.map.get_mut("k0").unwrap().1 = hot_stamp;
+        icons.evict_oldest();
+        assert!(icons.map.contains_key("k0"));
+        assert!(!icons.map.contains_key("k1"));
+        assert_eq!(icons.map.len(), CACHE_CAP - EVICT_COUNT);
     }
 
     #[test]

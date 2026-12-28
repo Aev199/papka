@@ -25,8 +25,13 @@ pub(crate) enum QuickContent {
 }
 
 impl QuickContent {
+    #[cfg(test)]
     pub(crate) fn text(path: &Path, source: String) -> Self {
-        Self::Text(Arc::new(crate::code_highlight::TextPreview::new(path, source)))
+        Self::text_preview(path, source, false)
+    }
+
+    pub(crate) fn text_preview(path: &Path, source: String, truncated: bool) -> Self {
+        Self::Text(Arc::new(crate::code_highlight::TextPreview::new(path, source, truncated)))
     }
 }
 
@@ -290,7 +295,7 @@ fn load(path: &Path, current: &dyn Fn() -> bool) -> QuickContent {
             QuickContent::Markdown(Arc::new(crate::markdown_preview::Document::parse(
                 text, metadata.len() > TEXT_LIMIT as u64)))
         }
-        Some(text) => QuickContent::text(path, text),
+        Some(text) => QuickContent::text_preview(path, text, metadata.len() > TEXT_LIMIT as u64),
         None => QuickContent::Message("Быстрый просмотр для этого типа файлов недоступен.".into()),
     }
 }

@@ -123,7 +123,7 @@ impl Explorer {
                 .child(text_button("version-save", "Сохранить", ButtonKind::Primary)
                     .on_click(cx.listener(|this, _, window, cx| this.save_version_rules(window, cx)))));
         crate::popup_motion::backdrop("version-rules-backdrop").flex().items_center().justify_center()
-            .bg(gpui::rgba(0x00000066)).opacity(phase.alpha)
+            .bg(crate::theme::modal_backdrop()).opacity(phase.alpha)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(card.mt(px(6.*(1.-phase.alpha))))
             .when(phase.closing,|view|view.child(crate::popup_motion::shield()))

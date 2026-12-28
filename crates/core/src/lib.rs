@@ -90,3 +90,4 @@ pub mod transfer_access;
 
 pub mod virtual_clipboard;
 pub mod wallpaper;
+mod sqlite_util;

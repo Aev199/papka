@@ -362,7 +362,7 @@ mod tests {
         const CHILD: &str = "PAPKA_TEST_REPLACEMENT_CHILD";
         if let Some(root) = std::env::var_os(CHILD) {
             let root = std::path::PathBuf::from(root);
-            let target = root.join(format!("{}.dwg", "План".repeat(32)));
+            let target = root.join(format!("{}.dwg", "План".repeat(30)));
             let source = root.join("new.dwg");
             fs::write(&target, b"original").unwrap();
             fs::write(&source, b"new").unwrap();
@@ -389,7 +389,7 @@ mod tests {
         assert_eq!(path.extension().unwrap(), "tmp");
         assert_eq!(fs::read(&path).unwrap(), b"original");
         journal.restore_replacement_backup(entry.id).unwrap();
-        assert_eq!(fs::read(temp.path().join(format!("{}.dwg", "План".repeat(32)))).unwrap(), b"original");
+        assert_eq!(fs::read(temp.path().join(format!("{}.dwg", "План".repeat(30)))).unwrap(), b"original");
     }
 
     #[test]

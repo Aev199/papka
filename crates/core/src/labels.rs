@@ -55,7 +55,9 @@ impl Labels {
         let database = database.as_ref().to_path_buf();
         if let Some(parent) = database.parent() { fs::create_dir_all(parent)?; }
         let labels = Labels { database };
-        labels.connect()?.execute_batch("
+        let conn = labels.connect()?;
+        crate::sqlite_util::enable_wal(&conn).map_err(io::Error::other)?;
+        conn.execute_batch("
             CREATE TABLE IF NOT EXISTS labels (
                 key TEXT PRIMARY KEY, path TEXT NOT NULL, label INTEGER NOT NULL
             );
@@ -70,6 +72,7 @@ impl Labels {
     fn connect(&self) -> io::Result<Connection> {
         let connection = Connection::open(&self.database).map_err(io::Error::other)?;
         connection.busy_timeout(std::time::Duration::from_secs(5)).map_err(io::Error::other)?;
+        crate::sqlite_util::set_synchronous(&connection, false).map_err(io::Error::other)?;
         Ok(connection)
     }
 

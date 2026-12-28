@@ -134,18 +134,24 @@ impl Journal {
         let database = database.as_ref().to_path_buf();
         if let Some(parent) = database.parent() { fs::create_dir_all(parent)?; }
         let journal = Self { database, recording, reads: Default::default() };
-        journal.connect()?.execute_batch("
-            CREATE TABLE IF NOT EXISTS observed (
-                path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified_ns INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                path TEXT NOT NULL, kind TEXT NOT NULL,
-                observed_ms INTEGER NOT NULL, recorded_by TEXT NOT NULL,
-                author TEXT, comment TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS events_lookup ON events(path, id DESC);
-        ").map_err(sqlite_error)?;
+        crate::sqlite_util::open_recoverable(&journal.database, || {
+            let conn = Connection::open(&journal.database)?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            crate::sqlite_util::enable_wal(&conn)?;
+            crate::sqlite_util::set_synchronous(&conn, false)?;
+            conn.execute_batch("
+                CREATE TABLE IF NOT EXISTS observed (
+                    path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified_ns INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL, kind TEXT NOT NULL,
+                    observed_ms INTEGER NOT NULL, recorded_by TEXT NOT NULL,
+                    author TEXT, comment TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS events_lookup ON events(path, id DESC);
+            ")
+        })?;
         Ok(journal)
     }
 
@@ -171,6 +177,7 @@ impl Journal {
     fn connect(&self) -> io::Result<Connection> {
         let conn = Connection::open(&self.database).map_err(sqlite_error)?;
         conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(sqlite_error)?;
+        crate::sqlite_util::set_synchronous(&conn, false).map_err(sqlite_error)?;
         Ok(conn)
     }
 
