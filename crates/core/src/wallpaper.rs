@@ -1,4 +1,4 @@
-//! Soft Mica wallpaper backdrop for Windows 10 (where native DWM Mica is absent).
+//! Soft wallpaper tint over native Mica or an opaque theme background.
 //! Reads the current desktop wallpaper once off the UI thread, downscales it to a
 //! tiny texture, applies a 3-pass separable box blur with a gentle saturation lift,
 //! and returns a compact PNG ready for screen-aligned rendering.
@@ -15,13 +15,7 @@ const BLUR_PASSES: usize = 3;
 /// Loads the current Windows desktop wallpaper and prepares a blurred Mica PNG.
 /// Returns `None` on non-Windows systems or if no readable wallpaper exists.
 pub fn load_mica_wallpaper_png() -> Option<Vec<u8>> {
-    let path = desktop_wallpaper_path()?;
-    let meta = std::fs::metadata(&path).ok()?;
-    if meta.len() == 0 || meta.len() > MAX_WALLPAPER_BYTES {
-        return None;
-    }
-    let bytes = std::fs::read(&path).ok()?;
-    prepare_mica_png(&bytes)
+    load_mica_wallpaper_png_from(&desktop_wallpaper_path()?)
 }
 
 #[cfg(windows)]
@@ -60,6 +54,11 @@ fn desktop_wallpaper_path() -> Option<PathBuf> {
 
 /// Decodes raw image bytes, downscales, blurs, and encodes a compact PNG for Mica.
 pub fn prepare_mica_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    // Compressed size alone does not bound peak allocation. This is a
+    // decorative layer: prefer the native backdrop over a huge decode.
+    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let (width, height) = reader.into_dimensions().ok()?;
+    if u64::from(width) * u64::from(height) > 36_000_000 { return None; }
     let decoded = image::load_from_memory(bytes).ok()?.to_rgb8();
     let (w, h) = decoded.dimensions();
     if w == 0 || h == 0 {
@@ -172,11 +171,15 @@ fn boost_saturation(img: &mut RgbImage, factor: f32) {
 
 /// Optional path helper kept testable across platforms.
 pub fn load_mica_wallpaper_png_from(path: &Path) -> Option<Vec<u8>> {
-    let meta = std::fs::metadata(path).ok()?;
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
     if meta.len() == 0 || meta.len() > MAX_WALLPAPER_BYTES {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_WALLPAPER_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_WALLPAPER_BYTES { return None; }
     prepare_mica_png(&bytes)
 }
 
@@ -206,6 +209,17 @@ mod tests {
         let left = decoded.get_pixel(62, 36)[0] as i32;
         let right = decoded.get_pixel(66, 36)[0] as i32;
         assert!((left - right).abs() < 120, "edge was not blurred: {left} vs {right}");
+    }
+
+    #[test]
+    fn wallpaper_file_limits_allow_fallback_without_decoding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("wallpaper");
+        assert!(load_mica_wallpaper_png_from(&path).is_none());
+        let file = std::fs::File::create(&path).unwrap();
+        assert!(load_mica_wallpaper_png_from(&path).is_none());
+        file.set_len(MAX_WALLPAPER_BYTES + 1).unwrap();
+        assert!(load_mica_wallpaper_png_from(&path).is_none());
     }
 
     #[test]

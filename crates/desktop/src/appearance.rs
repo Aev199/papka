@@ -36,7 +36,7 @@ pub(crate) struct Look {
 /// so system calls and wallpaper reads never repeat on unchanged frames.
 #[derive(Default)]
 pub(crate) struct WindowMaterial {
-    applied: Option<(bool, bool)>,
+    applied: Option<(bool, bool, Option<isize>)>,
     wallpaper: Option<Arc<Image>>,
     wallpaper_loaded: bool,
     wallpaper_loading: bool,
@@ -67,10 +67,10 @@ impl WindowMaterial {
     }
 
     pub(crate) fn sync(&mut self, hwnd: Option<isize>, window: &Window) {
-        let state = (theme::native_mica_active(), theme::is_light());
+        let state = (theme::native_mica_active(), theme::is_light(), hwnd);
         if self.applied == Some(state) { return; }
         self.applied = Some(state);
-        let (native_mica, light) = state;
+        let (native_mica, light, _) = state;
         window.set_background_appearance(if native_mica {
             gpui::WindowBackgroundAppearance::MicaAltBackdrop
         } else {
@@ -81,29 +81,25 @@ impl WindowMaterial {
         }
     }
 
-    /// Screen-aligned blurred wallpaper + theme tint for Windows 10 soft Mica.
-    /// The window itself stays `Opaque` so dragging and resizing remain 60/120+ FPS.
+    /// DWM may return a solid colour even on builds supporting Mica Alt.
+    /// Keep the native material underneath a faint, screen-aligned wallpaper.
     pub(crate) fn soft_mica_layer(&self, window: &Window, cx: &App) -> Option<Div> {
-        if !theme::window_glass() || theme::native_mica_active() { return None; }
+        if !theme::window_glass() { return None; }
         let wallpaper = self.wallpaper.clone()?;
         let win = window.bounds();
         let display = window.display(cx).map(|d| d.bounds()).unwrap_or(win);
         let left = display.origin.x - win.origin.x;
         let top = display.origin.y - win.origin.y;
-        let active = window.is_window_active();
-        let alpha: u8 = match (theme::is_light(), active) {
-            (false, true) => 0xCC,
-            (true, true) => 0xC8,
-            (_, false) => 0xEE,
+        let amount = match (theme::is_light(), window.is_window_active()) {
+            (_, false) => 0.08,
+            (false, true) => 0.18,
+            (true, true) => 0.21,
         };
-        let tint = gpui::rgba((theme::themed(theme::WINDOW) << 8) | alpha as u32);
-        Some(
-            div().absolute().inset_0().overflow_hidden()
-                .child(img(wallpaper).absolute().left(left).top(top)
-                    .w(display.size.width).h(display.size.height)
-                    .object_fit(ObjectFit::Cover))
-                .child(div().absolute().inset_0().bg(tint))
-        )
+        Some(div().absolute().inset_0().overflow_hidden()
+            .when(!theme::native_mica_active(), |layer| layer.bg(theme::rgb(theme::WINDOW)))
+            .child(img(wallpaper).absolute().left(left).top(top)
+                .w(display.size.width).h(display.size.height)
+                .object_fit(ObjectFit::Cover).opacity(amount)))
     }
 }
 
@@ -112,10 +108,9 @@ fn is_light(appearance: WindowAppearance) -> bool {
 }
 
 impl Explorer {
-    /// Loads the blurred desktop wallpaper once off the UI thread on Windows 10.
+    /// Loads the blurred desktop wallpaper once per window off the UI thread.
     pub(crate) fn ensure_soft_mica(&mut self, cx: &mut Context<Self>) {
         if !theme::window_glass()
-            || filemanager_core::path_utils::supports_mica_backdrop()
             || self.window_material.wallpaper_loaded
             || self.window_material.wallpaper_loading
         {
@@ -123,7 +118,8 @@ impl Explorer {
         }
         self.window_material.wallpaper_loading = true;
         let task = cx.background_spawn(async {
-            if let Some(path) = std::env::var_os("PAPKA_TEST_WALLPAPER") {
+            if filemanager_core::path_utils::TEST_PROFILE
+                && let Some(path) = std::env::var_os("PAPKA_TEST_WALLPAPER") {
                 filemanager_core::wallpaper::load_mica_wallpaper_png_from(std::path::Path::new(&path))
             } else {
                 filemanager_core::wallpaper::load_mica_wallpaper_png()

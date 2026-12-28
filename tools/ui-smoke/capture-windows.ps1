@@ -5,6 +5,7 @@ Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class PapkaWindow {
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr w, int attribute, out int value, int size);
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr w, out Rect r);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
@@ -155,18 +156,38 @@ if ($env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
     cargo run --locked --release --target x86_64-pc-windows-msvc -p filemanager-core --example desktop_perf
     if ($LASTEXITCODE -ne 0) { throw 'Ordering or transfer conflict regression' }
 }
-$app = [Diagnostics.Process]::Start($start)
-try {
+# A controlled desktop image for one isolated process. Never change OS settings.
+$glassProbe = $ProfileDirectory -eq 'Papka-Test' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted'
+if ($glassProbe) {
+    $probeRoot = [IO.Directory]::CreateDirectory((Join-Path $sample 'glass-profile')).FullName
+    $fixture = Join-Path $probeRoot 'color-field.png'
+    $canvas = [Drawing.Bitmap]::new(512,320)
+    $paint = [Drawing.Graphics]::FromImage($canvas)
+    try {
+        $paint.Clear([Drawing.Color]::FromArgb(28,115,224))
+        $paint.FillEllipse([Drawing.Brushes]::Coral,242,-142,470,420)
+        $paint.FillEllipse([Drawing.Brushes]::MediumTurquoise,-100,155,370,310)
+        $paint.FillEllipse([Drawing.Brushes]::MediumPurple,215,148,420,320)
+        $canvas.Save($fixture,[Drawing.Imaging.ImageFormat]::Png)
+    } finally { $paint.Dispose(); $canvas.Dispose() }
+    $start.Environment['PAPKA_TEST_WALLPAPER'] = $fixture
+    $start.Environment['LOCALAPPDATA'] = $probeRoot
+}
+function Wait-ForPapkaWindow {
     $deadline = (Get-Date).AddSeconds(45)
     do {
         Start-Sleep -Milliseconds 250
         $app.Refresh()
         if ($app.HasExited) { throw "Papka exited before capture ($($app.ExitCode))" }
-        $window = $app.MainWindowHandle
+        $script:window = $app.MainWindowHandle
     } until ($window -ne [IntPtr]::Zero -or (Get-Date) -gt $deadline)
     if ($window -eq [IntPtr]::Zero) { throw 'No Papka window available for capture' }
     [void][PapkaWindow]::ShowWindow($window, 3)
     [void][PapkaWindow]::SetForegroundWindow($window)
+}
+$app = [Diagnostics.Process]::Start($start)
+try {
+    Wait-ForPapkaWindow
     function Assert-Focus {
         if ([PapkaWindow]::GetForegroundWindow() -ne $window) { throw 'Papka lost foreground focus' }
     }
@@ -206,6 +227,65 @@ with sqlite3.connect(db, uri=True) as conn:
             $graphics.CopyFromScreen($bounds.Location,[Drawing.Point]::Empty,$bounds.Size)
             $bitmap.Save((Join-Path $out "$name.png"),[Drawing.Imaging.ImageFormat]::Png)
         } finally { $graphics.Dispose(); $bitmap.Dispose() }
+    }
+    if ($glassProbe) {
+        Start-Sleep -Seconds 2
+        Send-Key '{ESC}'
+        Send-Key '^1'
+        function Toggle-Glass {
+            Send-Key '^,'
+            Send-Key '{DOWN}'
+            Send-Key ' '
+            Send-Key '{ENTER}'
+        }
+        function Measure-Glass([string]$style, [string]$mode) {
+            $backdrop = 0
+            $hr = [PapkaWindow]::DwmGetWindowAttribute($window,38,[ref]$backdrop,4)
+            Write-Host "Glass $style $mode DWM hr=$hr backdrop=$backdrop"
+            Save-Window "glass-$style-$mode"
+        }
+        foreach ($style in @('dark','light')) {
+            Measure-Glass $style 'on'
+            Toggle-Glass
+            Measure-Glass $style 'off'
+            Toggle-Glass
+            $on = [Drawing.Bitmap]::new((Join-Path $out "glass-$style-on.png"))
+            $off = [Drawing.Bitmap]::new((Join-Path $out "glass-$style-off.png"))
+            try {
+                $a = $on.GetPixel(265,15)
+                $b = $on.GetPixel(745,15)
+                $span = [Math]::Abs([int]$a.R - $b.R) + [Math]::Abs([int]$a.B - $b.B)
+                Write-Host "Glass $style title gradient=$span"
+                if ($span -lt 12 -or $off.GetPixel(265,15).ToArgb() -ne $off.GetPixel(745,15).ToArgb()) {
+                    Record-CheckFailure "Unexpected glass gradient in $style"
+                }
+                foreach ($x in 400,600,800) {
+                    if ($on.GetPixel($x,480).ToArgb() -ne $off.GetPixel($x,480).ToArgb()) {
+                        Record-CheckFailure "Glass changed the file surface in $style at $x"
+                    }
+                }
+            } finally { $on.Dispose(); $off.Dispose() }
+            if ($style -eq 'dark') {
+                Send-Key '^,'
+                Send-Key ' '
+                Send-Key '{ENTER}'
+                Start-Sleep -Seconds 1
+            }
+        }
+        for ($i = 0; $i -le 20; $i++) {
+            if ($i -gt 0) { Toggle-Glass }
+            if ($i % 4 -eq 0) {
+                $app.Refresh()
+                Write-Host "Glass cycles=$i private=$($app.PrivateMemorySize64) handles=$($app.HandleCount)"
+            }
+        }
+        Save-Window 'glass-light-restored'
+        $app.Kill()
+        $app.WaitForExit()
+        [void]$start.Environment.Remove('PAPKA_TEST_WALLPAPER')
+        $start.Environment['LOCALAPPDATA'] = $sample
+        $app = [Diagnostics.Process]::Start($start)
+        Wait-ForPapkaWindow
     }
     Start-Sleep -Seconds 2
     Send-Key '{ESC}'

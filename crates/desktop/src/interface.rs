@@ -771,7 +771,7 @@ impl Explorer {
             let mut look = div().flex().flex_col()
                 .child(theme_row)
                 .child(check(10, cx).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(
-                    "Windows 11 с версии 22H2 использует Mica Alt. На более ранних версиях фон берётся из обоев. Список файлов остаётся непрозрачным."
+                    "Рамка окна получает оттенок размытых обоев. В Windows 11 с версии 22H2 основой служит Mica Alt. Список файлов остаётся непрозрачным."
                 ).build(window, cx)))
                 .child(check(1, cx)).child(check(2, cx)).child(check(9, cx));
             for (light, label, chosen) in [(false, "Акцент тёмной темы", settings.accent_dark), (true, "Акцент светлой темы", settings.accent_light)] {
