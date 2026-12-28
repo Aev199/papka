@@ -706,7 +706,7 @@ impl Explorer {
                 .min_w(px(96.)).max_w(px(tab_max)).pl_2().pr_1().flex().items_center().gap_2()
                 .when_some(hold.filter(|(_, slot, _, _)| *slot == index), |tab, (_, _, _, width)|
                     tab.min_w(px(width)).max_w(px(width)))
-                .rounded_t(px(4.)).cursor_pointer().left(px(offset))
+                .font_weight(gpui::FontWeight::MEDIUM).rounded_t(px(7.)).cursor_pointer().left(px(offset))
                 .when(dragged,|tab|tab.opacity(0.3))
                 // Held under dragged files it fills up until it opens.
                 .children(item_overlays(None, self.spring_fill(&crate::spring::SpringTarget::Tab(group, index))))
@@ -773,7 +773,7 @@ impl Explorer {
             strip = strip.relative().child(div().absolute().top(px(2.)).left(px(x)).w(px(width)).h(px(2.)).rounded(px(1.)).bg(rgb(ACCENT)));
         }
         // Never wider than its pane: overflowing tabs scroll inside the strip.
-        div().h(px(metrics.tabs)).w_full().flex_none().min_w_0().overflow_hidden().flex().items_center().bg(window_chrome_bg())
+        div().h(px(metrics.tabs)).w_full().flex_none().min_w_0().overflow_hidden().flex().items_center().bg(self.window_material.tab_rail_bg())
             .when_some(project, |bar,name| bar.child(div().id(SharedString::from(format!("project-{}",group.0)))
                 .relative().flex_none().max_w(px(badge_max)).h(px(24.)).ml_1().pl_2().pr_0p5().flex().items_center().gap_1p5()
                 .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(if card_open {SURFACE} else {ACCENT_SOFT})).text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT)).cursor_pointer()
@@ -886,7 +886,8 @@ impl Explorer {
         let landing_ghosts=if crate::theme::animations(){landing_state.ghosts(group.0,&self.pane_path(group),now)}else{Vec::new()};
         let measuring=spatial.as_ref().is_some_and(|m|m.measuring());
         let ghosts=spatial.as_ref().map_or_else(Vec::new,|m|m.ghosts(&self.pane_path(group),now));
-        let body=div().relative().flex_1().min_h_0().overflow_hidden()
+        // Keep a solid base under both sides of a fading document.
+        let body=div().relative().flex_1().min_h_0().overflow_hidden().bg(rgb(SURFACE))
             .children(outgoing.into_iter().map(|row| {
                 let cut = self.cut.contains(&row.path);
                 spatial_ghost(row, cut, None)
@@ -930,7 +931,8 @@ impl Explorer {
         if moving {self.motion.late_frame.set(true);}
         let weak=cx.weak_entity();
         let mut scene=div().id("pane-scene").relative().size_full().min_w_0().min_h_0().overflow_hidden()
-            .bg(rgb(SURFACE)).on_prepaint(move |bounds,_,cx| {
+            // The rail must see the same background even while panes move.
+            .on_prepaint(move |bounds,_,cx| {
                 let weak=weak.clone();cx.defer(move |cx|{let _=weak.update(cx,|this,_|this.motion.layout.bounds=Some(bounds));});
             });
         for id in self.browser.leaves() {
@@ -1492,7 +1494,7 @@ impl Explorer {
     /// system buttons; each pane has its own tab strip.
     fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let controls = !cfg!(target_os="macos") && (!cfg!(target_os="linux") || matches!(window.window_decorations(),gpui::Decorations::Client {..}));
-        div().h(px(ui::TITLE_BAR_HEIGHT)).flex_none().flex().items_center().bg(window_chrome_bg())
+        div().h(px(ui::TITLE_BAR_HEIGHT)).flex_none().flex().items_center().bg(self.window_material.chrome_bg())
             .when(cfg!(target_os="macos") && !self.show_sidebar, |bar|bar.pl(px(80.)))
             .when(!self.show_sidebar, |bar|bar.child(icon_button("toggle-sidebar","fm/panel-left.svg","Боковая панель (Ctrl+B)",false,true)
                 .on_click(cx.listener(|this,_,_,cx| {this.show_sidebar=true;cx.notify();}))))
@@ -1819,7 +1821,7 @@ impl Explorer {
         // the larger destination row. Keep the rhythm as entries come and go.
         div().id(SharedString::from(format!("section-{key}"))).mx_1().px_2().h(px(ui::STATUS_BUTTON_SIZE)).flex_none().flex().items_center().gap_1()
             .rounded_sm().cursor_pointer().group("section")
-            .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM)).font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(if folded { TEXT_MUTED } else { TEXT })).font_weight(gpui::FontWeight::SEMIBOLD)
             .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
             // Align turns with place icons and labels with place names.
             // The optional + stays in its own, stable command column.
@@ -1992,11 +1994,11 @@ impl Explorer {
             side = side.child(crate::disclosure_motion::reveal("sidebar-body-Недавние".into(), open("Недавние"), height, body.into_any_element()));
         }
         // Full window height like Atlas; its header also drags the window.
-        div().w(px(SIDEBAR_WIDTH)).flex_none().h_full().flex().flex_col().bg(sidebar_bg())
+        div().w(px(SIDEBAR_WIDTH)).flex_none().h_full().flex().flex_col().bg(self.window_material.sidebar_bg())
             .border_r_1().border_color(rgb(BORDER))
             .child(div().h(px(32.)).flex_none().pl_3().pr_2().flex().items_center().gap_2()
                 .when(cfg!(target_os="macos"),|bar|bar.pl(px(80.)))
-                .child(div().flex_1().min_w_0().h_full().flex().items_center().truncate().text_size(px(ui::BODY_TEXT)).text_color(rgb(TEXT_MUTED))
+                .child(div().flex_1().min_w_0().h_full().flex().items_center().truncate().text_size(px(ui::BODY_TEXT)).text_color(rgb(TEXT)).font_weight(gpui::FontWeight::SEMIBOLD)
                     .window_control_area(gpui::WindowControlArea::Drag)
                     .on_mouse_down(MouseButton::Left,|_,window,_| {if cfg!(any(target_os="linux",target_os="macos")) {window.start_window_move();}})
                     .child("Papka"))
@@ -3929,7 +3931,7 @@ impl Explorer {
         // button, hide a filter or scroll the count out of the viewport.
         let mut bar = chrome_control("status-information").flex_1().min_w_0().h_full().flex().items_center()
             .gap(px(layout.gap)).overflow_hidden()
-            .bg(window_chrome_bg())
+            .bg(self.window_material.chrome_bg())
             .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
             // Atlas: a magnifier in the corner; the filter field opens in place.
             .when_some(card_summary, |this, summary| this.child(div().flex().min_w_0().max_w(px(240.)).items_center().gap_2().pl_2()
@@ -4053,7 +4055,7 @@ impl Explorer {
                 .tooltip(move|window,cx| Tooltip::new(tip.clone()).build(window,cx)));
         }
         let mut row = chrome_control("status-bar").w_full().h(px(ui::panels(self.compact_panels).status)).flex_none().px_1().flex().items_center().gap_1()
-            .bg(window_chrome_bg()).border_t_1().border_color(rgb(BORDER)).text_size(px(ui::SECONDARY_TEXT))
+            .bg(self.window_material.chrome_bg()).border_t_1().border_color(rgb(BORDER)).text_size(px(ui::SECONDARY_TEXT))
             .when(filemanager_core::path_utils::TEST_PROFILE, |row| {
                 let explorer = cx.entity();
                 row.child(gpui::canvas(move |bounds,_,cx| {
@@ -5679,8 +5681,8 @@ impl Render for Explorer {
         };
         let mut panels=div().id("workspace-panels").size_full().flex().min_w_0().min_h_0()
             .child(div().id("workspace-body").flex_1().min_w_0().min_h_0().overflow_hidden()
-                .when(glass_active(), |body| body.bg(rgb(SURFACE)).rounded_tl(px(ui::OVERLAY_RADIUS))
-                    .border_t_1().border_l_1().border_color(rgb(BORDER)))
+                .when(self.window_material.glass_active(), |body| body.rounded_tl(px(ui::OVERLAY_RADIUS))
+                    .border_t_1().border_l_1().border_color(gpui::rgba(0)))
                 .child(body));
         if inspector_visible || panel_moving {
             let opacity=if desired>0. {(inspector_width/desired).clamp(0.,1.)}else{1.};
@@ -5721,7 +5723,7 @@ impl Render for Explorer {
         if conflict_key.is_some() && !self.focus_handle.is_focused(window) {
             window.focus(&self.focus_handle,cx);
         }
-        let mut root = div().relative().size_full().flex().flex_col().bg(window_chrome_bg())
+        let mut root = div().relative().size_full().flex().flex_col().bg(self.window_material.chrome_bg())
             .children(self.window_material.soft_mica_layer(window, cx))
             .child(late_frame)
             .text_color(rgb(TEXT)).text_size(px(ui::BODY_TEXT))

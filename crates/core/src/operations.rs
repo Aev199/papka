@@ -1642,6 +1642,41 @@ mod tests {
     }
 
     #[test]
+    fn repeated_mixed_batches_reset_progress_and_preserve_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("данные");
+        fs::create_dir(&src).unwrap();
+        let single = temp.path().join("single");
+        fs::write(&single, b"abc").unwrap();
+        let control = CopyControl::default();
+        let mut queue = OperationQueue::default();
+        let mut total = 3u64;
+        for round in 1..=4 {
+            for i in 0..32 {
+                let bytes = vec![i as u8; round * i];
+                total += bytes.len() as u64;
+                fs::write(src.join(format!("{round}-{i}")), bytes).unwrap();
+            }
+            let out = temp.path().join(format!("out-{round}"));
+            let file = temp.path().join(format!("file-{round}"));
+            queue.submit(Plan::prepare(Action::Copy, &src, Some(&out)).unwrap());
+            queue.submit(Plan::prepare(Action::Copy, &single, Some(&file)).unwrap());
+            let results = queue.run_all_with_control(&control);
+            assert_eq!(results.len(), 2);
+            for (_, result) in results { result.unwrap(); }
+            let progress = control.progress();
+            assert_eq!((progress.batch_bytes, progress.batch_total_bytes), (total, total));
+            assert_eq!(fs::read(file).unwrap(), b"abc");
+            assert_eq!(fs::read(&single).unwrap(), b"abc");
+            for entry in fs::read_dir(&src).unwrap() {
+                let entry = entry.unwrap();
+                assert_eq!(fs::read(out.join(entry.file_name())).unwrap(), fs::read(entry.path()).unwrap());
+            }
+            assert_eq!(fs::read_dir(out).unwrap().count(), round * 32);
+        }
+    }
+
+    #[test]
     fn mixed_file_and_folder_batch_has_one_cumulative_byte_total() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("folder");

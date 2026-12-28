@@ -43,6 +43,29 @@ pub(crate) struct WindowMaterial {
 }
 
 impl WindowMaterial {
+    // Wallpaper belongs to this window. A second window may still be
+    // decoding it, or have failed to read it after a desktop change.
+    pub(crate) fn glass_active(&self) -> bool {
+        theme::native_mica_active() || (theme::window_glass() && self.wallpaper.is_some())
+    }
+
+    pub(crate) fn chrome_bg(&self) -> gpui::Rgba {
+        if self.glass_active() { gpui::rgba(0) } else { theme::rgb(theme::WINDOW) }
+    }
+
+    pub(crate) fn sidebar_bg(&self) -> gpui::Rgba {
+        if !self.glass_active() { return theme::rgb(theme::PANEL); }
+        let alpha = if theme::is_light() { 0x82 } else { 0x6C };
+        gpui::rgba((theme::themed(theme::PANEL) << 8) | alpha)
+    }
+
+    pub(crate) fn tab_rail_bg(&self) -> gpui::Rgba {
+        if !self.glass_active() { return theme::rgb(theme::WINDOW); }
+        // Retain a quiet tint behind inactive captions, including on
+        // high-chroma wallpapers. Active tabs get a solid fill.
+        gpui::rgba((theme::themed(theme::WINDOW) << 8) | 0x58)
+    }
+
     pub(crate) fn sync(&mut self, hwnd: Option<isize>, window: &Window) {
         let state = (theme::native_mica_active(), theme::is_light());
         if self.applied == Some(state) { return; }
@@ -61,7 +84,7 @@ impl WindowMaterial {
     /// Screen-aligned blurred wallpaper + theme tint for Windows 10 soft Mica.
     /// The window itself stays `Opaque` so dragging and resizing remain 60/120+ FPS.
     pub(crate) fn soft_mica_layer(&self, window: &Window, cx: &App) -> Option<Div> {
-        if !theme::soft_mica_active() { return None; }
+        if !theme::window_glass() || theme::native_mica_active() { return None; }
         let wallpaper = self.wallpaper.clone()?;
         let win = window.bounds();
         let display = window.display(cx).map(|d| d.bounds()).unwrap_or(win);
@@ -113,7 +136,6 @@ impl Explorer {
                 this.window_material.wallpaper_loaded = true;
                 if let Some(bytes) = png {
                     this.window_material.wallpaper = Some(Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
-                    theme::set_soft_mica_ready(true);
                     cx.notify();
                 }
             });

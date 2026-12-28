@@ -193,6 +193,20 @@ pub(crate) const PLATE: Duration = crate::motion_policy::ROW_SELECTION;
 /// Time constant of the tab line's glide.
 const LINE_TAU: f32 = 0.045;
 
+// Snap on the last scheduled frame. A subpixel remainder must not
+// change the indicator when an unrelated repaint happens later.
+fn tab_step(from: f32, to: f32, blend: f32) -> f32 {
+    let next = from + (to - from) * blend;
+    if (to - next).abs() < 0.5 { to } else { next }
+}
+
+#[test]
+fn tab_indicator_finishes_on_the_last_scheduled_frame() {
+    assert_eq!(tab_step(9., 10., 0.6), 10.);
+    assert_eq!(tab_step(11., 10., 0.6), 10.);
+    assert_eq!(tab_step(0., 10., 0.25), 2.5);
+}
+
 /// One transition per pane. Only the destination owns controls and focus.
 pub(crate) struct ContentChange {
     tab: u64,
@@ -383,11 +397,15 @@ impl Motion {
         let dt = (now - line.drawn).as_secs_f32().min(0.05);
         // Not drawn for a while (the pane was hidden): no slide from the past.
         let fresh = now - line.drawn < Duration::from_millis(500);
-        let step = |from: f32, to: f32| {
-            if !crate::theme::animations() || !fresh || (to - from).abs() < 0.5 { to } else { from + (to - from) * (1. - (-dt / (LINE_TAU*crate::motion_policy::diagnostic_span(Duration::from_secs(1)).as_secs_f32())).exp()) }
+        let settled = (line.x-target_x).abs() < 0.5 && (line.width-target_width).abs() < 0.5;
+        let blend = if settled || !fresh || !crate::theme::animations() {
+            1.
+        } else {
+            let scale = crate::motion_policy::diagnostic_span(Duration::from_secs(1)).as_secs_f32();
+            1. - (-dt / (LINE_TAU * scale.max(0.001))).exp()
         };
-        line.x = step(line.x, target_x);
-        line.width = step(line.width, target_width);
+        line.x = tab_step(line.x, target_x, blend);
+        line.width = tab_step(line.width, target_width, blend);
         line.target_x = target_x;
         line.target_width = target_width;
         line.drawn = now;

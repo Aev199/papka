@@ -100,39 +100,13 @@ pub fn accent_alpha(alpha: u8) -> gpui::Rgba {
 }
 
 static WINDOW_GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-static SOFT_MICA_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// User preference for subtle Mica glass on the window frame (native Mica Alt on
 /// Windows 11, wallpaper-based soft Mica on Windows 10).
 pub fn window_glass() -> bool { WINDOW_GLASS.load(std::sync::atomic::Ordering::Relaxed) }
 pub fn set_window_glass(on: bool) { WINDOW_GLASS.store(on, std::sync::atomic::Ordering::Relaxed); }
-pub fn set_soft_mica_ready(ready: bool) { SOFT_MICA_READY.store(ready, std::sync::atomic::Ordering::Relaxed); }
 pub fn native_mica_active() -> bool {
     window_glass() && filemanager_core::path_utils::supports_mica_backdrop()
 }
-pub fn soft_mica_active() -> bool {
-    window_glass() && !filemanager_core::path_utils::supports_mica_backdrop()
-        && SOFT_MICA_READY.load(std::sync::atomic::Ordering::Relaxed)
-}
-pub fn glass_active() -> bool {
-    native_mica_active() || soft_mica_active()
-}
-
-/// Root chrome / title bar / tab rail background: transparent when Mica is active
-/// (native on Win11 or wallpaper-based on Win10), opaque `WINDOW` otherwise.
-pub fn window_chrome_bg() -> gpui::Rgba {
-    if glass_active() { gpui::rgba(0x00000000) } else { rgb(WINDOW) }
-}
-
-/// Sidebar background: gently tinted over Mica to preserve text contrast,
-/// fully opaque `PANEL` when glass is off.
-pub fn sidebar_bg() -> gpui::Rgba {
-    if glass_active() {
-        gpui::rgba((themed(PANEL) << 8) | if is_light() { 0x82 } else { 0x6C })
-    } else {
-        rgb(PANEL)
-    }
-}
-
 /// Subtle layered drop shadows for floating overlays (menus, palette, modals, Quick Look).
 /// The workspace file views stay flat; only floating surfaces cast a soft shadow.
 pub fn overlay_shadow(modal: bool) -> Vec<gpui::BoxShadow> {
