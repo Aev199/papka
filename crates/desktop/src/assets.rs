@@ -67,6 +67,8 @@ const ICONS: &[(&str, &[u8])] = &[
     ("fm/list.svg", include_bytes!("../assets/fm/list.svg")),
     ("fm/loader.svg", include_bytes!("../assets/fm/loader.svg")),
     ("fm/monitor.svg", include_bytes!("../assets/fm/monitor.svg")),
+    ("fm/manual-order.svg", include_bytes!("../assets/fm/manual-order.svg")),
+    ("fm/cut.svg", include_bytes!("../assets/fm/cut.svg")),
     ("fm/move.svg", include_bytes!("../assets/fm/move.svg")),
     ("fm/music.svg", include_bytes!("../assets/fm/music.svg")),
     ("fm/panel-left.svg", include_bytes!("../assets/fm/panel-left.svg")),
@@ -116,6 +118,15 @@ mod tests {
             let data = Assets.load(&format!("fm/sidebar-{name}.svg")).unwrap().unwrap();
             let svg = std::str::from_utf8(&data).unwrap();
             assert!(svg.contains("opacity=\".26\"") && svg.contains("viewBox=\"0 0 24 24\""));
+        }
+    }
+
+    #[test]
+    fn file_actions_have_distinct_embedded_glyphs() {
+        let glyphs = ["cut", "move", "manual-order"].map(|name|
+            Assets.load(&format!("fm/{name}.svg")).unwrap().unwrap());
+        for (index, glyph) in glyphs.iter().enumerate() {
+            assert!(!glyph.is_empty() && !glyphs[..index].contains(glyph));
         }
     }
 

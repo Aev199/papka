@@ -110,7 +110,10 @@ pub fn native_mica_active() -> bool {
 /// Subtle layered drop shadows for floating overlays (menus, palette, modals, Quick Look).
 /// The workspace file views stay flat; only floating surfaces cast a soft shadow.
 pub fn overlay_shadow(modal: bool) -> Vec<gpui::BoxShadow> {
-    let light = is_light();
+    overlay_shadow_for(is_light(), modal)
+}
+
+fn overlay_shadow_for(light: bool, modal: bool) -> Vec<gpui::BoxShadow> {
     let shadow = |hex: u32, y: f32, blur: f32, spread: f32| gpui::BoxShadow {
         color: gpui::rgb_to_hsla(gpui::rgba(hex)),
         offset: gpui::point(gpui::px(0.), gpui::px(y)),
@@ -119,11 +122,11 @@ pub fn overlay_shadow(modal: bool) -> Vec<gpui::BoxShadow> {
         inset: false,
     };
     if modal {
-        let (ambient, key) = if light { (0x00000014, 0x00000022) } else { (0x00000050, 0x0000007A) };
-        vec![shadow(ambient, 2., 8., 0.), shadow(key, 12., 32., -2.)]
+        let (ambient, key) = if light { (0x17213A1C, 0x10193430) } else { (0x00000064, 0x00000082) };
+        vec![shadow(ambient, 2., 6., 0.), shadow(key, 14., 32., -4.)]
     } else {
-        let (ambient, key) = if light { (0x00000012, 0x0000001C) } else { (0x00000044, 0x00000068) };
-        vec![shadow(ambient, 1., 4., 0.), shadow(key, 6., 18., -1.)]
+        let (ambient, key) = if light { (0x18243C20, 0x111B3426) } else { (0x00000068, 0x00000074) };
+        vec![shadow(ambient, 1., 3., 0.), shadow(key, 7., 16., -3.)]
     }
 }
 
@@ -141,7 +144,14 @@ fn engineering_glyphs_match_drag_and_listing_extensions() {
 
 #[test]
 fn overlay_shadows_stay_layered_in_both_themes() {
-    for modal in [false, true] {
-        assert_eq!(overlay_shadow(modal).len(), 2);
+    for light in [false, true] {
+        let menu = overlay_shadow_for(light, false);
+        let dialog = overlay_shadow_for(light, true);
+        for layers in [&menu, &dialog] {
+            assert_eq!(layers.len(), 2);
+            assert!(layers[0].blur_radius < layers[1].blur_radius);
+            assert!(layers[0].offset.y < layers[1].offset.y);
+        }
+        assert!(menu[1].blur_radius < dialog[1].blur_radius);
     }
 }

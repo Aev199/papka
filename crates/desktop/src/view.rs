@@ -452,16 +452,27 @@ mod status_tests {
     }
 }
 
-/// Small icon button of the bottom bar, like the corner icons in Atlas.
+// Only the centre line takes the accent. The hit area stays six pixels
+// wide and keeps the resize cursor even when the pointer leaves the line.
+fn resize_mark(vertical: bool, dragging: bool) -> Div {
+    div().absolute().rounded(px(1.)).bg(rgb(ACCENT))
+        .when(vertical, |v| v.top_0().bottom_0().left(px(2.)).w(px(2.)))
+        .when(!vertical, |v| v.left_0().right_0().top(px(2.)).h(px(2.)))
+        .when(!dragging, |v| v.invisible().group_hover("resize-handle", |style| style.visible()))
+}
+
+/// Keep all status icons on the same grid, including the three view modes.
 fn bar_button(id: &'static str, path: &'static str, tip: &'static str, active: bool) -> Stateful<Div> {
     chrome_control(id).relative().overflow_hidden().flex_none().size(px(ui::STATUS_BUTTON_SIZE)).rounded_sm().flex().items_center().justify_center()
         .cursor_pointer()
-        .when(active, |this| this.bg(rgb(ACCENT_SOFT)))
         .on_hover(|_,window,_|window.refresh())
         .active(|style|style.opacity(0.75))
-        .child(div().absolute().inset_0().child(crate::button_motion::background(id.into(),if active {Some(themed(ACCENT_SOFT))}else{None},themed(HOVER))))
+        .child(div().absolute().inset_0().child(crate::button_motion::background(id.into(),
+            active.then(|| themed(ACCENT_SOFT)), if active { status_hover(themed(ACCENT_SOFT), themed(ACCENT)) } else { themed(HOVER) })))
+        .when(active, |button| button.child(div().absolute().bottom_0().left(px(7.)).right(px(7.))
+            .h(px(2.)).rounded(px(1.)).bg(rgb(ACCENT))))
         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-        .child(svg().relative().path(path).size(px(ui::SMALL_ICON_SIZE)).text_color(rgb(if active { ACCENT } else { TEXT_MUTED })))
+        .child(svg().relative().path(path).size(px(ui::ICON_SIZE)).text_color(rgb(if active { ACCENT } else { TEXT_MUTED })))
 }
 
 /// «Версия 1.6», or «Исходный» for the file without a suffix.
@@ -949,12 +960,14 @@ impl Explorer {
         if !moving && self.motion.layout.closing.is_none() {
             for d in crate::layout_motion::geometry(node).1 {
                 let horizontal=d.axis==Axis::Horizontal;let r=d.rect;
+                let dragging = matches!(&self.motion.layout.drag,
+                    Some(crate::layout_motion::Drag::Split { path, .. }) if path == &d.path);
                 let handle=div().id(SharedString::from(format!("pane-divider-{:?}",d.path))).absolute()
                     .when(horizontal,|v|v.left(gpui::relative(r.x+r.w*d.ratio)).top(gpui::relative(r.y))
                         .ml(px(-3.)).w(px(6.)).h(gpui::relative(r.h)).cursor_col_resize())
                     .when(!horizontal,|v|v.top(gpui::relative(r.y+r.h*d.ratio)).left(gpui::relative(r.x))
                         .mt(px(-3.)).h(px(6.)).w(gpui::relative(r.w)).cursor_row_resize())
-                    .hover(|v|v.bg(rgb(BORDER_STRONG)))
+                    .group("resize-handle").child(resize_mark(horizontal, dragging))
                     .on_mouse_down(MouseButton::Left,cx.listener(move|this,event:&MouseDownEvent,_,cx|{
                         cx.stop_propagation();if this.interface_modal(){return;}
                         if event.click_count == 2 {
@@ -3978,7 +3991,7 @@ impl Explorer {
                     .cursor_pointer().hover(|style| style.bg(rgb(HOVER)))
                     .when(active || open, |button| button.bg(rgb(ACCENT_SOFT)))
                     .when(!open, |button| button.tooltip(|window, cx| Tooltip::new("Показать только файлы одного типа: чертежи, PDF, документы…").build(window, cx)))
-                    .child(svg().path("fm/filter.svg").size(px(14.)).text_color(rgb(if active { ACCENT } else { TEXT_MUTED })))
+                    .child(svg().path("fm/filter.svg").size(px(ui::ICON_SIZE)).text_color(rgb(if active || open { ACCENT } else { TEXT_MUTED })))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     this.open_menu(gpui::point(event.position.x, event.position.y - px(8.)), MenuTarget::Kinds, cx);
@@ -4003,7 +4016,9 @@ impl Explorer {
                         .cursor_pointer().hover(|style| style.bg(rgb(PRESSED)))
                         .child(small_icon("fm/x.svg", TEXT_MUTED))
                         .on_click(cx.listener(|this, _, _, cx| this.set_label_filter(None, cx))))))
-            .when_some(counts, |this,(short,full)| this.child(chrome_control("status-count").flex_none().child(short)
+            .when_some(counts, |this,(short,full)| this.child(chrome_control("status-count").flex_none()
+                .when(multi, |count| count.text_color(rgb(TEXT)).font_weight(gpui::FontWeight::MEDIUM))
+                .child(short)
                 .tooltip(move |window,cx| Tooltip::new(full.clone()).build(window,cx))))
             // Keep the same gutter when the detail lane clears, but don't
             // paint a dangling rule after a count on its own.
@@ -4125,14 +4140,16 @@ impl Explorer {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_hidden_files(cx);
                 })))
-            .child(div().flex_none().mx_1().w(px(1.)).h(px(12.)).bg(rgb(BORDER)))
-            .child(bar_button("bar-list", "fm/list.svg", "Список (Ctrl+1)", !self.miller(self.active_side()) && !self.thumbs_view(self.active_side()))
-                .on_click(cx.listener(|this, _, _, cx| this.set_view(false, false, cx))))
-            .child(bar_button("bar-columns", "fm/columns.svg", "Колонки (Ctrl+2)", self.miller(self.active_side()))
-                .on_click(cx.listener(|this, _, _, cx| this.set_view(true, false, cx))))
-            .child(bar_button("bar-thumbs", "fm/grid.svg", "Миниатюры (Ctrl+3)", self.thumbs_view(self.active_side()))
-                .on_click(cx.listener(|this, _, _, cx| this.set_view(false, true, cx))))
-            .child(bar_button("bar-manual-order", "fm/move.svg", manual_hint.unwrap_or("Ручной порядок файлов (версии отдельно)"), self.manual_orders.enabled(&self.pane_path(self.active_side())))
+            .child(div().flex_none().mx_1().w(px(1.)).h(px(14.)).bg(rgb(BORDER_STRONG)))
+            .child(div().flex_none().flex().items_center().gap_0p5().rounded(px(ui::CONTROL_RADIUS))
+                .bg(gpui::rgba((themed(TEXT) << 8) | if is_light() { 0x0B } else { 0x10 }))
+                .child(bar_button("bar-list", "fm/list.svg", "Список (Ctrl+1)", !self.miller(self.active_side()) && !self.thumbs_view(self.active_side()))
+                    .on_click(cx.listener(|this, _, _, cx| this.set_view(false, false, cx))))
+                .child(bar_button("bar-columns", "fm/columns.svg", "Колонки (Ctrl+2)", self.miller(self.active_side()))
+                    .on_click(cx.listener(|this, _, _, cx| this.set_view(true, false, cx))))
+                .child(bar_button("bar-thumbs", "fm/grid.svg", "Миниатюры (Ctrl+3)", self.thumbs_view(self.active_side()))
+                    .on_click(cx.listener(|this, _, _, cx| this.set_view(false, true, cx)))))
+            .child(bar_button("bar-manual-order", "fm/manual-order.svg", manual_hint.unwrap_or("Ручной порядок файлов (версии отдельно)"), self.manual_orders.enabled(&self.pane_path(self.active_side())))
                 .on_click(cx.listener(|this, _, _, cx| {
                     let side=this.active_side();let enabled=!this.manual_orders.enabled(&this.pane_path(side));
                     this.set_manual_order(side, enabled, cx);
@@ -5004,7 +5021,7 @@ impl Explorer {
                             this.context_menu = None;
                             this.clipboard_put(false, cx);
                         })))
-                    .when(accepts("Вырезать"), |l| l.child(Self::menu_item("m-cut", "fm/move.svg", "Вырезать", "Ctrl+X", false, true)
+                    .when(accepts("Вырезать"), |l| l.child(Self::menu_item("m-cut", "fm/cut.svg", "Вырезать", "Ctrl+X", false, true)
                         .menu_action(menu, "m-cut", true, None, cx, |this, _, _, cx| {
                             this.context_menu = None;
                             this.clipboard_put(true, cx);
@@ -5690,7 +5707,7 @@ impl Render for Explorer {
             panels=panels.child(chrome_control("inspector-shell").relative().w(px(inspector_width)).flex_none().h_full().overflow_hidden()
                 .child(div().w(px(desired)).h_full().opacity(opacity).child(inspector))
                 .when(inspector_visible,|shell|shell.child(div().id("inspector-resize").absolute().left_0().top_0().bottom_0().w(px(6.)).cursor_col_resize()
-                    .hover(|v|v.bg(rgb(BORDER_STRONG)))
+                    .group("resize-handle").child(resize_mark(true, matches!(&self.motion.layout.drag, Some(crate::layout_motion::Drag::Inspector { .. }))))
                     .on_mouse_down(MouseButton::Left,cx.listener(move|this,event:&MouseDownEvent,_,cx|{
                         cx.stop_propagation();if this.interface_modal() || !this.inspector_visible(){return;}
                         this.motion.layout.drag=Some(crate::layout_motion::Drag::Inspector{start:event.position.x/px(1.),width:desired});

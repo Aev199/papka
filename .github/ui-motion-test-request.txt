@@ -12,3 +12,4 @@ Post-117 checkpoint, steps 89-103 (3afa734): isolated Papka-Test.exe. Verify ren
 
 Verify extension editor, filtered clipboard targets and End reset with built-in and custom types.
 Post-147: check tab rail material, focus, idle frames and both themes.
+Post-147: verify grouped view controls, selection counts, pane edges and stacked menus.

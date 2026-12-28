@@ -104,6 +104,11 @@ pub fn resolve_with(light: bool, scheme: usize, color: u32) -> u32 {
     }
 }
 
+/// Active buttons retain their accent when hovered.
+pub fn status_hover(background: u32, accent: u32) -> u32 {
+    mix(background, accent, 0.06)
+}
+
 /// Resolved colours shared by the current tab, its address and its frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PaneChrome {
@@ -205,6 +210,19 @@ mod tests {
             assert!(contrast(resolve(light,DANGER),resolve(light,SURFACE)) >= 4.5);
         }
     }
+    #[test]
+    fn active_view_icons_remain_legible_on_hover() {
+        for light in [false, true] {
+            for scheme in 0..ACCENT_SCHEMES.len() {
+                let accent = resolve_with(light, scheme, ACCENT);
+                let base = resolve_with(light, scheme, ACCENT_SOFT);
+                let hover = status_hover(base, accent);
+                assert_ne!(hover, base);
+                assert!(contrast(accent, hover) >= 3.);
+            }
+        }
+    }
+
     #[test]
     fn the_current_menu_command_has_a_visible_focus_rail() {
         for light in [false,true] {
