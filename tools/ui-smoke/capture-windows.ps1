@@ -239,6 +239,9 @@ with sqlite3.connect(db, uri=True) as conn:
             Send-Key '{ENTER}'
         }
         function Measure-Glass([string]$style, [string]$mode) {
+            # Applying the first DWM transition can outlive Send-Key's
+            # delay. Do not capture the translucent closing settings sheet.
+            Start-Sleep -Seconds 2
             $backdrop = 0
             $hr = [PapkaWindow]::DwmGetWindowAttribute($window,38,[ref]$backdrop,4)
             Write-Host "Glass $style $mode DWM hr=$hr backdrop=$backdrop"
@@ -279,6 +282,7 @@ with sqlite3.connect(db, uri=True) as conn:
                 Write-Host "Glass cycles=$i private=$($app.PrivateMemorySize64) handles=$($app.HandleCount)"
             }
         }
+        Start-Sleep -Seconds 2
         Save-Window 'glass-light-restored'
         $app.Kill()
         $app.WaitForExit()
