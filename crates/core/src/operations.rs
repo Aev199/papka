@@ -1164,13 +1164,18 @@ impl DropZone {
         let mut counts = std::collections::HashMap::new();
         let mut rounds = Vec::<Vec<&PathBuf>>::new();
         for source in &sources {
-            let key = crate::path_utils::path_key(&target.join(source.file_name().unwrap_or_default()));
+            let key = crate::path_utils::path_key(Path::new(source.file_name().unwrap_or_default()));
             let index = counts.entry(key).or_insert(0usize);
             if *index == rounds.len() { rounds.push(Vec::new()); }
             rounds[*index].push(source);
             *index += 1;
         }
         let multiple = rounds.len() > 1;
+        // Plan::prepare resolves the parent before publishing. Use that same
+        // spelling for subsequent lookups, including local Windows 8.3 aliases.
+        // canonical() deliberately keeps DFS and mapped drive names intact.
+        let resolved = if multiple { crate::path_utils::canonical(target).ok() } else { None };
+        let target = resolved.as_deref().unwrap_or(target);
         let mut pending_roots = sources.len();
         if multiple {
             control.begin_batch(pending_roots);
@@ -1200,7 +1205,7 @@ impl DropZone {
                 }
                 skipped += root_skipped;
                 if root_skipped > 0 { retained.insert(source.clone()); }
-                let key = crate::path_utils::path_key(&target.join(source.file_name().unwrap_or_default()));
+                let key = crate::path_utils::path_key(Path::new(source.file_name().unwrap_or_default()));
                 let repeated = counts.get(&key).copied().unwrap_or(0) > 1;
                 for plan in plans {
                     queue.submit(plan);
@@ -1769,7 +1774,8 @@ mod tests {
             assert_eq!(steps.len(), 1);
             let FailedStep::Item { source, parent, folder: false } = steps.into_values().next().unwrap()
                 else { panic!("expected just the failed file") };
-            assert!(crate::path_utils::same_path(&parent, &out));
+            assert_eq!(parent, crate::path_utils::canonical(&out).unwrap());
+            assert_eq!(source, crate::path_utils::canonical(&nested.join("B")).unwrap());
             let (mut retry, missing) = DropZone::prepare_retry(vec![source], || false).unwrap();
             assert!(missing.is_empty());
             let reviewed = retry.conflict_details(&parent, usize::MAX);
@@ -1841,12 +1847,12 @@ mod tests {
                     let control = CopyControl::default();
                     let (results, skipped) = zone.transfer_new_only_audited(
                         action, &target, &control, &journal, &reviewed);
+                    assert!(results.iter().all(|(_, result)| result.is_ok()), "{results:?}");
+                    assert_eq!(skipped, 1, "{results:?}");
                     if action == Action::Copy {
                         assert_eq!(control.progress().batch_total_bytes, 7);
-                        assert_eq!(control.progress().batch_bytes, 7);
+                        assert_eq!(control.progress().batch_bytes, 7, "{results:?}");
                     }
-                    assert!(results.iter().all(|(_, result)| result.is_ok()), "{results:?}");
-                    assert_eq!(skipped, 1);
                     let out = target.join("folder");
                     for label in ["a", "b"] {
                         for relative in [format!("{label}.txt"), format!("nested/{label}.txt"), format!("nested/deep/{label}.txt")] {
