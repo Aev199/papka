@@ -9,6 +9,8 @@ mod view;
 mod overlays;
 mod inspector_view;
 mod context_menu_view;
+mod sidebar_view;
+mod status_bar_view;
 mod bulk_rename;
 mod inspector;
 mod interface;
