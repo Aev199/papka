@@ -201,7 +201,7 @@ pub(super) async fn check_replacement(cx: &mut gpui::AsyncApp, handle: gpui::Any
     let audit = OperationJournal::open(&db).unwrap();
     std::fs::rename(&db,root.join("guard-saved.sqlite")).unwrap();
     std::fs::create_dir(&db).unwrap();
-    cx.update_window(handle,|_,win,cx| {
+    cx.update_window(handle,|_,_win,cx| {
         entity.update(cx,|ui,cx| {
             ui.transfers = Default::default();
             ui.transfers.parallel=Some(Arc::new(audit));
@@ -340,6 +340,15 @@ pub(super) async fn check_sync(cx: &mut gpui::AsyncApp, handle: gpui::AnyWindowH
                     }
                 }
             } else { click(key,win,cx); }
+        }).unwrap();
+        for _ in 0..400 {
+            if cx.update(|cx| {
+                let ui = entity.read(cx);
+                ui.comparison.is_none() && !ui.transfers.queue.is_empty()
+            }) { break; }
+            cx.background_executor().timer(Duration::from_millis(20)).await;
+        }
+        cx.update_window(handle,|_,_,cx| {
             let ui = entity.read(cx);
             assert_eq!(ui.transfers.queue.len(),1);
             assert_eq!(&ui.transfers.queue[0].target,to);
