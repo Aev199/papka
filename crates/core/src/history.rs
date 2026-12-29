@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 // committed observations supersede older samples waiting in other batches.
 type ReadGate = Mutex<(u64, Arc<AtomicU64>)>;
 
-pub struct Journal { database: PathBuf, recording: Arc<Mutex<bool>>,
+pub struct Journal { recovered_from: Option<PathBuf>, database: PathBuf, recording: Arc<Mutex<bool>>,
     reads: Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<ReadGate>>>,
 }
 
@@ -133,8 +133,8 @@ impl Journal {
     pub fn open_with_recording(database: impl AsRef<Path>, recording: Arc<Mutex<bool>>) -> io::Result<Self> {
         let database = database.as_ref().to_path_buf();
         if let Some(parent) = database.parent() { fs::create_dir_all(parent)?; }
-        let journal = Self { database, recording, reads: Default::default() };
-        crate::sqlite_util::open_recoverable(&journal.database, || {
+        let mut journal = Self { database, recording, reads: Default::default(), recovered_from: None };
+        let (_, saved) = crate::sqlite_util::open_with_notice(&journal.database, || {
             let conn = Connection::open(&journal.database)?;
             conn.busy_timeout(std::time::Duration::from_secs(5))?;
             crate::sqlite_util::enable_wal(&conn)?;
@@ -152,8 +152,11 @@ impl Journal {
                 CREATE INDEX IF NOT EXISTS events_lookup ON events(path, id DESC);
             ")
         })?;
+        journal.recovered_from = saved;
         Ok(journal)
     }
+
+    pub fn recovered_from(&self) -> Option<&Path> { self.recovered_from.as_deref() }
 
     pub fn default_path() -> PathBuf {
         crate::path_utils::app_data_dir().join("native-history.sqlite3")

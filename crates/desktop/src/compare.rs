@@ -25,6 +25,7 @@ pub(crate) struct Comparison {
     pub(crate) request_id: u64,
     pub(crate) scroll: gpui::UniformListScrollHandle,
     pub(crate) cancelled: std::sync::Arc<AtomicBool>,
+    pub(crate) preparing: bool,
     pub(crate) recycle_left: bool,
     pub(crate) recycle_right: bool,
     pub(crate) approval: Option<PermanentSync>,
@@ -41,7 +42,7 @@ impl Comparison {
             scroll: Default::default(),
             cancelled: std::sync::Arc::new(AtomicBool::new(false)),
             left, right, rows: None, approval: None,
-            recycle_left: false, recycle_right: false,
+            preparing: false, recycle_left: false, recycle_right: false,
         }
     }
     fn permanent_replacements(&self, to_right: bool) -> usize {
@@ -171,37 +172,58 @@ impl Explorer {
     /// Copies the differences one way: one transfer per target folder, new
     /// items and replacements separately, run one after another.
     fn sync_comparison(&mut self, to_right: bool, cx: &mut Context<Self>) {
-        let Some(comparison) = self.comparison.take() else { return };
-        let Some(Ok(rows)) = &comparison.rows else { return };
-        let (from, to) = if to_right { (&comparison.left, &comparison.right) } else { (&comparison.right, &comparison.left) };
-        let mut groups: BTreeMap<(PathBuf, bool), (DropZone, Vec<Conflict>)> = BTreeMap::new();
-        let mut skipped = 0;
-        for row in rows.iter().filter(|row| moves(row, to_right)) {
-            let replace = matches!(row.difference, Difference::LeftNewer | Difference::RightNewer);
-            let target = to.join(row.relative.parent().unwrap_or(std::path::Path::new("")));
-            let (zone, reviewed) = groups.entry((target, replace)).or_default();
-            let sides = if replace {
-                let (Some(left), Some(right)) = (&row.left, &row.right) else { skipped += 1; continue };
-                Some(if to_right { (left, right) } else { (right, left) })
-            } else { None };
-            let index = zone.items().len();
-            if zone.add(&from.join(&row.relative)).is_err() { skipped += 1; continue; }
-            // Use the original comparison, not freshly read metadata. The job
-            // can wait in the queue while either version changes on a share.
-            if let (Some((incoming, existing)), Some(source)) = (sides, zone.items().get(index)) {
-                reviewed.push(Conflict {
-                    source: source.clone(),
-                    source_origin: None, existing_origin: None,
-                    source_identity: incoming.identity, existing_identity: existing.identity,
-                    source_size: Some(incoming.size), source_modified: incoming.modified,
-                    existing_size: Some(existing.size), existing_modified: existing.modified,
-                });
+        let Some(comparison) = self.comparison.as_mut() else { return };
+        let Some(Ok(rows)) = comparison.rows.take() else { return };
+        comparison.preparing = true;
+        let request = comparison.request_id;
+        let cancelled = comparison.cancelled.clone();
+        let (left_root, right_root) = (comparison.left.clone(), comparison.right.clone());
+        let task = cx.background_spawn(async move {
+            let (from, to) = if to_right { (&left_root, &right_root) } else { (&right_root, &left_root) };
+            let mut groups: BTreeMap<(PathBuf, bool), (DropZone, Vec<Conflict>, std::collections::HashSet<PathBuf>)> = BTreeMap::new();
+            let mut skipped = 0;
+            for row in rows.iter() {
+                if cancelled.load(Ordering::Relaxed) { return None; }
+                if !moves(row, to_right) { continue; }
+                let replace = matches!(row.difference, Difference::LeftNewer | Difference::RightNewer);
+                let target = to.join(row.relative.parent().unwrap_or(std::path::Path::new("")));
+                let (zone, reviewed, seen) = groups.entry((target, replace)).or_default();
+                let sides = if replace {
+                    let (Some(left), Some(right)) = (&row.left, &row.right) else { skipped += 1; continue };
+                    Some(if to_right { (left, right) } else { (right, left) })
+                } else { None };
+                let index = zone.items().len();
+                if zone.add_to_batch(&from.join(&row.relative), seen).is_err() { skipped += 1; continue; }
+                // Use the original comparison, not freshly read metadata. The job
+                // can wait in the queue while either version changes on a share.
+                if let (Some((incoming, existing)), Some(source)) = (sides, zone.items().get(index)) {
+                    reviewed.push(Conflict {
+                        source: source.clone(),
+                        source_origin: None, existing_origin: None,
+                        source_identity: incoming.identity, existing_identity: existing.identity,
+                        source_size: Some(incoming.size), source_modified: incoming.modified,
+                        existing_size: Some(existing.size), existing_modified: existing.modified,
+                    });
+                }
             }
-        }
-        self.transfers.queue.extend(groups.into_iter().filter(|(_, (zone, _))| !zone.items().is_empty())
-            .map(|((target, _), (zone, reviewed))| Transfer { cut: None, zone, target, copy: true, keep_both: false, new_only: false, reviewed, restore_failed: false, import:None }));
-        if skipped > 0 { self.status = format!("Пропущено недоступных: {skipped}"); }
-        self.start_queued(cx);
+            let transfers = groups.into_iter().filter(|(_, (zone, _, _))| !zone.items().is_empty())
+                .map(|((target, _), (zone, reviewed, _))| Transfer { cut: None, zone, target, copy: true,
+                    keep_both: false, new_only: false, reviewed, restore_failed: false, import:None })
+                .collect::<Vec<_>>();
+            Some((transfers, skipped))
+        });
+        cx.spawn(async move |weak, cx| {
+            let Some((transfers, skipped)) = task.await else { return };
+            let _ = weak.update(cx, |this, cx| {
+                if !this.comparison.as_ref().is_some_and(|c| c.preparing && c.accepts(request)) { return; }
+                this.comparison = None;
+                this.transfers.queue.extend(transfers);
+                if skipped > 0 { this.status = format!("Пропущено недоступных: {skipped}"); }
+                this.start_queued(cx);
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
     }
 }
 

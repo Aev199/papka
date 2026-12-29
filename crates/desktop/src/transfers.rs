@@ -28,6 +28,7 @@ pub(crate) struct ConflictSummary {
     pub folders: usize,
     pub files: usize,
     pub incompatible: usize,
+    pub overlaps: Option<usize>,
     pub newer_at_destination: usize,
 }
 
@@ -50,6 +51,16 @@ impl ConflictSummary {
     }
 
     pub fn hint(self, recycle: bool) -> String {
+        let hint = self.destination_hint(recycle);
+        if self.folders == 0 { return hint; }
+        match self.overlaps {
+            Some(0) => hint,
+            Some(n) => format!("{hint} Совпадений между источниками: {n}. При объединении без замены приоритет у первого источника."),
+            None => format!("{hint} Проверка совпадений между источниками не завершена."),
+        }
+    }
+
+    fn destination_hint(self, recycle: bool) -> String {
         if self.incompatible > 0 {
             return format!("Файл и папка с одним именем — {}. Сохраните оба или пропустите совпадения.", self.incompatible);
         }
@@ -73,12 +84,12 @@ impl ConflictSummary {
 pub(crate) struct Review {
     pub conflicts: Vec<Conflict>,
     lines: Arc<Vec<(bool, PathBuf, String)>>,
-    summary: ConflictSummary,
+    pub(crate) summary: ConflictSummary,
 }
 
 impl Review {
     pub fn prepare(conflicts: Vec<Conflict>, cancelled: impl Fn() -> bool) -> Option<Self> {
-        let mut summary = ConflictSummary::default();
+        let mut summary = ConflictSummary { overlaps: Some(0), ..Default::default() };
         let mut lines = Vec::with_capacity(conflicts.len());
         for c in &conflicts {
             if cancelled() { return None; }

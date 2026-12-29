@@ -1101,7 +1101,7 @@ impl Explorer {
         use filemanager_core::folder_compare::Difference::*;
         let (to_right, to_left) = (comparison.count(true), comparison.count(false));
         let body: AnyElement = match &comparison.rows {
-            None => div().p_4().text_color(rgb(TEXT_DIM)).child("Сравниваем…").into_any_element(),
+            None => div().p_4().text_color(rgb(TEXT_DIM)).child(if comparison.preparing { "Готовим копирование… Esc — отменить" } else { "Сравниваем…" }).into_any_element(),
             Some(Err(error)) => div().p_4().text_color(rgb(DANGER)).child(format!("Сравнить не удалось: {error}")).into_any_element(),
             Some(Ok(rows)) if rows.is_empty() => div().p_4().text_color(rgb(SUCCESS)).child("Папки совпадают: имена, размеры и даты одинаковы.").into_any_element(),
             Some(Ok(rows)) => {
@@ -3075,7 +3075,7 @@ impl Explorer {
         if let Some(pose)=&morph {
             row=row.child(shared_visual(entry,cut,pose,text,tint,self.motion.spatial.get(&side).cloned()));
         } else {
-        row=row.child(div().size(px(16.)).flex_none().when(cut, |frame| frame.opacity(CUT_OPACITY)).child(match self.system_icon(&path).filter(|_| !is_dir) {
+        row=row.child(div().size(px(16.)).flex_none().when(cut, |frame| frame.opacity(CUT_OPACITY)).child(match if is_dir { None } else { self.row_icon(&path, cx) } {
                 // The program's own icon, as in Explorer.
                 Some(image) => img(image).size(px(16.)).flex_none().when(entry.hidden && !selected && !cut, |image| image.opacity(0.55)).into_any_element(),
                 None if is_dir && self.favorite_stars => {
@@ -3858,6 +3858,13 @@ impl Explorer {
                     .child(*label)
                     .on_click(cx.listener(move |this, _, _, cx| this.set_feed_period(index, cx)))
             })));
+        if let Some(saved) = self.journal.as_ref().and_then(|j| j.recovered_from()) {
+            let folder = saved.parent().map(Path::to_owned);
+            section = section.child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER))
+                .child(format!("Создана новая история. Старые комментарии могут остаться в повреждённой базе: {}", saved.display()))
+                .when_some(folder, |d, path| d.child(text_button("history-recovery-folder", "Открыть папку", ButtonKind::Ghost)
+                    .on_click(move |_, _, _| { let _ = open::that_detached(&path); }))));
+        }
         if let Some(reason) = &self.live_watch_error {
             section = section.child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER)).child(reason.clone()));
         }
@@ -5497,7 +5504,7 @@ impl Explorer {
                 .when(state.focus == Some(choice), |btn| btn.border_2()
                     .border_color(focus_ring(choice == crate::ConflictChoice::KeepBoth)))
         };
-        let warning = summary.incompatible > 0 || summary.newer_at_destination > 0 || (!recycle && summary.files > 0);
+        let warning = summary.overlaps != Some(0) || summary.incompatible > 0 || summary.newer_at_destination > 0 || (!recycle && summary.files > 0);
         let list = uniform_list(("conflict-lines", id as usize), state.total, move |range,_,_| {
             range.map(|index| {
                 let (folder,path,note) = &lines[index];

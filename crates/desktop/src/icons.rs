@@ -23,8 +23,7 @@ pub(crate) struct Icons {
     clock: u64,
     queue: VecDeque<(String, PathBuf)>,
     running: Option<Arc<()>>,
-    /// Listing each folder was scanned in; a new listing is scanned again.
-    scanned: HashMap<PathBuf, usize>,
+    requested: std::cell::RefCell<HashMap<String, PathBuf>>,
     /// 32 px icons for high-DPI screens.
     large: bool,
     generic: Option<(bool, Option<Vec<u8>>)>,
@@ -32,7 +31,7 @@ pub(crate) struct Icons {
 
 impl Icons {
     pub(crate) fn new(enabled: bool) -> Icons {
-        Icons { enabled, map: HashMap::new(), clock: 0, queue: VecDeque::new(), running: None, scanned: HashMap::new(), large: false, generic: None }
+        Icons { enabled, map: HashMap::new(), clock: 0, queue: VecDeque::new(), running: None, requested: Default::default(), large: false, generic: None }
     }
 
     fn tick(&mut self) -> u64 {
@@ -49,7 +48,21 @@ impl Icons {
         let evicted: std::collections::HashSet<String> = by_age.into_iter().take(drop_n).map(|(_, k)| k).collect();
         self.map.retain(|k, _| !evicted.contains(k));
         self.queue.retain(|(k, _)| !evicted.contains(k));
-        self.scanned.clear();
+    }
+
+    fn enqueue_requested(&mut self) {
+        for (key, path) in std::mem::take(self.requested.get_mut()) {
+            if self.map.contains_key(&key) { continue; }
+            self.evict_oldest();
+            let stamp = self.tick();
+            self.map.insert(key.clone(), (None, stamp));
+            self.queue.push_back((key, path));
+        }
+    }
+
+    fn publish(&mut self, key: &str, image: Option<Arc<Image>>) {
+        let stamp = self.tick();
+        if let Some(slot) = self.map.get_mut(key) { *slot = (image, stamp); }
     }
 
     fn update_density(&mut self, scale: f32) {
@@ -57,7 +70,7 @@ impl Icons {
         if self.large == large { return; }
         self.large = large;
         self.map.clear();
-        self.scanned.clear();
+        self.requested.get_mut().clear();
         self.queue.clear();
         self.generic = None;
     }
@@ -80,36 +93,35 @@ impl Explorer {
         self.icons.map.get(&file_icon::icon_key(path)).and_then(|(img, _)| img.clone())
     }
 
-    /// Queues icons for the files of the folders on screen.
-    pub(crate) fn request_icons(&mut self, scale: f32, cx: &mut Context<Self>) {
-        if !cfg!(windows) || !self.icons.enabled { return; }
-        self.icons.update_density(scale);
-        self.icons.scanned.retain(|folder, _| self.dirs.cache.contains_key(folder));
-        for folder in self.visible_directories() {
-            let Some(listing) = self.dirs.cache.get(&folder) else { continue };
-            let id = Arc::as_ptr(listing) as usize;
-            if self.icons.scanned.get(&folder) == Some(&id) { continue; }
-            self.icons.scanned.insert(folder, id);
-            for entry in listing.entries.iter().filter(|entry| !entry.is_directory) {
-                let key = file_icon::icon_key(&entry.path);
-                let stamp = self.icons.tick();
-                if let Some(slot) = self.icons.map.get_mut(&key) {
-                    slot.1 = stamp;
-                } else {
-                    self.icons.evict_oldest();
-                    self.icons.map.insert(key.clone(), (None, stamp));
-                    self.icons.queue.push_back((key, entry.path.clone()));
-                }
-            }
+    // Only request rows actually materialized by the virtual list. Collect a
+    // frame's misses before starting the worker, without mutating Explorer in paint.
+    pub(crate) fn row_icon(&self, path: &Path, cx: &mut Context<Self>) -> Option<Arc<Image>> {
+        if !cfg!(windows) || !self.icons.enabled { return None; }
+        let key = file_icon::icon_key(path);
+        if let Some((image, _)) = self.icons.map.get(&key) { return image.clone(); }
+        let mut pending = self.icons.requested.borrow_mut();
+        let first = pending.is_empty();
+        pending.entry(key).or_insert_with(|| path.to_owned());
+        if first {
+            cx.spawn(async move |weak, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.icons.enqueue_requested();
+                    this.run_icon_queue(cx);
+                });
+            }).detach();
         }
-        self.run_icon_queue(cx);
+        None
+    }
+
+    pub(crate) fn request_icons(&mut self, scale: f32, _cx: &mut Context<Self>) {
+        self.icons.update_density(scale);
     }
 
     fn run_icon_queue(&mut self, cx: &mut Context<Self>) {
         if self.icons.running.is_some() || self.icons.queue.is_empty() { return; }
         let ticket = Arc::new(());
         self.icons.running = Some(ticket.clone());
-        let batch: Vec<(String, PathBuf)> = self.icons.queue.drain(..).collect();
+        let batch: Vec<(String, PathBuf)> = self.icons.queue.drain(..self.icons.queue.len().min(64)).collect();
         let large = self.icons.large;
         let cached = self.icons.generic.as_ref().filter(|(size, _)| *size == large)
             .map(|(_, png)| png.clone());
@@ -133,8 +145,7 @@ impl Explorer {
                     this.icons.generic = Some((large, generic));
                     for (key, png) in fetched {
                         let image = png.map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png)));
-                        let stamp = this.icons.tick();
-                        this.icons.map.insert(key, (image, stamp));
+                        this.icons.publish(&key, image);
                     }
                 }
                 cx.notify();
@@ -160,16 +171,30 @@ mod tests {
             let stamp = icons.tick();
             icons.map.insert("dwg".into(), (None, stamp));
             icons.queue.push_back(("dwg".into(), "plan.dwg".into()));
-            icons.scanned.insert("plans".into(), 1);
+            icons.requested.get_mut().insert("dwg".into(), "plans".into());
             icons.generic = Some((icons.large, None));
             let changed = (scale >= 1.5) != icons.large;
             icons.update_density(scale);
             assert_eq!(icons.large, scale >= 1.5);
             assert_eq!(icons.map.is_empty(), changed);
             assert_eq!(icons.queue.is_empty(), changed);
-            assert_eq!(icons.scanned.is_empty(), changed);
+            assert_eq!(icons.requested.borrow().is_empty(), changed);
             assert_eq!(icons.generic.is_none(), changed);
         }
+    }
+
+    #[test]
+    fn evicted_worker_results_do_not_repopulate_the_cache() {
+        let mut icons = Icons::new(true);
+        for i in 0..6000 {
+            let key = format!("{i}.lnk");
+            icons.requested.get_mut().insert(key.clone(), key.into());
+            icons.enqueue_requested();
+        }
+        for i in 0..6000 { icons.publish(&format!("{i}.lnk"), None); }
+        assert!(icons.map.len() <= CACHE_CAP);
+        assert!(!icons.map.contains_key("0.lnk"));
+        assert!(icons.map.contains_key("5999.lnk"));
     }
 
     #[test]

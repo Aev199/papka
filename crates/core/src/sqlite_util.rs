@@ -38,22 +38,23 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 
 /// Moves a corrupt database file (and its WAL/SHM sidecars if present) aside
 /// under a `.corrupt-<ms>` suffix instead of deleting user data.
-pub(crate) fn quarantine_corrupt(path: &Path) -> io::Result<()> {
+pub(crate) fn quarantine_corrupt(path: &Path) -> io::Result<PathBuf> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let suffix = format!(".corrupt-{stamp}");
-    if path.exists() {
-        fs::rename(path, sidecar(path, &suffix))?;
-    }
+    let saved = sidecar(path, &suffix);
+    // Keep the corrupt main file in place until every sidecar is safe.
+    // A failed rename must never attach an old WAL to a fresh database.
     for extra in ["-wal", "-shm", "-journal"] {
         let src = sidecar(path, extra);
-        if src.exists() {
-            let _ = fs::rename(&src, sidecar(&src, &suffix));
+        if src.try_exists()? {
+            fs::rename(&src, sidecar(&src, &suffix))?;
         }
     }
-    Ok(())
+    fs::rename(path, &saved)?;
+    Ok(saved)
 }
 
 /// Runs `init`, and if SQLite reports a corrupt/non-database file, moves the
@@ -62,11 +63,18 @@ pub(crate) fn open_recoverable<T>(
     path: &Path,
     init: impl Fn() -> rusqlite::Result<T>,
 ) -> io::Result<T> {
+    open_with_notice(path, init).map(|(value, _)| value)
+}
+
+pub(crate) fn open_with_notice<T>(
+    path: &Path, init: impl Fn() -> rusqlite::Result<T>,
+) -> io::Result<(T, Option<PathBuf>)> {
     match init() {
-        Ok(value) => Ok(value),
+        Ok(value) => Ok((value, None)),
         Err(err) if is_corrupt(&err) && path.is_file() => {
-            quarantine_corrupt(path)?;
-            init().map_err(io::Error::other)
+            let saved = quarantine_corrupt(path)?;
+            init().map(|value| (value, Some(saved.clone()))).map_err(|e|
+                io::Error::other(format!("{e}. Прежняя база: {}", saved.display())))
         }
         Err(err) => Err(io::Error::other(err)),
     }

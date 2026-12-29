@@ -954,7 +954,9 @@ impl Receipt {
         }
         crate::folder_copy::reject_link(dest)?;
         let meta = fs::symlink_metadata(dest)?;
-        if self.completed_stamp.as_ref() != Some(&SourceStamp::read(&meta)) {
+        if let Some(tree) = &self.created_snapshot {
+            tree.verify(dest)?;
+        } else if self.completed_stamp.as_ref() != Some(&SourceStamp::read(&meta)) {
             return Err(invalid("Destination changed or was replaced; undo refused"));
         }
         safe_rename(dest, &self.source)?;
@@ -1122,6 +1124,46 @@ impl DropZone {
         Some((zone, failures))
     }
 
+    /// The caller maintains one set for this initially empty batch.
+    pub fn add_to_batch(&mut self, source: &Path, seen: &mut std::collections::HashSet<PathBuf>) -> io::Result<()> {
+        let path = Self::checked_source(source)?;
+        if seen.insert(path.clone()) { self.insert_checked(path); }
+        Ok(())
+    }
+
+    /// Conflicts that only arise when several selected trees are merged.
+    /// Err means the preview was incomplete, never assume zero in that case.
+    pub fn merge_overlaps(&self, cancelled: impl Fn() -> bool) -> io::Result<usize> {
+        use crate::path_utils::path_key;
+        let mut counts = std::collections::HashMap::new();
+        for root in self.items() {
+            if self.is_folder(root) {
+                *counts.entry(path_key(Path::new(root.file_name().unwrap_or_default()))).or_insert(0usize) += 1;
+            }
+        }
+        if !counts.values().any(|n| *n > 1) { return Ok(0); }
+        let mut entries = std::collections::HashMap::new();
+        let mut overlaps = 0;
+        let mut visited = 0;
+        for root in self.items().iter().filter(|p| self.is_folder(p)) {
+            let name = path_key(Path::new(root.file_name().unwrap_or_default()));
+            if counts[&name] < 2 { continue; }
+            for item in walkdir::WalkDir::new(root).follow_root_links(false).min_depth(1) {
+                if cancelled() { return Err(io::ErrorKind::Interrupted.into()); }
+                visited += 1;
+                if visited > crate::folder_copy::MAX_ITEMS { return Err(invalid("Merge preview limit")); }
+                let item = item.map_err(io::Error::other)?;
+                let directory = crate::folder_copy::checked_metadata(item.path())?.is_dir();
+                let relative = item.path().strip_prefix(root).map_err(io::Error::other)?;
+                let key = path_key(&name.join(relative));
+                if let Some(previous) = entries.insert(key, directory) {
+                    if !(previous && directory) { overlaps += 1; }
+                }
+            }
+        }
+        Ok(overlaps)
+    }
+
     pub fn add(&mut self, source: &Path) -> io::Result<()> {
         let canonical = Self::checked_source(source)?;
         if !self.sources.contains(&canonical) { self.insert_checked(canonical); }
@@ -1223,8 +1265,8 @@ impl DropZone {
                 queue.run_all_audited(control, journal)
             };
             let mut touched = std::collections::HashMap::new();
-            for ((plan, result), (source, repeated)) in finished.into_iter().zip(roots) {
-                if let Ok(receipt) = &result {
+            for ((plan, mut result), (source, repeated)) in finished.into_iter().zip(roots) {
+                if let Ok(receipt) = &mut result {
                     if repeated {
                         for (path, origin) in &plan.merge_ancestors {
                             touched.insert(path.clone(), *origin);
@@ -1241,7 +1283,13 @@ impl DropZone {
                                         .filter(|m| m.is_dir() && receipt.completed_stamp.as_ref() == Some(&SourceStamp::read(m)))
                                         .and_then(|_| crate::undo_snapshot::Snapshot::capture(dest).ok())
                                 } else { None };
-                                if let Some(snapshot) = receipt.created_snapshot.as_ref().or(moved.as_ref()) {
+                                if action == Action::Move && receipt.created_snapshot.is_none() {
+                                    receipt.created_snapshot = moved;
+                                    // Never fall back to a root-only undo for a shared tree.
+                                    if receipt.created_snapshot.is_none() { receipt.completed_stamp = None; }
+                                }
+                                if let Some(snapshot) = receipt.created_snapshot.as_mut() {
+                                    snapshot.allow_merge_bookkeeping();
                                     for (relative, id) in snapshot.directories() {
                                         if control.check().is_err() { break; }
                                         published.insert(crate::path_utils::path_key(&dest.join(relative)), id);

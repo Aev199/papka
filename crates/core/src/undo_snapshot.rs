@@ -18,21 +18,23 @@ struct Item {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Snapshot(Vec<Item>);
+pub(crate) struct Snapshot { items: Vec<Item>, merged_tree: bool }
 
 impl Snapshot {
     pub(crate) fn root_identity(&self) -> (u64, u64) {
-        self.0[0].identity
+        self.items[0].identity
     }
+    pub(crate) fn allow_merge_bookkeeping(&mut self) { self.merged_tree = true; }
+
     pub(crate) fn directories(&self) -> impl Iterator<Item = (&Path, (u64, u64))> {
-        self.0.iter().filter(|item| item.directory)
+        self.items.iter().filter(|item| item.directory)
             .map(|item| (item.relative.as_path(), item.identity))
     }
 
     /// Compare the file details reviewed by the user with the very same
     /// snapshot that will guard execution. No second filesystem pass.
     pub(crate) fn matches_file(&self, size: u64, modified: Option<SystemTime>, identity: Option<(u64, u64)>) -> bool {
-        matches!(self.0.as_slice(), [item] if !item.directory && Some(item.identity) == identity && item.size == size && item.modified == modified)
+        matches!(self.items.as_slice(), [item] if !item.directory && Some(item.identity) == identity && item.size == size && item.modified == modified)
     }
 
     pub(crate) fn capture(root: &Path) -> io::Result<Self> {
@@ -59,12 +61,22 @@ impl Snapshot {
             }
         }
         items.sort_by(|a, b| a.relative.cmp(&b.relative));
-        Ok(Self(items))
+        Ok(Self { items, merged_tree: false })
     }
 
     pub(crate) fn verify(&self, root: &Path) -> io::Result<()> {
         let now = Self::capture(root)?;
-        if *self != now {
+        // A later root in this batch may have added and then undone children.
+        // Require the exact original tree, including every file and directory ID.
+        // Only directory timestamps and allocation sizes can drift during undo.
+        let unchanged = if self.merged_tree {
+            self.items.len() == now.items.len() && self.items.iter().zip(&now.items).all(|(was, is)| {
+                was == is || (was.directory && Item {
+                    size: is.size, modified: is.modified, ..was.clone()
+                } == *is)
+            })
+        } else { *self == now };
+        if !unchanged {
             return Err(io::Error::other(format!(
                 "Created file or folder changed since the action; undo refused ({})",
                 self.difference(&now)
@@ -79,8 +91,8 @@ impl Snapshot {
     /// if nothing but the root's creation time changed.
     pub(crate) fn republished(&self, root: &Path) -> io::Result<Self> {
         let now = Self::capture(root)?;
-        let same = self.0.len() == now.0.len()
-            && self.0.iter().zip(&now.0).all(|(was, is)| {
+        let same = self.items.len() == now.items.len()
+            && self.items.iter().zip(&now.items).all(|(was, is)| {
                 was == is
                     || (was.relative.as_os_str().is_empty()
                         && Item { created: is.created, ..was.clone() } == *is)
@@ -96,10 +108,10 @@ impl Snapshot {
 
     /// Which property changed, so a refusal can be checked by hand.
     fn difference(&self, now: &Self) -> String {
-        if self.0.len() != now.0.len() {
-            return format!("items: {} -> {}", self.0.len(), now.0.len());
+        if self.items.len() != now.items.len() {
+            return format!("items: {} -> {}", self.items.len(), now.items.len());
         }
-        for (was, is) in self.0.iter().zip(&now.0) {
+        for (was, is) in self.items.iter().zip(&now.items) {
             let field = if was.relative != is.relative {
                 "name"
             } else if was.identity != is.identity {
@@ -128,7 +140,7 @@ impl Snapshot {
     }
 
     pub(crate) fn is_empty_directory(&self) -> bool {
-        self.0.len() == 1 && self.0[0].directory
+        self.items.len() == 1 && self.items[0].directory
     }
 }
 

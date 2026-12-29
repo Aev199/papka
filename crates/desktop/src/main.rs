@@ -1679,6 +1679,12 @@ impl Explorer {
         let task = cx.background_spawn(async move {
             zone.scan_conflicts(&target, usize::MAX, || worker.strong_count() == 0)
                 .and_then(|rows| transfers::Review::prepare(rows, || worker.strong_count() == 0))
+                .and_then(|mut review| {
+                    if review.summary.folders > 0 {
+                        review.summary.overlaps = zone.merge_overlaps(|| worker.strong_count() == 0).ok();
+                    }
+                    (worker.strong_count() > 0).then_some(review)
+                })
         });
         cx.spawn(async move |weak,cx| {
             let Some(conflicts) = task.await else { return };
@@ -2380,7 +2386,10 @@ impl Explorer {
                     }
                     Err(error) => {
                         if receipt.merged_directory() { blocked_folders.push(receipt.source.clone()); }
-                        errors.push(format!("{}: {error}", browser::display_name(&receipt.source)));
+                        let affected = receipt.destination.as_ref().filter(|_| !receipt.merged_directory())
+                            .unwrap_or(&receipt.source);
+                        errors.push(format!("{}: {}", filemanager_core::path_utils::normalize_extended_path(affected).display(),
+                            messages::localize(&error.to_string())));
                         remaining.push(receipt.clone());
                     }
                 }
@@ -2755,6 +2764,9 @@ impl Explorer {
             let _ = weak.update(cx, |this, cx| {
                 match result {
                     Ok(journal) => {
+                        if let Some(saved) = journal.recovered_from() {
+                            this.status = format!("История создана заново. Прежняя база: {}", saved.display());
+                        }
                         this.journal = Some(journal);
                         this.inspector.dirty = true;
                         // Honour the saved recording preference at startup.
