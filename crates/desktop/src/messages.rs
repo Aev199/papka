@@ -71,10 +71,9 @@ pub fn bulk_rename_error(message: &str) -> String {
     match message {
         "Unmatched template brace" => "Лишняя закрывающая скобка } в шаблоне",
         "Unclosed template token" => "Добавьте закрывающую скобку }",
-        "Use only {stem}, {ext} and {n} template tokens" => "В шаблоне допустимы только {stem}, {ext} и {n}",
         "Use only {stem}, {lower}, {upper}, {ext}, {n}, {n:03}, {date} and {replace:old=new} template tokens" =>
-            "Допустимы: {stem}, {lower}, {upper}, {ext}, {ext:lower}, {ext:upper}, {n}, {n:03}, {date}, {replace:старое=новое}",
-        "Invalid padding width in {n:00}" => "В {n:03} ширина должна быть от 1 до 8",
+            "Неизвестный токен (например {stem}, {ext}, {n:03})",
+        "Invalid padding width in {n:03}" => "В {n:03} ширина должна быть от 1 до 8",
         "Use {replace:old=new} syntax" => "Укажите замену в виде {replace:старое=новое}",
         "Search text in {replace:old=new} cannot be empty" => "Текст для поиска в {replace:…=…} не может быть пустым",
         "Select between 1 and 1000 items" => "Выберите от 1 до 1 000 элементов",

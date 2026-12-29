@@ -362,8 +362,6 @@ pub(crate) fn bar_button(id: &'static str, path: &'static str, tip: &'static str
         .child(svg().relative().path(path).size(px(ui::ICON_SIZE)).text_color(rgb(if active { ACCENT } else { TEXT_MUTED })))
 }
 
-/// «Версия 1.6», or «Исходный» for the file without a suffix.
-
 pub(crate) fn text_button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: ButtonKind) -> Stateful<Div> {
     // Hover colours follow the accent scheme; a ghost button keeps a frame
     // so it stays visible on a dialog of its own colour.
@@ -1964,7 +1962,6 @@ impl Render for Explorer {
                     } else if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
                         if let Some(prompt) = this.transfers.pending.as_mut().filter(|p| p.id == id) {
                             match event.keystroke.key.as_str() {
-                                "tab" if !event.is_held => { prompt.tab(event.keystroke.modifiers.shift); cx.notify(); }
                                 "enter" | "space" if !event.is_held => {
                                     if let Some(choice) = prompt.focus { this.resolve_transfer(id, choice, cx); }
                                 }

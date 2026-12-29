@@ -276,9 +276,6 @@ fn window_hwnd(window: &Window) -> Option<isize> {
     })
 }
 
-/// Internal name of the session restored at startup.
-
-
 /// How «Копировать путь» writes each item.
 #[derive(Clone, Copy)]
 pub(crate) enum CopyAs { Path, Network, Name }

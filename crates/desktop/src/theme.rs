@@ -37,10 +37,6 @@ static ANIMATIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 pub fn animations() -> bool { ANIMATIONS.load(std::sync::atomic::Ordering::Relaxed) }
 pub fn set_animations(on: bool) { ANIMATIONS.store(on, std::sync::atomic::Ordering::Relaxed); }
 
-/// A popup's entrance: quick and easing out, like macOS. It plays whatever
-/// Windows' own animation setting is (often off and locked by policy);
-/// Papka's own «Анимации» setting turns it off.
-
 pub fn set_light(light: bool) {
     LIGHT.store(light, std::sync::atomic::Ordering::Relaxed);
 }

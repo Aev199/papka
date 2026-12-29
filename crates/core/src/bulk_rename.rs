@@ -131,7 +131,7 @@ fn parse(template: &str) -> io::Result<Vec<Fragment>> {
                 let width_str = &name[2..];
                 let width = width_str.parse::<usize>().ok()
                     .filter(|&w| (1..=8).contains(&w))
-                    .ok_or_else(|| io::Error::other("Invalid padding width in {n:00}"))?;
+                    .ok_or_else(|| io::Error::other("Invalid padding width in {n:03}"))?;
                 Fragment::NumberPadded(width)
             }
             _ if name.starts_with("replace:") => {

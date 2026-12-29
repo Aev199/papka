@@ -796,7 +796,9 @@ impl Explorer {
                 }
                 if !in_archive && accepts("Упаковать в ZIP") {
                     let chosen = if self.is_selected(path) { self.selection() } else { vec![path.clone()] };
-                    let can_zip = !chosen.is_empty() && !Self::any_in_archive(&chosen);
+                    let one_parent = chosen.first().and_then(|p| p.parent())
+                        .is_some_and(|parent| chosen.iter().all(|p| p.parent() == Some(parent)));
+                    let can_zip = one_parent && !Self::any_in_archive(&chosen);
                     if can_zip {
                         list = list.child(Self::menu_item("m-create-zip", "fm/archive.svg", "Упаковать в ZIP", "", false, true)
                             .menu_action(menu, "m-create-zip", true, None, cx, move |this, _, _, cx| {

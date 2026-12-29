@@ -494,7 +494,7 @@ impl Explorer {
             .flex().flex_col().gap_2().p_2().rounded(px(ui::CONTROL_RADIUS)).bg(rgb(SURFACE));
         if state.loading { rows = rows.child("Проверка имён…"); }
         if let Some(error) = &state.error {
-            rows = rows.child(chrome_control("bulk-template-problem").text_color(rgb(DANGER))
+            rows = rows.child(chrome_control("bulk-template-problem").text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER))
                 .child(crate::messages::bulk_rename_error(error)));
         }
         if let Some(preview) = &state.preview {
@@ -539,7 +539,7 @@ impl Explorer {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Массовое переименование"))
                 .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
-                    .child("{stem}, {lower}, {upper} — имя; {ext}, {ext:lower} — расширение; {n}, {n:03} — номер; {date} — дата; {replace:а=б}."))
+                    .child("Токены: {stem}, {lower}, {upper}, {ext}, {ext:lower}, {n}, {n:03}, {date}, {replace:а=б}."))
                 .child(Input::new(&self.bulk_template_input))
                 .child(rows)
                 .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM))

@@ -176,6 +176,10 @@ pub(crate) fn extraction_route(target: &std::path::Path) -> Arc<FailureRoute> {
     route("Распаковка",target,Some(target.to_owned()))
 }
 
+pub(crate) fn packing_route(target: &std::path::Path) -> Arc<FailureRoute> {
+    route("Упаковка",target,Some(target.to_owned()))
+}
+
 fn route(action: &str, target: &std::path::Path, manual_target: Option<PathBuf>) -> Arc<FailureRoute> {
     let path = filemanager_core::path_utils::normalize_extended_path(target);
     // A top-level comparison joins an empty relative parent. Drop only

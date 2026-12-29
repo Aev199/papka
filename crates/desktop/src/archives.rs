@@ -179,13 +179,21 @@ impl Explorer {
             return;
         }
         let Some(target) = paths[0].parent().map(Path::to_path_buf) else { return };
+        if !paths.iter().all(|p| p.parent() == Some(target.as_path())) {
+            self.status = "Упаковать можно файлы из одной папки".into();
+            cx.notify();
+            return;
+        }
         if self.refuse_in_archive(&target, cx) { return; }
         if self.transfers.occupied() {
             self.status = "Выполняется другая операция, дождитесь её завершения".into();
             cx.notify();
             return;
         }
-        let archive_name = archive::default_zip_name(&paths);
+        let single_is_dir = paths.len() == 1 && self.dirs.cache.get(&target)
+            .and_then(|listing| listing.entries.iter().find(|e| e.path == paths[0]))
+            .is_some_and(|e| e.is_directory);
+        let archive_name = archive::default_zip_name(&paths, single_is_dir);
         let control = Arc::new(CopyControl::default());
         self.transfers.busy = true;
         self.transfers.copying = true;
@@ -226,9 +234,9 @@ impl Explorer {
                     Err(error) => (
                         "Ошибка упаковки".into(),
                         vec![crate::transfers::Failure {
-                            route: crate::transfers::failure_route("Упаковка", &target),
+                            route: crate::transfers::packing_route(&target),
                             path: target.join(&archive_name),
-                            error: error.to_string(),
+                            error: crate::messages::localize(&error.to_string()),
                         }],
                     ),
                 };
