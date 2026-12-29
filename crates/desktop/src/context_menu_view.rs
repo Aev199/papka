@@ -16,9 +16,10 @@ use gpui_component::tooltip::Tooltip;
 
 use crate::cascade_menu::{self, Kind as CascadeKind};
 use crate::menu_keyboard::MenuRow;
+use crate::tabs_view::tab_identity;
 use crate::theme::*;
 use crate::ui_tokens as ui;
-use crate::view::{mark_menu_target, small_icon, tab_identity};
+use crate::view::{mark_menu_target, small_icon};
 use crate::{ContextMenu, Explorer, MenuTarget, TabDrag};
 
 impl Explorer {
