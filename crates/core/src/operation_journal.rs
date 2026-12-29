@@ -269,7 +269,12 @@ impl OperationJournal {
             return Ok(());
         }
         let changed = self.connection()?.execute(
-            "UPDATE operation_jobs SET phase=?2,updated_ms=?3 WHERE id=?1 AND status='running'",
+            // A worker may exit before finish(). Retire the backup in the
+            // same transaction that confirms its removal or restoration.
+            "UPDATE operation_jobs SET phase=?2,updated_ms=?3,
+             backup_info=CASE WHEN ?2 IN ('replace_backup_removed','replace_rolled_back')
+                              THEN NULL ELSE backup_info END
+             WHERE id=?1 AND status='running'",
             params![id, phase, clock_ms()],
         ).map_err(sql_error)?;
         if changed != 1 { return Err(io::Error::other("Operation phase could not be persisted; next filesystem step refused")); }

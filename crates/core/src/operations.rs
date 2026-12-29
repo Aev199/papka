@@ -242,8 +242,6 @@ pub struct Receipt {
     pub destination: Option<PathBuf>,
     pub modified: Option<SystemTime>,
     pub size: u64,
-    /// Metadata of the published target; checked again before undo.
-    completed_stamp: Option<SourceStamp>,
     merged_directory: bool,
     created_snapshot: Option<crate::undo_snapshot::Snapshot>,
     recycled: Option<crate::recycle_bin::RecycleToken>,
@@ -679,7 +677,7 @@ impl Plan {
             }
             return Ok(Receipt {
                 action: self.action, source: self.source.clone(), destination: self.destination.clone(),
-                modified: None, size: 0, completed_stamp: None, merged_directory: true,
+                modified: None, size: 0, merged_directory: true,
                 created_snapshot: None, recycled: None, cross_move: None, replacement: None,
             });
         }
@@ -711,11 +709,9 @@ impl Plan {
                     let published_meta = fs::symlink_metadata(dest).ok();
                     let modified = published_meta.as_ref()
                         .and_then(|meta| meta.modified().ok());
-                    let completed_stamp = published_meta.as_ref()
-                        .map(SourceStamp::read);
                     return Ok(Receipt {
                         action: self.action, source: self.source.clone(),
-                        destination, modified, size, completed_stamp,
+                        destination, modified, size,
                         created_snapshot: Some(snapshot), recycled: None, cross_move: None, replacement: None, merged_directory: false,
                     });
                 }
@@ -800,6 +796,15 @@ impl Plan {
                 let dest = destination.as_ref().unwrap();
                 let own_name = self.action == Action::Rename && same_entry(&self.source, dest);
                 if occupied(dest)? && !own_name { return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Destination already exists")); }
+                // Bind undo to the complete pre-move tree. A missing or oversized
+                // snapshot disables undo, never downgrades it to root metadata.
+                let before = crate::undo_snapshot::Snapshot::capture_checked(&self.source, || control.check()).ok();
+                control.check()?;
+                let latest = crate::folder_copy::checked_metadata(&self.source)?;
+                if SourceStamp::read(&latest) != self.stamp {
+                    return Err(io::Error::other("Source changed before move"));
+                }
+                control.check()?;
                 // A no-replace rename cannot silently turn into copy and delete.
                 if let Err(error) = safe_rename(&self.source, dest) {
                     if self.action == Action::Move && is_cross_volume_error(&error) {
@@ -807,6 +812,7 @@ impl Plan {
                     }
                     return Err(error);
                 }
+                created_snapshot = before.and_then(|s| s.after_move(dest).ok());
             }
             Action::Recycle => {
                 recycled = crate::recycle_bin::recycle(&self.source)?;
@@ -856,7 +862,6 @@ impl Plan {
             action: self.action, source: self.source.clone(), destination,
             modified: last_metadata.as_ref().and_then(|m| m.modified().ok()),
             size: last_metadata.as_ref().map_or(size, |m| m.len()),
-            completed_stamp: last_metadata.as_ref().map(SourceStamp::read),
             created_snapshot, recycled, cross_move: None, replacement: None, merged_directory: false,
         })
     }
@@ -866,7 +871,6 @@ impl Receipt {
     /// A result that cannot be undone: the replaced file is gone for good.
     pub(crate) fn without_undo(mut self) -> Self {
         self.created_snapshot = None;
-        self.completed_stamp = None;
         self.cross_move = None;
         self
     }
@@ -888,7 +892,7 @@ impl Receipt {
             Action::Copy | Action::CreateFolder | Action::CreateFile => self.created_snapshot.is_some(),
             Action::Recycle => self.recycled.is_some(),
             Action::Delete => false,
-            Action::Move | Action::Rename => self.completed_stamp.is_some(),
+            Action::Move | Action::Rename => self.created_snapshot.is_some(),
         }
     }
 
@@ -953,12 +957,9 @@ impl Receipt {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Original path was occupied"));
         }
         crate::folder_copy::reject_link(dest)?;
-        let meta = fs::symlink_metadata(dest)?;
-        if let Some(tree) = &self.created_snapshot {
-            tree.verify(dest)?;
-        } else if self.completed_stamp.as_ref() != Some(&SourceStamp::read(&meta)) {
-            return Err(invalid("Destination changed or was replaced; undo refused"));
-        }
+        self.created_snapshot.as_ref()
+            .ok_or_else(|| invalid("Original identity unavailable; undo refused"))?
+            .verify(dest)?;
         safe_rename(dest, &self.source)?;
         Ok(UndoOutcome::default())
     }
@@ -1278,16 +1279,6 @@ impl DropZone {
                             if let Some(dest) = &plan.destination {
                                 // Remember only directories listed by the publication snapshot.
                                 // Recheck their IDs lazily if another root needs to enter them.
-                                let moved = if action == Action::Move && receipt.created_snapshot.is_none() {
-                                    crate::folder_copy::checked_metadata(dest).ok()
-                                        .filter(|m| m.is_dir() && receipt.completed_stamp.as_ref() == Some(&SourceStamp::read(m)))
-                                        .and_then(|_| crate::undo_snapshot::Snapshot::capture(dest).ok())
-                                } else { None };
-                                if action == Action::Move && receipt.created_snapshot.is_none() {
-                                    receipt.created_snapshot = moved;
-                                    // Never fall back to a root-only undo for a shared tree.
-                                    if receipt.created_snapshot.is_none() { receipt.completed_stamp = None; }
-                                }
                                 if let Some(snapshot) = receipt.created_snapshot.as_mut() {
                                     snapshot.allow_merge_bookkeeping();
                                     for (relative, id) in snapshot.directories() {

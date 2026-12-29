@@ -313,6 +313,7 @@ struct RightDrag {
 
 #[derive(Clone)]
 struct ContextMenu {
+    recycle_hint: Option<bool>,
     position: Point<Pixels>,
     target: MenuTarget,
     /// Distinct id per opening, so the appear animation replays.
@@ -1680,6 +1681,9 @@ impl Explorer {
             zone.scan_conflicts(&target, usize::MAX, || worker.strong_count() == 0)
                 .and_then(|rows| transfers::Review::prepare(rows, || worker.strong_count() == 0))
                 .and_then(|mut review| {
+                    if !review.conflicts.is_empty() {
+                        review.recycle = filemanager_core::path_utils::has_recycle_bin(&target);
+                    }
                     if review.summary.folders > 0 {
                         review.summary.overlaps = zone.merge_overlaps(|| worker.strong_count() == 0).ok();
                     }

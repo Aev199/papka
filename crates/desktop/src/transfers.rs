@@ -82,6 +82,7 @@ impl ConflictSummary {
 }
 
 pub(crate) struct Review {
+    pub(crate) recycle: bool,
     pub conflicts: Vec<Conflict>,
     lines: Arc<Vec<(bool, PathBuf, String)>>,
     pub(crate) summary: ConflictSummary,
@@ -103,7 +104,7 @@ impl Review {
             }
             lines.push((c.source_size.is_none(), filemanager_core::path_utils::normalize_extended_path(&c.source), conflict_note(c)));
         }
-        Some(Self { conflicts, lines: Arc::new(lines), summary })
+        Some(Self { recycle: false, conflicts, lines: Arc::new(lines), summary })
     }
 }
 
@@ -425,13 +426,14 @@ fn capacity(wanted:&std::collections::HashSet<Resource>, active:&[std::collectio
 impl Transfers {
     #[cfg(test)]
     pub(crate) fn ask_conflicts(&mut self, transfer: Transfer, conflicts: Vec<Conflict>) {
-        self.show_review(transfer, Review::prepare(conflicts, || false).unwrap());
+        let mut review = Review::prepare(conflicts, || false).unwrap();
+        review.recycle = filemanager_core::path_utils::has_recycle_bin(&transfer.target);
+        self.show_review(transfer, review);
     }
 
     pub(crate) fn show_review(&mut self, transfer: Transfer, review: Review) {
         self.sequence = self.sequence.wrapping_add(1);
-        let Review { conflicts, lines, summary } = review;
-        let recycle = filemanager_core::path_utils::has_recycle_bin(&transfer.target);
+        let Review { conflicts, lines, summary, recycle } = review;
         self.pending = Some(ConflictPrompt { focus: None, scroll: Default::default(), cursor: None, id: self.sequence, transfer, conflicts, lines, recycle, summary });
     }
 

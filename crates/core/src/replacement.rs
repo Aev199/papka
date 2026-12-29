@@ -355,6 +355,61 @@ mod tests {
     use std::{fs, io};
 
     #[test]
+    fn worker_exit_at_each_in_place_copy_phase_preserves_expected_versions() {
+        use crate::operation_journal::{OperationJournal, ReviewCache, BackupState};
+        const ROOT: &str = "PAPKA_TEST_PHASE_ROOT";
+        const STOP: &str = "PAPKA_TEST_PHASE_STOP";
+        if let (Some(root), Ok(stop)) = (std::env::var_os(ROOT), std::env::var(STOP)) {
+            let dir = std::path::PathBuf::from(root);
+            let target = dir.join("target");
+            let source = dir.join("source");
+            let journal = OperationJournal::open(dir.join("jobs.db")).unwrap();
+            let plan = Plan::prepare_replace(Action::Copy, &source, &target).unwrap();
+            let guard = super::Guard::prepare(&source, &target).unwrap();
+            let id = journal.queue(&plan).unwrap();
+            journal.start(id).unwrap();
+            super::replace_in_place(&plan, &guard, &target, &CopyControl::default(), &|phase| {
+                journal.checkpoint(id, phase)?;
+                if phase == stop { std::process::exit(42); }
+                Ok(())
+            }).unwrap();
+            panic!("missing checkpoint {stop}");
+        }
+        for (phase, expected) in [
+            ("replace_setting_old_aside", Some(BackupState::OriginalAtTarget)),
+            ("replace_incoming", Some(BackupState::Available)),
+            ("replace_verifying_copy", Some(BackupState::Available)),
+            ("replace_cleaning_backup", Some(BackupState::BothVersions)),
+            ("replace_backup_removed", None),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let source = t.path().join("source");
+            let target = t.path().join("target");
+            fs::write(&source, b"new").unwrap();
+            fs::write(&target, b"old").unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact").arg("replacement::tests::worker_exit_at_each_in_place_copy_phase_preserves_expected_versions")
+                .env(ROOT, t.path()).env(STOP, phase).status().unwrap();
+            assert_eq!(status.code(), Some(42), "{phase}");
+            let journal = OperationJournal::open(t.path().join("jobs.db")).unwrap();
+            assert_eq!(journal.mark_interrupted().unwrap(), 1);
+            assert_eq!(journal.mark_interrupted().unwrap(), 0);
+            let row = journal.review(30, &mut ReviewCache::default()).unwrap().remove(0);
+            assert_eq!(row.backup_state, expected, "{phase}");
+            if expected == Some(BackupState::Available) {
+                assert!(!target.exists());
+                journal.restore_replacement_backup(row.id).unwrap();
+            } else if expected == Some(BackupState::BothVersions) {
+                assert_eq!(fs::read(row.backup_path.unwrap()).unwrap(), b"old");
+            }
+            assert!(journal.restore_replacement_backup(row.id).is_err());
+            assert_eq!(fs::read(&source).unwrap(), b"new");
+            let published = matches!(expected, Some(BackupState::BothVersions) | None);
+            assert_eq!(fs::read(&target).unwrap(), if published { b"new" } else { b"old" });
+        }
+    }
+
+    #[test]
     fn lost_worker_after_rename_can_restore_long_unicode_name() {
         use crate::operation_journal::OperationJournal;
         // Run the real in-place path in a child. Immediate process exit bypasses

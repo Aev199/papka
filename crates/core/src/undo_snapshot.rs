@@ -18,7 +18,7 @@ struct Item {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Snapshot { items: Vec<Item>, merged_tree: bool }
+pub(crate) struct Snapshot { items: std::sync::Arc<[Item]>, merged_tree: bool }
 
 impl Snapshot {
     pub(crate) fn root_identity(&self) -> (u64, u64) {
@@ -34,12 +34,18 @@ impl Snapshot {
     /// Compare the file details reviewed by the user with the very same
     /// snapshot that will guard execution. No second filesystem pass.
     pub(crate) fn matches_file(&self, size: u64, modified: Option<SystemTime>, identity: Option<(u64, u64)>) -> bool {
-        matches!(self.items.as_slice(), [item] if !item.directory && Some(item.identity) == identity && item.size == size && item.modified == modified)
+        matches!(self.items.as_ref(), [item] if !item.directory && Some(item.identity) == identity && item.size == size && item.modified == modified)
     }
 
     pub(crate) fn capture(root: &Path) -> io::Result<Self> {
+        Self::capture_checked(root, || Ok(()))
+    }
+
+    pub(crate) fn capture_checked(root: &Path, check: impl Fn() -> io::Result<()>) -> io::Result<Self> {
+        check()?;
         let mut items = Vec::new();
         for next in walkdir::WalkDir::new(root).follow_links(false) {
+            check()?;
             let entry = next.map_err(io::Error::other)?;
             crate::folder_copy::reject_link(entry.path())?;
             let (identity, meta) = identity(entry.path())?;
@@ -61,7 +67,18 @@ impl Snapshot {
             }
         }
         items.sort_by(|a, b| a.relative.cmp(&b.relative));
-        Ok(Self { items, merged_tree: false })
+        Ok(Self { items: items.into(), merged_tree: false })
+    }
+
+    // A same-volume rename preserves identity. NTFS may inherit a creation
+    // time at the destination. Never adopt a different tree after publication.
+    pub(crate) fn after_move(mut self, dest: &Path) -> io::Result<Self> {
+        let (id, metadata) = identity(dest)?;
+        if self.root_identity() != id {
+            return Err(io::Error::other("Moved item replaced before undo could be recorded"));
+        }
+        std::sync::Arc::make_mut(&mut self.items)[0].created = metadata.created().ok();
+        Ok(self)
     }
 
     pub(crate) fn verify(&self, root: &Path) -> io::Result<()> {
@@ -70,7 +87,7 @@ impl Snapshot {
         // Require the exact original tree, including every file and directory ID.
         // Only directory timestamps and allocation sizes can drift during undo.
         let unchanged = if self.merged_tree {
-            self.items.len() == now.items.len() && self.items.iter().zip(&now.items).all(|(was, is)| {
+            self.items.len() == now.items.len() && self.items.iter().zip(now.items.iter()).all(|(was, is)| {
                 was == is || (was.directory && Item {
                     size: is.size, modified: is.modified, ..was.clone()
                 } == *is)
@@ -92,7 +109,7 @@ impl Snapshot {
     pub(crate) fn republished(&self, root: &Path) -> io::Result<Self> {
         let now = Self::capture(root)?;
         let same = self.items.len() == now.items.len()
-            && self.items.iter().zip(&now.items).all(|(was, is)| {
+            && self.items.iter().zip(now.items.iter()).all(|(was, is)| {
                 was == is
                     || (was.relative.as_os_str().is_empty()
                         && Item { created: is.created, ..was.clone() } == *is)
@@ -111,7 +128,7 @@ impl Snapshot {
         if self.items.len() != now.items.len() {
             return format!("items: {} -> {}", self.items.len(), now.items.len());
         }
-        for (was, is) in self.items.iter().zip(&now.items) {
+        for (was, is) in self.items.iter().zip(now.items.iter()) {
             let field = if was.relative != is.relative {
                 "name"
             } else if was.identity != is.identity {

@@ -4227,7 +4227,23 @@ impl Explorer {
             keyboard.focused = Some(format!("all-tab-{}",group.tabs[group.active_tab].id()));
             keyboard.scroll.scroll_to_item(group.active_tab);
         }
-        self.context_menu = Some(ContextMenu { position, target, serial: self.menu_serial, shell, cascade: Default::default(), keyboard });
+        // Never ask a mapped drive for its type on every paint. This is a
+        // hint only; the confirmation checks each selected path independently.
+        if let MenuTarget::Entry(path) = &target {
+            let path = path.clone();
+            let serial = self.menu_serial;
+            let task = cx.background_spawn(async move { filemanager_core::path_utils::has_recycle_bin(&path) });
+            cx.spawn(async move |weak, cx| {
+                let hint = task.await;
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(menu) = this.context_menu.as_mut().filter(|m| m.serial == serial) {
+                        menu.recycle_hint = Some(hint);
+                        cx.notify();
+                    }
+                });
+            }).detach();
+        }
+        self.context_menu = Some(ContextMenu { recycle_hint: None, position, target, serial: self.menu_serial, shell, cascade: Default::default(), keyboard });
         if folder_menu { self.load_shell_new(cx); }
         if load { self.load_shell_actions(self.menu_serial, cx); }
         cx.notify();
@@ -5065,11 +5081,13 @@ impl Explorer {
                 let labels_label = if count > 1 { format!("Метка ({count})") } else { "Метка".into() };
                 let stage_label = if count > 1 { format!("Отложить для переноса ({count})") } else { "Отложить для переноса".into() };
                 let explorer_label = if count > 1 { format!("Системное меню Проводника ({count})") } else { "Системное меню Проводника".into() };
-                let recycle_label: String = match (filemanager_core::path_utils::has_recycle_bin(path), count > 1) {
-                    (true, true) => format!("Удалить в Корзину ({count})"),
-                    (true, false) => "Удалить в Корзину".into(),
-                    (false, true) => format!("Удалить безвозвратно ({count})"),
-                    (false, false) => "Удалить безвозвратно".into(),
+                let recycle_label: String = match (menu.recycle_hint, count > 1) {
+                    (None, true) => format!("Удалить ({count})…"),
+                    (None, false) => "Удалить…".into(),
+                    (Some(true), true) => format!("Удалить в Корзину ({count})"),
+                    (Some(true), false) => "Удалить в Корзину".into(),
+                    (Some(false), true) => format!("Удалить безвозвратно ({count})"),
+                    (Some(false), false) => "Удалить безвозвратно".into(),
                 };
                 list = sep(list)
                     .when(accepts("Копировать"), |l| l.child(Self::menu_item("m-copy", "fm/copy.svg", "Копировать", "Ctrl+C", false, true)
