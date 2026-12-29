@@ -6,6 +6,7 @@ mod messages;
 mod theme;
 mod ui_tokens;
 mod view;
+mod overlays;
 mod bulk_rename;
 mod inspector;
 mod interface;

@@ -85,6 +85,61 @@ pub fn count(items: &[Item]) -> usize {
     items.iter().map(|item| usize::from(item.command.is_some() && item.children.is_empty()) + count(&item.children)).sum()
 }
 
+/// Active context menu session guarded by a monotonically increasing non-zero
+/// token, so a late `take`/`release_if` from a superseded menu cannot disturb
+/// a newer one.
+#[cfg(any(windows, test))]
+pub(crate) struct SessionSlot<T> {
+    active: Option<(u64, T)>,
+    next_token: u64,
+}
+
+#[cfg(any(windows, test))]
+impl<T> Default for SessionSlot<T> {
+    fn default() -> Self {
+        Self { active: None, next_token: 1 }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl<T> SessionSlot<T> {
+    pub(crate) fn alloc_token(&mut self) -> u64 {
+        let token = self.next_token;
+        self.next_token = token.wrapping_add(1).max(1);
+        token
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.active = None;
+    }
+
+    pub(crate) fn replace(&mut self, token: u64, value: T) {
+        self.active = Some((token, value));
+    }
+
+    pub(crate) fn get_mut(&mut self, token: u64) -> Option<&mut T> {
+        self.active.as_mut().filter(|(active, _)| *active == token).map(|(_, value)| value)
+    }
+
+    pub(crate) fn take(&mut self, token: u64) -> Option<T> {
+        if self.active.as_ref().is_some_and(|(active, _)| *active == token) {
+            self.active.take().map(|(_, value)| value)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn release_if(&mut self, token: u64) -> bool {
+        self.take(token).is_some()
+    }
+}
+
+/// Checks whether `request_id` is still the latest queued menu load.
+#[cfg(any(windows, test))]
+pub(crate) fn load_is_current(latest: &std::sync::atomic::AtomicU64, request_id: u64) -> bool {
+    latest.load(std::sync::atomic::Ordering::Acquire) == request_id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +186,46 @@ mod tests {
         assert_eq!(labels, ["Изменить", "—", "Отправить", "Отправить позже", "—", "Свойства"], "an unread submenu stays");
         assert_eq!(tidy[2].children, vec![Item::command("Рабочий стол", 9)]);
         assert_eq!(count(&tidy), 3);
+    }
+
+    #[test]
+    fn session_slot_protects_newer_session_from_stale_release_and_take() {
+        let mut slot = SessionSlot::default();
+        let first = slot.alloc_token();
+        let second = slot.alloc_token();
+        assert_eq!(first, 1);
+        assert_eq!(second, 2);
+
+        slot.replace(first, "first");
+        assert_eq!(slot.get_mut(first).copied(), Some("first"));
+        slot.replace(second, "second");
+        assert_eq!(slot.get_mut(first), None);
+        assert_eq!(slot.get_mut(second).copied(), Some("second"));
+        assert_eq!(slot.take(first), None);
+        assert!(!slot.release_if(first));
+        assert_eq!(slot.get_mut(second).copied(), Some("second"));
+
+        assert!(slot.release_if(second));
+        assert_eq!(slot.get_mut(second), None);
+        assert!(!slot.release_if(second));
+
+        slot.replace(second, "again");
+        slot.clear();
+        assert_eq!(slot.take(second), None);
+
+        slot.next_token = u64::MAX;
+        assert_eq!(slot.alloc_token(), u64::MAX);
+        assert_eq!(slot.alloc_token(), 1);
+    }
+
+    #[test]
+    fn latest_load_generation_cancels_superseded_requests() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let latest = AtomicU64::new(0);
+        let first = latest.fetch_add(1, Ordering::AcqRel) + 1;
+        assert!(load_is_current(&latest, first));
+        let second = latest.fetch_add(1, Ordering::AcqRel) + 1;
+        assert!(!load_is_current(&latest, first));
+        assert!(load_is_current(&latest, second));
     }
 }

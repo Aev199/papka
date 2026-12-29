@@ -167,7 +167,7 @@ fn check_menu_focus(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
             let mut inner = Item::submenu("Раздел",vec![Item::command("Элемент",1)]);
             inner.checked=true; // A check on the left must not suppress the disclosure on the right.
             ui.context_menu.as_mut().unwrap().shell = crate::shell_actions::ShellActions::Ready {
-                token:1, paths:vec![file], items:vec![Item::submenu("Группа",vec![inner])], loading:Default::default(),
+                token:std::sync::Arc::new(crate::shell_actions::ShellToken::new(1)), paths:vec![file], items:vec![Item::submenu("Группа",vec![inner])], loading:Default::default(),
             };
         });
         draw(win,cx);

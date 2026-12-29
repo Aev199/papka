@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use filemanager_core::shell_items::Item;
@@ -16,6 +17,26 @@ use crate::cascade_menu::Kind as CascadeKind;
 use crate::menu_keyboard::MenuRow;
 use crate::theme::*;
 use crate::view::small_icon;
+
+/// RAII guard for a Windows Shell `IContextMenu` session held on the STA worker.
+/// Dropping the last `Arc<ShellToken>` sends a non-blocking `release_if(id)`.
+#[derive(Debug)]
+pub(crate) struct ShellToken(u64);
+
+impl ShellToken {
+    pub(crate) fn new(id: u64) -> Self { Self(id) }
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn id(&self) -> u64 { self.0 }
+}
+
+impl Drop for ShellToken {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.0 != 0 {
+            filemanager_core::shell_menu::release_if(self.0);
+        }
+    }
+}
 
 /// The Explorer part of an open context menu.
 #[derive(Clone, Default)]
@@ -29,7 +50,7 @@ pub(crate) enum ShellActions {
     Offer(Vec<PathBuf>),
     Loading(Vec<PathBuf>),
     Ready {
-        token: u64,
+        token: Arc<ShellToken>,
         paths: Vec<PathBuf>,
         items: Vec<Item>,
         loading: std::collections::HashSet<(usize, Option<usize>)>,
@@ -88,7 +109,7 @@ impl Explorer {
         #[cfg(not(windows))]
         {
             if std::env::var_os("PAPKA_SAMPLE_SHELL_MENU").is_some() {
-                ShellActions::Ready { token: 0, paths, items: sample(), loading: Default::default() }
+                ShellActions::Ready { token: Arc::new(ShellToken::new(0)), paths, items: sample(), loading: Default::default() }
             } else {
                 ShellActions::None
             }
@@ -114,20 +135,25 @@ impl Explorer {
             let Some(hwnd) = self.hwnd else { return };
             cx.spawn(async move |this, cx| {
                 // Papka's own commands are drawn first; Explorer's handlers
-                // load in the window's thread and may take a moment.
+                // load on the dedicated Shell STA worker without blocking UI.
                 cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
                 let wanted = this.update(cx, |this, _| this.context_menu.as_ref().is_some_and(|menu| menu.serial == serial)).unwrap_or(false);
                 if !wanted { return; }
-                let started = std::time::Instant::now();
-                let result = filemanager_core::shell_menu::load(hwnd, &paths, false);
-                if too_slow(started.elapsed()) { SLOW.store(true, Ordering::Relaxed); }
+                let paths_for_load = paths.clone();
+                let (result, took) = cx.background_spawn(async move {
+                    let started = std::time::Instant::now();
+                    let result = filemanager_core::shell_menu::load(hwnd, &paths_for_load, false);
+                    (result, started.elapsed())
+                }).await;
+                let interrupted = matches!(&result, Err(error) if error.kind() == std::io::ErrorKind::Interrupted);
+                if !interrupted && too_slow(took) { SLOW.store(true, Ordering::Relaxed); }
+                let ready = result.map(|(token, items)| (Arc::new(ShellToken::new(token)), items));
                 let _ = this.update(cx, |this, cx| {
                     let Some(menu) = this.context_menu.as_mut().filter(|menu| menu.serial == serial) else {
-                        filemanager_core::shell_menu::release();
                         return;
                     };
                     menu.keyboard.invalidate();
-                    menu.shell = match result {
+                    menu.shell = match ready {
                         Ok((token, items)) => ShellActions::Ready { token, paths, items, loading: Default::default() },
                         Err(error) => ShellActions::Failed(error.to_string()),
                     };
@@ -150,16 +176,22 @@ impl Explorer {
             Some(inner) => items.get_mut(top).and_then(|item| item.children.get_mut(inner)),
         };
         let Some(number) = item.filter(|item| item.children.is_empty()).and_then(|item| item.submenu) else { cx.notify(); return };
-        let token = *token;
+        let token = token.clone();
         loading.insert(path);
         cx.notify();
         #[cfg(windows)]
         cx.spawn(async move |this, cx| {
-            let result = filemanager_core::shell_menu::expand(token, number);
+            let token_for_expand = token.clone();
+            let id = token_for_expand.id();
+            let result = cx.background_spawn(async move {
+                let result = filemanager_core::shell_menu::expand(id, number);
+                drop(token_for_expand);
+                result
+            }).await;
             let _ = this.update(cx, |this, cx| {
                 let Some(crate::ContextMenu { shell: ShellActions::Ready { items, loading, token: active, .. }, .. }) =
                     this.context_menu.as_mut().filter(|menu| menu.serial == serial) else { return };
-                if *active != token { return; }
+                if active.id() != token.id() { return; }
                 loading.remove(&path);
                 let item = match inner {
                     None => items.get_mut(top),
@@ -186,15 +218,20 @@ impl Explorer {
 
     /// Runs a command of the Explorer part. Windows does the work, past
     /// Papka's journal and Ctrl+Z, as when chosen in Explorer itself.
-    pub(crate) fn run_shell_action(&mut self, token: u64, command: u32, label: String, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub(crate) fn run_shell_action(&mut self, token: Arc<ShellToken>, command: u32, label: String, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.context_menu = None;
         cx.notify();
         #[cfg(windows)]
         {
-            // A command may open a dialog with its own message loop: it
-            // starts from the executor, outside this event handler.
+            // Run on the dedicated Shell STA worker outside the UI thread and
+            // keep `token` alive until invoke finishes.
             cx.spawn(async move |this, cx| {
-                let result = filemanager_core::shell_menu::invoke(token, command);
+                let id = token.id();
+                let result = cx.background_spawn(async move {
+                    let result = filemanager_core::shell_menu::invoke(id, command);
+                    drop(token);
+                    result
+                }).await;
                 let _ = this.update(cx, |this, cx| {
                     match result {
                         Ok(()) => for path in &paths { this.refresh_parent_of(path, cx); },
@@ -288,7 +325,7 @@ impl Explorer {
                 };
                 if filtering && !items.iter().any(matches_item) { return list; }
                 if filtering { list = list.child(caption("Проводник")); }
-                let token = *token;
+                let token_id = token.id();
                 for (index, item) in items.iter().enumerate() {
                     if item.separator {
                         if !filtering { list = list.child(rule()); }
@@ -299,12 +336,12 @@ impl Explorer {
                         list = list.child(Self::cascade_trigger(menu, CascadeKind::Shell(index), ("shell-cascade", index),
                             "fm/command.svg", item.label.clone(), item.enabled, cx));
                     } else {
-                        let (command, label, paths) = (item.command, item.label.clone(), paths.clone());
+                        let (command, label, paths, token) = (item.command, item.label.clone(), paths.clone(), token.clone());
                         list = list.child(Self::shell_row(("shell", index), &item.label, item.enabled && command.is_some(), 0., item.checked, None)
-                            .when_some(command.filter(|_| item.enabled), |row, command| row.menu_action(menu, format!("shell-{token}-{index}"), true, None, cx, move |this, _, _, cx| {
+                            .when_some(command.filter(|_| item.enabled), |row, command| row.menu_action(menu, format!("shell-{token_id}-{index}"), true, None, cx, move |this, _, _, cx| {
                                 if this.context_menu.as_ref().is_some_and(|menu| menu.serial == serial
-                                    && matches!(&menu.shell, ShellActions::Ready { token: active, .. } if *active == token)) {
-                                    this.run_shell_action(token, command, label.clone(), paths.clone(), cx);
+                                    && matches!(&menu.shell, ShellActions::Ready { token: active, .. } if active.id() == token_id)) {
+                                    this.run_shell_action(token.clone(), command, label.clone(), paths.clone(), cx);
                                 }
                             })));
                     }
