@@ -18,7 +18,7 @@ actions!(filemanager, [
     ExtendPageUp, ExtendPageDown, ClipboardCopy, ClipboardCut, ClipboardPaste, UndoLast,
     OpenJump, FilterEnter, FilterSearch, LabelWork, LabelReview, LabelIssued, LabelObsolete, LabelImportant, LabelClear,
     CopyToOther, MoveToOther, NewFile, Terminal, TerminalAdmin, ViewThumbs,
-    VersionRulesTab, VersionRulesTabPrev, UpdateTab, UpdateTabPrev, UpdateAccept,
+    VersionRulesTab, VersionRulesTabPrev, UpdateTab, UpdateTabPrev, UpdateAccept, ConflictTab, ConflictTabPrev,
 ]);
 
 const CONTEXT: &str = "Filemanager";
@@ -112,6 +112,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("enter", UpdateAccept, Some("PapkaUpdate")),
         KeyBinding::new("space", UpdateAccept, Some("PapkaUpdate")),
         KeyBinding::new("escape", DismissOverlay, Some("PapkaUpdate")),
+        KeyBinding::new("tab", ConflictTab, Some("PapkaConflict")),
+        KeyBinding::new("shift-tab", ConflictTabPrev, Some("PapkaConflict")),
         // Only an explicit click on the destructive action deletes a saved project.
         KeyBinding::new("escape", DismissOverlay, Some("PapkaDeleteProject")),
         KeyBinding::new("enter", DismissOverlay, Some("PapkaDeleteProject")),

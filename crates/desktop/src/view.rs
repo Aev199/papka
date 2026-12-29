@@ -2036,6 +2036,12 @@ impl Render for Explorer {
             .on_action(cx.listener(|this, _: &keys::UpdateAccept, _, cx| {
                 if this.updates.dialog { this.activate_update_focus(cx); }
             }))
+            .on_action(cx.listener(|this, _: &keys::ConflictTab, _, cx| {
+                if let Some(prompt) = this.transfers.pending.as_mut() { prompt.tab(false); cx.notify(); }
+            }))
+            .on_action(cx.listener(|this, _: &keys::ConflictTabPrev, _, cx| {
+                if let Some(prompt) = this.transfers.pending.as_mut() { prompt.tab(true); cx.notify(); }
+            }))
             .on_drag_move::<TabDrag>(cx.listener(|this,event: &gpui::DragMoveEvent<TabDrag>,_,cx| {
                 this.file_drag = false;
                 this.manual_drag.pointer = None;

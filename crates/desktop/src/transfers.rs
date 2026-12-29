@@ -810,11 +810,11 @@ mod tests {
             (PathBuf::from("work/план.dwg"), Err(std::io::Error::other(message.to_string()))),
             (PathBuf::from("work/схема.pdf"), Err(std::io::Error::other(message.to_string()))),
         ];
-        let (copy,_) = crate::transfer_failures(&results("диск заполнен"),false,"Копирование",&first);
+        let (copy,_) = crate::transfer_exec::transfer_failures(&results("диск заполнен"),false,"Копирование",&first);
         assert!(Arc::ptr_eq(&copy[0].route,&copy[1].route));
         state.finish("Скопировано: 0".into(),first,copy);
         state.finish("Скопировано: 1".into(),"other".into(),Vec::new());
-        let (moved,_) = crate::transfer_failures(&results("нет доступа"),false,"Перемещение",&second);
+        let (moved,_) = crate::transfer_exec::transfer_failures(&results("нет доступа"),false,"Перемещение",&second);
         state.finish("Перемещено: 0".into(),second,moved);
         let report = state.report.as_ref().unwrap();
         let text = failures_text(&report.title,&report.failures);
