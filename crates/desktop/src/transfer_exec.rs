@@ -481,11 +481,11 @@ impl Explorer {
 
     pub(crate) fn cancel_transfer(&mut self,id:u64,cx:&mut Context<Self>) {
         if id==0 {
-            if self.transfers.live.as_ref().is_some_and(|live| live.action == "Распаковка") {
+            if self.transfers.live.as_ref().is_some_and(|live| matches!(live.action, "Распаковка" | "Упаковка")) {
                 if let Some(control) = &self.transfers.control {
                     control.set_paused(false);
                     control.cancel();
-                    self.status = "Запрошена отмена распаковки…".into();
+                    self.status = "Запрошена отмена операции с архивом…".into();
                 }
                 cx.notify();
             } else { self.cancel_copy(cx); }

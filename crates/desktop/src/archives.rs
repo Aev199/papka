@@ -170,6 +170,84 @@ impl Explorer {
         cx.notify();
     }
 
+    /// Packs selected real files and folders into a new `.zip` archive beside them.
+    pub(crate) fn create_zip_from(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() { return; }
+        if Self::any_in_archive(&paths) {
+            self.status = READ_ONLY.into();
+            cx.notify();
+            return;
+        }
+        let Some(target) = paths[0].parent().map(Path::to_path_buf) else { return };
+        if self.refuse_in_archive(&target, cx) { return; }
+        if self.transfers.occupied() {
+            self.status = "Выполняется другая операция, дождитесь её завершения".into();
+            cx.notify();
+            return;
+        }
+        let archive_name = archive::default_zip_name(&paths);
+        let control = Arc::new(CopyControl::default());
+        self.transfers.busy = true;
+        self.transfers.copying = true;
+        self.transfers.control = Some(control.clone());
+        self.start_transfer_progress("Упаковка", target.clone(), cx);
+        self.status = format!("Упаковка в {archive_name}…");
+
+        let folder = target.clone();
+        let name_for_task = archive_name.clone();
+        let task = cx.background_spawn(async move {
+            archive::create_zip(&paths, &folder, &name_for_task, &control)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.transfers.busy = false;
+                this.transfers.copying = false;
+                this.transfers.control = None;
+                this.transfers.fraction = None;
+                let (title, failures) = match result {
+                    Ok(created) => {
+                        let title = format!("Создан архив: {}", browser::display_name(&created));
+                        this.record_undo(crate::Undo {
+                            receipts: Vec::new(),
+                            unavailable: true,
+                            label: format!("архив «{}»", browser::display_name(&created)),
+                        });
+                        this.motion.flash([created.clone()]);
+                        if this.pane_path(this.active_side()) == target {
+                            this.selected = Some(created);
+                            this.marked.clear();
+                        }
+                        (title, Vec::new())
+                    }
+                    Err(error) if crate::transfers::is_cancellation(&error) => {
+                        ("Упаковка отменена".into(), Vec::new())
+                    }
+                    Err(error) => (
+                        "Ошибка упаковки".into(),
+                        vec![crate::transfers::Failure {
+                            route: crate::transfers::failure_route("Упаковка", &target),
+                            path: target.join(&archive_name),
+                            error: error.to_string(),
+                        }],
+                    ),
+                };
+                this.forget_sizes(&target);
+                this.load_directory(target.clone(), true, cx);
+                this.status = title.clone();
+                if let Some(id) = this.transfers.finish(title, target, failures) {
+                    cx.spawn(async move |weak, cx| {
+                        cx.background_executor().timer(std::time::Duration::from_secs(6)).await;
+                        let _ = weak.update(cx, |this, cx| { this.transfers.dismiss(id); cx.notify(); });
+                    }).detach();
+                }
+                this.start_queued(cx);
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
     /// A file in an archive opens from a temporary copy.
     pub(crate) fn open_from_archive(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let Some((archive_path, items)) = one_archive(std::slice::from_ref(&path)) else { return };

@@ -432,6 +432,151 @@ fn extract_unguarded(archive: &Path, selected: &[String], target: &Path,
     publish_tops(&publish_list, target)
 }
 
+/// Default archive file name for a selection of items.
+pub fn default_zip_name(sources: &[PathBuf]) -> String {
+    let base = match sources {
+        [single] => {
+            if single.is_dir() {
+                single.file_name().map(|n| n.to_string_lossy().into_owned())
+            } else {
+                single.file_stem().or_else(|| single.file_name()).map(|n| n.to_string_lossy().into_owned())
+            }
+        }
+        [first, ..] => first.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()),
+        [] => None,
+    }
+    .filter(|name| !name.trim().is_empty())
+    .unwrap_or_else(|| "Архив".to_owned());
+    let cleaned = base.trim_end_matches([' ', '.']);
+    let stem = if cleaned.is_empty() { "Архив" } else { cleaned };
+    if stem.to_ascii_lowercase().ends_with(".zip") {
+        stem.to_owned()
+    } else {
+        format!("{stem}.zip")
+    }
+}
+
+/// Creates a `.zip` archive in `destination_dir` from `sources` (files and
+/// folders). Writes to a temporary file first and publishes atomically without
+/// overwriting an existing archive. Symlinks are skipped to avoid loops.
+pub fn create_zip(
+    sources: &[PathBuf],
+    destination_dir: &Path,
+    archive_name: &str,
+    control: &CopyControl,
+) -> io::Result<PathBuf> {
+    if sources.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "не выбраны файлы для архива"));
+    }
+    let file_name = if archive_name.to_ascii_lowercase().ends_with(".zip") {
+        archive_name.to_owned()
+    } else {
+        format!("{archive_name}.zip")
+    };
+    crate::operations::validate_leaf_name(&file_name)?;
+    if sources.iter().any(|path| is_inside(path)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "нельзя упаковать файлы прямо из открытого архива"));
+    }
+    if is_inside(destination_dir) || (is_archive_name(destination_dir) && destination_dir.is_file()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "папка назначения находится внутри архива"));
+    }
+
+    let mut entries: Vec<(PathBuf, String, bool, u64)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut seen_names: HashSet<String> = HashSet::new();
+    for source in sources {
+        control.check()?;
+        let meta = fs::symlink_metadata(source)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let root_name = source
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "некорректный путь источника"))?;
+        if meta.is_file() {
+            let clean_name = clean(&root_name);
+            if !clean_name.is_empty() && seen_names.insert(clean_name.clone()) {
+                total_bytes = total_bytes.saturating_add(meta.len());
+                entries.push((source.clone(), clean_name, false, meta.len()));
+            }
+        } else if meta.is_dir() {
+            for walked in walkdir::WalkDir::new(source).follow_links(false) {
+                control.check()?;
+                let entry = walked.map_err(io::Error::other)?;
+                let entry_meta = entry.metadata().map_err(io::Error::other)?;
+                if entry_meta.file_type().is_symlink() {
+                    continue;
+                }
+                let rel = entry.path().strip_prefix(source).map_err(io::Error::other)?;
+                let rel_text = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let zip_path = if rel_text.is_empty() {
+                    clean(&root_name)
+                } else {
+                    clean(&format!("{root_name}/{rel_text}"))
+                };
+                if zip_path.is_empty() {
+                    continue;
+                }
+                if entry_meta.is_dir() {
+                    if seen_names.insert(format!("{zip_path}/")) {
+                        entries.push((entry.path().to_path_buf(), format!("{zip_path}/"), true, 0));
+                    }
+                } else if entry_meta.is_file() && seen_names.insert(zip_path.clone()) {
+                    total_bytes = total_bytes.saturating_add(entry_meta.len());
+                    entries.push((entry.path().to_path_buf(), zip_path, false, entry_meta.len()));
+                }
+                if entries.len() > MAX_ENTRIES {
+                    return Err(limit_error());
+                }
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "нет доступных файлов для упаковки"));
+    }
+
+    let first_source = &sources[0];
+    control.begin_archive(first_source, total_bytes);
+
+    let temp = tempfile::NamedTempFile::new_in(destination_dir)?;
+    let mut writer = zip::ZipWriter::new(temp);
+    let file_options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let mut buffer = [0u8; 64 * 1024];
+
+    for (src_path, zip_path, is_dir, _size) in entries {
+        control.check()?;
+        if is_dir {
+            writer.add_directory(zip_path, file_options).map_err(zip_error)?;
+            continue;
+        }
+        writer.start_file(zip_path, file_options).map_err(zip_error)?;
+        let mut reader = fs::File::open(&src_path)?;
+        loop {
+            control.check()?;
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            writer.write_all(&buffer[..read])?;
+            control.add_copied_bytes(read as u64);
+        }
+    }
+
+    let mut temp = writer.finish().map_err(zip_error)?;
+    temp.as_file_mut().flush()?;
+    control.check()?;
+
+    let final_path = crate::operations::free_destination(destination_dir, Path::new(&file_name), &[]);
+    temp.persist_noclobber(&final_path).map_err(|err| err.error)?;
+    Ok(final_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,5 +781,56 @@ mod tests {
         assert!(safe_relative("a/../b").is_none());
         assert!(safe_relative("C:/x").is_none());
         assert_eq!(safe_relative("a/b?.txt").unwrap(), Path::new("a").join("b_.txt"));
+    }
+
+    #[test]
+    fn default_zip_name_handles_single_and_multiple_items() {
+        assert_eq!(default_zip_name(&[PathBuf::from("Проект/Смета.xlsx")]), "Смета.zip");
+        assert_eq!(default_zip_name(&[PathBuf::from("Проект/Чертежи")]), "Чертежи.zip");
+        assert_eq!(
+            default_zip_name(&[PathBuf::from("Проект/a.txt"), PathBuf::from("Проект/b.txt")]),
+            "Проект.zip"
+        );
+        assert_eq!(default_zip_name(&[]), "Архив.zip");
+    }
+
+    #[test]
+    fn create_zip_round_trips_and_avoids_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Записка.txt");
+        let folder = dir.path().join("Чертежи");
+        let nested = folder.join("Узлы");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(&file, b"hello").unwrap();
+        fs::write(nested.join("Лист 1.dwg"), b"dwg-data").unwrap();
+
+        let control = CopyControl::default();
+        let first = create_zip(&[file.clone(), folder.clone()], dir.path(), "Выдача", &control).unwrap();
+        assert_eq!(first, dir.path().join("Выдача.zip"));
+
+        let second = create_zip(&[file.clone()], dir.path(), "Выдача.zip", &CopyControl::default()).unwrap();
+        assert_eq!(second, dir.path().join("Выдача (2).zip"));
+
+        let out = dir.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let extracted = extract(&first, &["Записка.txt".into(), "Чертежи".into()], &out).unwrap();
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(fs::read(out.join("Записка.txt")).unwrap(), b"hello");
+        assert_eq!(fs::read(out.join("Чертежи/Узлы/Лист 1.dwg")).unwrap(), b"dwg-data");
+    }
+
+    #[test]
+    fn create_zip_rejects_empty_invalid_and_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        fs::write(&file, b"data").unwrap();
+
+        assert!(create_zip(&[], dir.path(), "ok", &CopyControl::default()).is_err());
+        assert!(create_zip(&[file.clone()], dir.path(), "../bad", &CopyControl::default()).is_err());
+
+        let cancelled = CopyControl::default();
+        cancelled.cancel();
+        assert!(create_zip(&[file], dir.path(), "cancel", &cancelled).is_err());
+        assert!(!dir.path().join("cancel.zip").exists());
     }
 }

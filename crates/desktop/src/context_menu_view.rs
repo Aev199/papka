@@ -794,6 +794,17 @@ impl Explorer {
                                 cx.notify();
                             })));
                 }
+                if !in_archive && accepts("Упаковать в ZIP") {
+                    let chosen = if self.is_selected(path) { self.selection() } else { vec![path.clone()] };
+                    let can_zip = !chosen.is_empty() && !Self::any_in_archive(&chosen);
+                    if can_zip {
+                        list = list.child(Self::menu_item("m-create-zip", "fm/archive.svg", "Упаковать в ZIP", "", false, true)
+                            .menu_action(menu, "m-create-zip", true, None, cx, move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.create_zip_from(chosen.clone(), cx);
+                            }));
+                    }
+                }
                 if in_archive {
                     let other = self.browser.other_group(self.browser.active).map(|group| self.pane_path(group))
                         .filter(|folder| !filemanager_core::archive::is_inside(folder) && filemanager_core::archive::split(folder).is_none());
