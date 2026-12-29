@@ -74,7 +74,7 @@ const MAX_WORKERS: usize = 2;
 struct WorkerSlot(Arc<AtomicUsize>);
 impl WorkerSlot {
     fn acquire(workers: &Arc<AtomicUsize>) -> Option<Self> {
-        workers.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+        workers.try_update(Ordering::AcqRel, Ordering::Acquire,
             |n| (n < MAX_WORKERS).then_some(n + 1)).ok()?;
         Some(Self(workers.clone()))
     }

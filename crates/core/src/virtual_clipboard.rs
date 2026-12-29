@@ -1,16 +1,25 @@
 //! OLE clipboard file providers (RDP, virtual Shell items). Materialize into an
 //! owned temporary directory; the application then uses its audited copy queue.
-use std::{io,path::{Path,PathBuf}};
+use std::{io, path::PathBuf};
+#[cfg(any(windows, test))]
+use std::path::Path;
 
 #[derive(Clone,Copy,Debug)]
-pub struct Ticket {sequence:u32,prefer_streams:bool}
+pub struct Ticket {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    sequence: u32,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    prefer_streams: bool,
+}
 #[derive(Debug)]
 pub struct StagedFiles {_directory:tempfile::TempDir,paths:Vec<PathBuf>}
 impl StagedFiles {pub fn paths(&self)->&[PathBuf] {&self.paths}}
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn virtual_format(mut available:impl FnMut(&str)->bool)->bool {
     ["FileGroupDescriptorW","FileGroupDescriptor"].into_iter().any(&mut available)
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 fn unchanged(expected:u32,actual:u32)->io::Result<()> {
     if expected==0 || actual!=expected {
         Err(io::Error::new(io::ErrorKind::Interrupted,"Буфер обмена изменился; скопируйте файлы ещё раз"))
@@ -35,8 +44,11 @@ impl Ticket {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
 struct Descriptor {path:PathBuf,directory:bool,size:Option<u64>,modified:Option<u64>,attributes:u32}
+#[cfg_attr(not(windows), allow(dead_code))]
 fn bad_descriptor()->io::Error {io::Error::new(io::ErrorKind::InvalidData,"Некорректный список виртуальных файлов")}
+#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_descriptors(bytes:&[u8])->io::Result<Vec<Descriptor>> {
     let count=u32::from_le_bytes(bytes.get(..4).ok_or_else(bad_descriptor)?.try_into().unwrap())as usize;
     if count==0 || count>100_000 || bytes.len()<4+count*592 {return Err(bad_descriptor());}

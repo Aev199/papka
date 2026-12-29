@@ -56,11 +56,12 @@ impl Explorer {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DELAY).await;
             let _ = this.update(cx, |this, cx| {
-                let Some(spring) = this.spring.as_ref().filter(|spring| spring.generation == generation) else { return };
+                if !this.spring.as_ref().is_some_and(|spring| spring.generation == generation) { return; }
                 if !this.dragging_files(cx) { this.spring = None; return; }
+                let Some(spring) = this.spring.as_mut() else { return };
                 let target = spring.target.clone();
                 // Fired once; the same target does not re-arm until left.
-                this.spring.as_mut().unwrap().generation = 0;
+                spring.generation = 0;
                 match target {
                     SpringTarget::Folder(side, folder) => {
                         if this.pane_path(side) != folder { this.navigate_side(side, &folder, None, cx); }

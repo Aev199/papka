@@ -142,7 +142,14 @@ fn modal_backdrop_for(light: bool) -> gpui::Rgba {
 
 /// Consistent keyboard focus border color for action buttons in dialogs.
 pub fn focus_ring(on_accent: bool) -> gpui::Rgba {
-    rgb(if on_accent { SELECTION_TEXT } else { ACCENT })
+    focus_ring_for(is_light(), on_accent)
+}
+
+fn focus_ring_for(light: bool, on_accent: bool) -> gpui::Rgba {
+    let (dark_scheme, light_scheme) = accents();
+    let scheme = if light { light_scheme } else { dark_scheme };
+    let token = if on_accent { if light { TEXT } else { SELECTION_TEXT } } else { ACCENT };
+    gpui::rgb(resolve_with(light, scheme, token))
 }
 
 /// Keys of the saved schemes in the settings database.
@@ -177,4 +184,17 @@ fn modal_backdrop_is_lighter_in_light_theme() {
     let dark = modal_backdrop_for(false);
     assert!(light.alpha > 0.15 && light.alpha < dark.alpha);
     assert!(dark.alpha < 0.6);
+}
+
+#[test]
+fn focus_ring_contrasts_with_dialog_and_primary_fill_in_both_themes() {
+    for light in [false, true] {
+        let raised = gpui::rgb(resolve_with(light, 0, RAISED));
+        let selected = gpui::rgb(resolve_with(light, 0, SELECTED));
+        for on_accent in [false, true] {
+            let ring = focus_ring_for(light, on_accent);
+            assert_ne!(ring, raised);
+            assert_ne!(ring, selected);
+        }
+    }
 }

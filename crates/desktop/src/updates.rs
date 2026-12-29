@@ -48,6 +48,33 @@ enum Outcome {
     Failed(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UpdateAction { Skip, Close, Update, Restart, DownloadBrowser, OpenPage, Retry }
+
+impl UpdateAction {
+    pub(crate) fn is_primary(self) -> bool {
+        matches!(self, Self::Update | Self::Restart | Self::DownloadBrowser | Self::Retry)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct UpdateDialogState {
+    pub phase: Phase,
+    pub focus: Option<UpdateAction>,
+    pub has_page: bool,
+}
+
+pub(crate) fn dialog_actions(phase: &Phase, has_page: bool) -> Vec<UpdateAction> {
+    match phase {
+        Phase::Available(_) => vec![UpdateAction::Skip, UpdateAction::Close, UpdateAction::Update],
+        Phase::Ready(_) | Phase::RolledBack => vec![UpdateAction::Close, UpdateAction::Restart],
+        Phase::Blocked(_) => vec![UpdateAction::Close, UpdateAction::DownloadBrowser],
+        Phase::Failed(_) if has_page => vec![UpdateAction::OpenPage, UpdateAction::Close, UpdateAction::Retry],
+        Phase::Failed(_) => vec![UpdateAction::Close, UpdateAction::Retry],
+        Phase::Idle | Phase::Checking | Phase::Downloading { .. } => Vec::new(),
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Updates {
     pub(crate) phase: Phase,
@@ -55,6 +82,7 @@ pub(crate) struct Updates {
     pub(crate) auto: bool,
     skipped: Option<String>,
     pub(crate) dialog: bool,
+    pub(crate) dialog_focus: Option<UpdateAction>,
     /// The update being installed, for a retry after a failure.
     offered: Option<Update>,
     /// Result line for a check asked for by hand.
@@ -88,6 +116,26 @@ impl Updates {
             skipped: value(SKIPPED_KEY),
             ..Updates::default()
         }
+    }
+
+    pub(crate) fn has_offered_page(&self) -> bool {
+        self.offered.is_some()
+    }
+
+    pub(crate) fn tab_focus(&mut self, reverse: bool) {
+        let actions = dialog_actions(&self.phase, self.offered.is_some());
+        if actions.is_empty() {
+            self.dialog_focus = None;
+            return;
+        }
+        let next = match self.dialog_focus.and_then(|current| actions.iter().position(|&a| a == current)) {
+            None => actions.last().copied(),
+            Some(index) => {
+                let step = if reverse { actions.len() - 1 } else { 1 };
+                actions.get((index + step) % actions.len()).copied()
+            }
+        };
+        self.dialog_focus = next;
     }
 
     pub(crate) fn previous_exists() -> bool {
@@ -139,12 +187,18 @@ impl Explorer {
             // still reports the old version, so a check would offer the same
             // update again. The pending restart is what is left to do.
             Phase::Ready(_) | Phase::RolledBack => {
-                if manual { self.updates.dialog = true; self.about_open = false; cx.notify(); }
+                if manual {
+                    self.updates.dialog = true;
+                    self.updates.dialog_focus = None;
+                    self.about_open = false;
+                    cx.notify();
+                }
                 return;
             }
             _ => {}
         }
         self.updates.phase = Phase::Checking;
+        self.updates.dialog_focus = None;
         self.updates.note = None;
         let channel = self.updates.channel;
         // A skipped version is passed over, not allowed to hide newer ones.
@@ -199,6 +253,7 @@ impl Explorer {
                 // Something else moved on meanwhile (a rollback): keep it.
                 if !matches!(this.updates.phase, Phase::Checking) { return; }
                 this.updates.phase = Phase::Idle;
+                this.updates.dialog_focus = None;
                 if channel != this.updates.channel {
                     cx.notify();
                     return;
@@ -226,12 +281,40 @@ impl Explorer {
         cx.notify();
     }
 
+    pub(crate) fn close_update_dialog(&mut self, cx: &mut Context<Self>) {
+        self.updates.dialog = false;
+        self.updates.dialog_focus = None;
+        cx.notify();
+    }
+
+    pub(crate) fn activate_update_focus(&mut self, cx: &mut Context<Self>) {
+        let Some(action) = self.updates.dialog_focus else { return };
+        if !dialog_actions(&self.updates.phase, self.updates.offered.is_some()).contains(&action) {
+            self.updates.dialog_focus = None;
+            cx.notify();
+            return;
+        }
+        match action {
+            UpdateAction::Skip => self.skip_update(cx),
+            UpdateAction::Close => self.close_update_dialog(cx),
+            UpdateAction::Update | UpdateAction::Retry => self.download_update(cx),
+            UpdateAction::Restart => self.restart_for_update(cx),
+            UpdateAction::DownloadBrowser => self.download_in_browser(cx),
+            UpdateAction::OpenPage => {
+                if let Some(found) = &self.updates.offered {
+                    cx.open_url(&found.page);
+                }
+            }
+        }
+    }
+
     /// Opens the release in the browser (the one program allowed out) and
     /// watches Downloads until the file arrives.
     pub(crate) fn download_in_browser(&mut self, cx: &mut Context<Self>) {
         let channel = self.updates.channel;
         cx.open_url(&update::browser_url(channel));
         self.updates.dialog = false;
+        self.updates.dialog_focus = None;
         self.updates.phase = Phase::Idle;
         self.status = "Скачайте Papka.exe в браузере — Папка заметит его в «Загрузках» и предложит установить".into();
         if std::mem::replace(&mut self.updates.watching, true) { cx.notify(); return; }
@@ -270,6 +353,7 @@ impl Explorer {
                         this.status = format!("Найдена скачанная версия {}", found.version);
                         this.updates.phase = Phase::Available(found);
                         this.updates.dialog = true;
+                        this.updates.dialog_focus = None;
                         cx.notify();
                     }
                     true
@@ -288,6 +372,7 @@ impl Explorer {
         }
         self.updates.phase = Phase::Idle;
         self.updates.dialog = false;
+        self.updates.dialog_focus = None;
         cx.notify();
     }
 
@@ -299,6 +384,7 @@ impl Explorer {
             _ => return,
         };
         self.updates.offered = Some(found.clone());
+        self.updates.dialog_focus = None;
         if !cfg!(windows) {
             self.updates.phase = Phase::Failed("Обновление устанавливается только в Windows-версии".into());
             cx.notify();
@@ -342,6 +428,7 @@ impl Explorer {
                     Err(error) => Phase::Failed(format!("Обновление не установлено: {error}")),
                 };
                 this.updates.dialog = true;
+                this.updates.dialog_focus = None;
                 cx.notify();
             });
         }).detach();
@@ -352,6 +439,7 @@ impl Explorer {
     pub(crate) fn restart_for_update(&mut self, cx: &mut Context<Self>) {
         if !self.prepare_exit(false,cx) {
             self.updates.dialog = false;
+            self.updates.dialog_focus = None;
             return;
         }
         let mut handoff = None;
@@ -368,6 +456,7 @@ impl Explorer {
                     let _ = store.cancel_restart(&key);
                 }
                 self.updates.dialog = false;
+                self.updates.dialog_focus = None;
                 self.status = format!("Не удалось перезапустить: {error}. Запустите Papka заново вручную");
                 cx.notify();
             }
@@ -380,6 +469,7 @@ impl Explorer {
             Ok(()) => {
                 self.updates.phase = Phase::RolledBack;
                 self.updates.dialog = true;
+                self.updates.dialog_focus = None;
             }
             Err(error) => self.updates.note = Some(format!("Откат не выполнен: {error}")),
         }
@@ -394,6 +484,7 @@ impl Explorer {
             self.updates.phase = Phase::Idle;
             self.updates.offered = None;
             self.updates.dialog = false;
+            self.updates.dialog_focus = None;
         }
         let auto = auto && !filemanager_core::path_utils::TEST_PROFILE;
         self.updates.auto = auto;
@@ -415,93 +506,98 @@ impl Explorer {
             .cursor_pointer().bg(rgb(ACCENT_SOFT)).text_size(px(12.)).text_color(rgb(TEXT))
             .child(gpui::svg().path("fm/download.svg").size(px(12.)).text_color(rgb(ACCENT)))
             .child(label)
-            .on_click(cx.listener(|this, _, _, cx| { this.updates.dialog = true; this.about_open = false; cx.notify(); }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.updates.dialog = true;
+                this.updates.dialog_focus = None;
+                this.about_open = false;
+                cx.notify();
+            }))
             .into_any_element())
     }
 
-    pub(crate) fn update_dialog(&self, state: &Phase, popup: crate::popup_motion::Phase, cx: &mut Context<Self>) -> AnyElement {
-        let button = |id: &'static str, label: &'static str, primary: bool| {
-            div().id(id).h(px(28.)).px_3().flex().items_center().rounded(px(4.)).cursor_pointer()
-                .when(primary, |button| button.bg(rgb(ACCENT)).text_color(rgb(SELECTION_TEXT)))
-                .when(!primary, |button| button.border_1().border_color(rgb(BORDER_STRONG)).text_color(rgb(TEXT))
-                    .hover(|style| style.bg(rgb(HOVER))))
-                .child(label)
+    pub(crate) fn update_dialog(&self, state: &UpdateDialogState, popup: crate::popup_motion::Phase, cx: &mut Context<Self>) -> AnyElement {
+        use crate::view::{text_button, ButtonKind};
+        let button = |id: &'static str, label: &'static str, action: UpdateAction| {
+            let primary = action.is_primary();
+            text_button(id, label, if primary { ButtonKind::Primary } else { ButtonKind::Ghost })
+                .when(state.focus == Some(action), |button| button.border_2().border_color(focus_ring(primary)))
         };
-        let close = |this: &mut Explorer, cx: &mut Context<Explorer>| { this.updates.dialog = false; cx.notify(); };
+        let close = |this: &mut Explorer, cx: &mut Context<Explorer>| { this.close_update_dialog(cx); };
         let mut card = div().id("update-card").w(px(460.)).max_w_full().p_4().flex().flex_col().gap_3().rounded(px(crate::ui_tokens::OVERLAY_RADIUS))
             .bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG)).shadow(crate::theme::overlay_shadow(true))
-            .text_size(px(13.)).text_color(rgb(TEXT))
+            .text_size(px(crate::ui_tokens::BODY_TEXT)).text_color(rgb(TEXT))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        let heading = |text: String| div().text_size(px(16.)).font_weight(gpui::FontWeight::SEMIBOLD).child(text);
+        let heading = |text: String| div().text_size(px(crate::ui_tokens::DIALOG_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).child(text);
         let notes = |found: &Update| {
             let mut list = div().id("update-notes").max_h(px(220.)).overflow_y_scroll().flex().flex_col().gap_1()
-                .text_size(px(12.)).text_color(rgb(TEXT_MUTED));
+                .text_size(px(crate::ui_tokens::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED));
             if found.notes.is_empty() { list = list.child("Описание изменений не приложено."); }
             for note in found.notes.iter().take(40) { list = list.child(format!("•  {note}")); }
             list
         };
         let current = format!("Сейчас установлена {VERSION}");
-        match state {
+        match &state.phase {
             Phase::Available(found) => {
                 card = card.child(heading(format!("Доступна версия {}{}", found.version, if found.prerelease { " (бета)" } else { "" })))
-                    .child(div().text_size(px(12.)).text_color(rgb(TEXT_DIM)).child(current))
-                    .when(!found.exe_url.starts_with("https://"), |card| card.child(div().text_size(px(12.)).text_color(rgb(TEXT_DIM))
+                    .child(div().text_size(px(crate::ui_tokens::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM)).child(current))
+                    .when(!found.exe_url.starts_with("https://"), |card| card.child(div().text_size(px(crate::ui_tokens::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM))
                         .child(format!("Файл: {}", found.exe_url))))
-                    .when(found.origin == Origin::DownloadedVerified, |card| card.child(div().text_size(px(12.)).text_color(rgb(TEXT_MUTED))
+                    .when(found.origin == Origin::DownloadedVerified, |card| card.child(div().text_size(px(crate::ui_tokens::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
                         .child("Файл сверен с выпуском на GitHub: контрольная сумма совпала.")))
-                    .when(found.origin == Origin::DownloadedUnverified, |card| card.child(div().text_size(px(12.)).text_color(rgb(DANGER))
+                    .when(found.origin == Origin::DownloadedUnverified, |card| card.child(div().text_size(px(crate::ui_tokens::SECONDARY_TEXT)).text_color(rgb(DANGER))
                         .child("Файл не удалось сверить с выпуском: GitHub недоступен. Устанавливайте его, только если сами скачали его со страницы Papka.")))
                     .child(notes(found))
                     .child(div().flex().gap_2().justify_end()
-                        .child(button("update-skip", "Пропустить версию", false).on_click(cx.listener(|this, _, _, cx| this.skip_update(cx))))
-                        .child(button("update-later", "Позже", false).on_click(cx.listener(move |this, _, _, cx| close(this, cx))))
-                        .child(button("update-now", "Обновить", true).on_click(cx.listener(|this, _, _, cx| this.download_update(cx)))));
+                        .child(button("update-skip", "Пропустить версию", UpdateAction::Skip).on_click(cx.listener(|this, _, _, cx| this.skip_update(cx))))
+                        .child(button("update-later", "Позже", UpdateAction::Close).on_click(cx.listener(move |this, _, _, cx| close(this, cx))))
+                        .child(button("update-now", "Обновить", UpdateAction::Update).on_click(cx.listener(|this, _, _, cx| this.download_update(cx)))));
             }
             Phase::Downloading { update: found, done, total } => {
                 let fraction = total.filter(|total| *total > 0).map_or(0., |total| *done as f32 / total as f32).clamp(0., 1.);
                 card = card.child(heading(format!("Загрузка версии {}", found.version)))
                     .child(div().h(px(6.)).w_full().rounded_full().bg(rgb(SURFACE))
                         .child(div().h_full().rounded_full().bg(rgb(ACCENT)).w(gpui::relative(fraction))))
-                    .child(div().text_size(px(12.)).text_color(rgb(TEXT_DIM)).child(match total {
+                    .child(div().text_size(px(crate::ui_tokens::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM)).child(match total {
                         Some(total) => format!("{} из {}", filemanager_core::format::format_size(*done), filemanager_core::format::format_size(*total)),
                         None => filemanager_core::format::format_size(*done),
                     }))
-                    .child(div().text_size(px(12.)).text_color(rgb(TEXT_MUTED)).child("Можно продолжать работу: файл проверяется по контрольной сумме и заменяет программу только целиком."));
+                    .child(div().text_size(px(crate::ui_tokens::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child("Можно продолжать работу: файл проверяется по контрольной сумме и заменяет программу только целиком."));
             }
             Phase::Ready(found) => {
                 card = card.child(heading(format!("Версия {} установлена", found.version)))
-                    .child(div().text_size(px(12.)).text_color(rgb(TEXT_MUTED))
+                    .child(div().text_size(px(crate::ui_tokens::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
                         .child("Она запустится после перезапуска. Вкладки и панели сохранятся. Прежняя версия оставлена рядом — её можно вернуть в «О программе»."))
-                    .when_some(self.updates.note.clone(), |card, note| card.child(div().text_size(px(12.)).text_color(rgb(TEXT_DIM)).child(note)))
+                    .when_some(self.updates.note.clone(), |card, note| card.child(div().text_size(px(crate::ui_tokens::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM)).child(note)))
                     .child(div().flex().gap_2().justify_end()
-                        .child(button("update-later", "Позже", false).on_click(cx.listener(move |this, _, _, cx| close(this, cx))))
-                        .child(button("update-restart", "Перезапустить", true).on_click(cx.listener(|this, _, _, cx| this.restart_for_update(cx)))));
+                        .child(button("update-later", "Позже", UpdateAction::Close).on_click(cx.listener(move |this, _, _, cx| close(this, cx))))
+                        .child(button("update-restart", "Перезапустить", UpdateAction::Restart).on_click(cx.listener(|this, _, _, cx| this.restart_for_update(cx)))));
             }
             Phase::Blocked(reason) => {
                 card = card.child(heading("Нет доступа к GitHub".into()))
-                    .child(div().text_size(px(12.)).text_color(rgb(TEXT_MUTED)).child(
+                    .child(div().text_size(px(crate::ui_tokens::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child(
                         "Похоже, выход в интернет разрешён только браузеру. Скачайте Papka.exe в браузере — Папка заметит файл в «Загрузках» и предложит установить его."))
-                    .child(div().text_size(px(11.)).text_color(rgb(TEXT_DIM)).child(reason.clone()))
+                    .child(div().text_size(px(crate::ui_tokens::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).child(reason.clone()))
                     .child(div().flex().gap_2().justify_end()
-                        .child(button("update-later", "Закрыть", false).on_click(cx.listener(move |this, _, _, cx| close(this, cx))))
-                        .child(button("update-browser", "Скачать в браузере", true).on_click(cx.listener(|this, _, _, cx| this.download_in_browser(cx)))));
+                        .child(button("update-later", "Закрыть", UpdateAction::Close).on_click(cx.listener(move |this, _, _, cx| close(this, cx))))
+                        .child(button("update-browser", "Скачать в браузере", UpdateAction::DownloadBrowser).on_click(cx.listener(|this, _, _, cx| this.download_in_browser(cx)))));
             }
             Phase::RolledBack => {
                 card = card.child(heading("Предыдущая версия возвращена".into()))
-                    .child(div().text_size(px(12.)).text_color(rgb(TEXT_MUTED)).child("Она запустится после перезапуска. Откат можно отменить тем же способом."))
+                    .child(div().text_size(px(crate::ui_tokens::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child("Она запустится после перезапуска. Откат можно отменить тем же способом."))
                     .child(div().flex().gap_2().justify_end()
-                        .child(button("update-later", "Позже", false).on_click(cx.listener(move |this, _, _, cx| close(this, cx))))
-                        .child(button("update-restart", "Перезапустить", true).on_click(cx.listener(|this, _, _, cx| this.restart_for_update(cx)))));
+                        .child(button("update-later", "Позже", UpdateAction::Close).on_click(cx.listener(move |this, _, _, cx| close(this, cx))))
+                        .child(button("update-restart", "Перезапустить", UpdateAction::Restart).on_click(cx.listener(|this, _, _, cx| this.restart_for_update(cx)))));
             }
             Phase::Failed(error) => {
-                let page = self.updates.offered.as_ref().map(|found| found.page.clone());
                 card = card.child(heading("Обновление не удалось".into()))
-                    .child(div().text_size(px(12.)).text_color(rgb(DANGER)).child(error.clone()))
+                    .child(div().text_size(px(crate::ui_tokens::SECONDARY_TEXT)).text_color(rgb(DANGER)).child(error.clone()))
                     .child(div().flex().gap_2().justify_end()
-                        .when_some(page, |row, page| row.child(button("update-page", "Страница выпуска", false)
-                            .on_click(move |_, _, cx| cx.open_url(&page))))
-                        .child(button("update-later", "Закрыть", false).on_click(cx.listener(move |this, _, _, cx| close(this, cx))))
-                        .child(button("update-retry", "Повторить", true).on_click(cx.listener(|this, _, _, cx| this.download_update(cx)))));
+                        .when(state.has_page, |row| row.child(button("update-page", "Страница выпуска", UpdateAction::OpenPage)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(found) = &this.updates.offered { cx.open_url(&found.page); }
+                            }))))
+                        .child(button("update-later", "Закрыть", UpdateAction::Close).on_click(cx.listener(move |this, _, _, cx| close(this, cx))))
+                        .child(button("update-retry", "Повторить", UpdateAction::Retry).on_click(cx.listener(|this, _, _, cx| this.download_update(cx)))));
             }
             Phase::Idle | Phase::Checking => return div().into_any_element(),
         }
@@ -515,5 +611,64 @@ impl Explorer {
             .child(card.mt(px(-8. * (1. - popup.alpha))))
             .when(popup.closing, |view| view.child(crate::popup_motion::shield()));
         backdrop.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_update() -> Update {
+        Update {
+            version: "0.2.0".into(),
+            commit: "0000000".into(),
+            prerelease: false,
+            exe_url: "https://example.invalid/Papka.exe".into(),
+            page: "https://example.invalid/release".into(),
+            sha256: "00".into(),
+            notes: Vec::new(),
+            origin: Origin::Release,
+        }
+    }
+
+    #[test]
+    fn update_dialog_focus_cycles_and_clears_across_phases() {
+        let mut updates = Updates::default();
+        updates.phase = Phase::Available(sample_update());
+        updates.tab_focus(false);
+        assert_eq!(updates.dialog_focus, Some(UpdateAction::Update));
+        updates.tab_focus(false);
+        assert_eq!(updates.dialog_focus, Some(UpdateAction::Skip));
+        updates.tab_focus(false);
+        assert_eq!(updates.dialog_focus, Some(UpdateAction::Close));
+        updates.tab_focus(true);
+        assert_eq!(updates.dialog_focus, Some(UpdateAction::Skip));
+
+        updates.phase = Phase::Ready(sample_update());
+        updates.tab_focus(false);
+        assert_eq!(updates.dialog_focus, Some(UpdateAction::Restart));
+        updates.tab_focus(true);
+        assert_eq!(updates.dialog_focus, Some(UpdateAction::Close));
+
+        updates.phase = Phase::Failed("err".into());
+        updates.offered = None;
+        updates.dialog_focus = Some(UpdateAction::OpenPage);
+        updates.tab_focus(false);
+        assert_eq!(updates.dialog_focus, Some(UpdateAction::Retry));
+        updates.tab_focus(true);
+        assert_eq!(updates.dialog_focus, Some(UpdateAction::Close));
+
+        updates.offered = Some(sample_update());
+        updates.dialog_focus = None;
+        updates.tab_focus(false);
+        assert_eq!(updates.dialog_focus, Some(UpdateAction::Retry));
+        updates.tab_focus(false);
+        assert_eq!(updates.dialog_focus, Some(UpdateAction::OpenPage));
+        updates.tab_focus(false);
+        assert_eq!(updates.dialog_focus, Some(UpdateAction::Close));
+
+        updates.phase = Phase::Downloading { update: sample_update(), done: 10, total: Some(100) };
+        updates.tab_focus(false);
+        assert_eq!(updates.dialog_focus, None);
     }
 }

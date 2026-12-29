@@ -66,7 +66,7 @@ pub(crate) fn blocks_input(layers:&[(bool,bool)])->bool {
 pub(crate) struct Surfaces {
     pub menu:Presence<crate::ContextMenu>,pub about:Presence<()>,pub prompt:Presence<Prompt>,
     pub comparison:Presence<crate::compare::Comparison>,pub bulk:Presence<Bulk>,pub conflict:Presence<Conflict>,
-    pub update:Presence<crate::updates::Phase>,pub transfer:Presence<crate::transfer_panel::TransferPanelPresentation>,
+    pub update:Presence<crate::updates::UpdateDialogState>,pub transfer:Presence<crate::transfer_panel::TransferPanelPresentation>,
     pub tour:Presence<usize>,pub versions:Presence<crate::version_rules::Editing>,
     pub interface:Clock,
     pub palette:Option<crate::interface::Palette>,pub settings:Option<crate::interface::Settings>,

@@ -7,10 +7,15 @@ use crate::Explorer;
 
 #[derive(Default)]
 pub(crate) struct NetworkState {
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub shares: Vec<Share>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub scanning: Option<Arc<AtomicBool>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub scanned: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub limited: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub errors: Vec<u32>,
     pub(crate) listing_reads: usize,
     pub(crate) deferred_refresh: std::collections::HashSet<PathBuf>,
@@ -48,6 +53,7 @@ impl NetworkState {
     }
 }
 impl Explorer {
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn discover_network(&mut self,cx:&mut Context<Self>) {
         if let Some(cancel)=&self.network.scanning {
             cancel.store(true,Ordering::Release);
@@ -79,6 +85,7 @@ impl Explorer {
         cx.notify();
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn connect_network_address(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         self.network.invalidate_open();
         self.address_editing=Some(self.active_side());

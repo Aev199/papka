@@ -500,12 +500,19 @@ impl Transfers {
     pub(crate) fn start_job(&mut self,action:&'static str,zone:&DropZone,target:PathBuf,copy:bool,numbered:bool,skipped:Option<String>,import:Option<Arc<filemanager_core::virtual_clipboard::StagedFiles>>)->u64 {
         self.sequence=self.sequence.wrapping_add(1);
         let id=self.sequence;
-        self.begin(action,target.clone());
-        let live=self.live.as_ref().unwrap().clone();
+        if self.report.as_ref().is_some_and(|report| report.failures.is_empty()) { self.report = None; }
+        self.panel_hidden = false;
+        let live = Live { action, target: target.clone(), phase: String::new(), processed: 0, total: 0, bytes: 0, total_bytes: 0,
+            left: None, current: None };
+        self.live = Some(live.clone());
         self.running.push(Running{id,live,control:Arc::new(CopyControl::default()),fraction:0.,
             accesses:filemanager_core::transfer_access::transfer(zone.items(),&target,copy,numbered),skipped,import});
         self.refresh_running();
         id
+    }
+
+    pub(crate) fn job_control(&self, id: u64) -> Option<Arc<CopyControl>> {
+        self.running.iter().find(|job| job.id == id).map(|job| job.control.clone())
     }
 
     pub(crate) fn refresh_running(&mut self) {

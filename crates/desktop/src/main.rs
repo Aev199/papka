@@ -1824,7 +1824,7 @@ impl Explorer {
     }
 
     fn start_transfer_progress(&mut self, action: &'static str, target: PathBuf, cx: &mut Context<Self>) {
-        let progress = self.transfers.control.as_ref().unwrap().clone();
+        let Some(progress) = self.transfers.control.clone() else { return };
         self.transfers.fraction = Some(0.0);
         self.transfers.begin(action, target);
         cx.spawn(async move |weak, cx| {
@@ -1905,7 +1905,7 @@ impl Explorer {
         };
         let skipped=self.transfers.skipped_note.take();
         let id=self.transfers.start_job("Копирование",&zone,target.clone(),true,keep_both,skipped,import);
-        let control=self.transfers.running.iter().find(|job|job.id==id).unwrap().control.clone();
+        let Some(control)=self.transfers.job_control(id) else { return };
         self.status="Копирование…".into();
         self.start_job_progress(id,cx);
         let task = cx.background_spawn(async move {
@@ -1967,7 +1967,7 @@ impl Explorer {
         };
         let skipped=self.transfers.skipped_note.take();
         let id=self.transfers.start_job("Перемещение",&zone,target.clone(),false,keep_both,skipped,import);
-        let control=self.transfers.running.iter().find(|job|job.id==id).unwrap().control.clone();
+        let Some(control)=self.transfers.job_control(id) else { return };
         self.start_job_progress(id,cx);
         self.status="Перемещение…".into();
         let task = cx.background_spawn(async move {

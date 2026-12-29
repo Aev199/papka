@@ -291,7 +291,8 @@ impl Explorer {
         if self.cards.inbox_reading.as_ref().is_some_and(|(n, f, _)| n == &name && f == &folder) { return; }
         self.cards.requests = self.cards.requests.wrapping_add(1);
         let request = self.cards.requests;
-        self.cards.open.as_mut().unwrap().inbox_request = request;
+        let Some(open) = self.cards.open.as_mut() else { return };
+        open.inbox_request = request;
         self.cards.inbox_reading = Some((name.clone(), folder.clone(), request));
         let task = cx.background_spawn(async move {
             match inbox::read(&folder) {
@@ -420,8 +421,7 @@ impl Explorer {
     /// Adds a folder to project `name`'s card, open or not. From the
     /// folder's context menu, or the field under the card's folder list.
     pub(crate) fn add_folder_to_project(&mut self, name: &str, path: PathBuf, cx: &mut Context<Self>) {
-        let added = if self.cards.open.as_ref().is_some_and(|open| open.name == name) {
-            let open = self.cards.open.as_mut().unwrap();
+        let added = if let Some(open) = self.cards.open.as_mut().filter(|open| open.name == name) {
             let added = open.card.add_folder(&path);
             self.store_card();
             self.look_at_card_links(cx);

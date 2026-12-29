@@ -23,9 +23,21 @@ pub(crate) fn color(label: Label) -> u32 {
     }
 }
 
+enum LabelWrite {
+    Set {
+        paths: Vec<PathBuf>,
+        label: Option<Label>,
+        done: std::sync::mpsc::SyncSender<std::io::Result<()>>,
+    },
+    Move(Vec<(PathBuf, PathBuf)>),
+    #[cfg(test)]
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
 #[derive(Default)]
 pub(crate) struct LabelState {
     store: Option<Arc<Labels>>,
+    writer: Option<std::sync::mpsc::Sender<LabelWrite>>,
     map: HashMap<String, Label>,
     /// Panes that show only items with a label.
     pub(crate) filters: HashMap<GroupId, Label>,
@@ -36,8 +48,48 @@ pub(crate) struct LabelState {
 impl LabelState {
     pub(crate) fn open() -> LabelState {
         let store = Labels::open(Labels::default_path()).ok().map(Arc::new);
+        Self::from_store(store)
+    }
+
+    pub(crate) fn from_store(store: Option<Arc<Labels>>) -> LabelState {
         let map = store.as_ref().and_then(|store| store.all().ok()).unwrap_or_default();
         LabelState { store, map, ..LabelState::default() }
+    }
+
+    fn send(&mut self, write: LabelWrite) -> std::io::Result<()> {
+        let Some(store) = self.store.clone() else {
+            return Err(std::io::Error::other("база меток недоступна"));
+        };
+        if self.writer.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<LabelWrite>();
+            std::thread::Builder::new().name("papka-labels-writer".into()).spawn(move || {
+                while let Ok(op) = rx.recv() {
+                    match op {
+                        LabelWrite::Set { paths, label, done } => {
+                            let _ = done.send(store.set(&paths, label));
+                        }
+                        LabelWrite::Move(moves) => {
+                            for (from, to) in moves { let _ = store.moved(&from, &to); }
+                        }
+                        #[cfg(test)]
+                        LabelWrite::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })?;
+            self.writer = Some(tx);
+        }
+        let sent = self.writer.as_ref().is_some_and(|tx| tx.send(write).is_ok());
+        if !sent {
+            self.writer = None;
+            return Err(std::io::Error::other("поток сохранения меток остановлен"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retain_groups(&mut self, ids: &[GroupId]) {
+        self.filters.retain(|id, _| ids.contains(id));
     }
 
     pub(crate) fn get(&self, path: &Path) -> Option<Label> {
@@ -69,16 +121,23 @@ impl Explorer {
             (None, 1) => "Метка снята".into(),
             (None, _) => format!("Метки сняты: {count}"),
         };
-        if let Some(store) = self.labels.store.clone() {
-            let task = cx.background_spawn(async move { store.set(&paths, label) });
-            cx.spawn(async move |this, cx| {
-                if let Err(error) = task.await {
-                    let _ = this.update(cx, |this, cx| {
-                        this.status = format!("Метка не сохранена: {error}");
-                        cx.notify();
-                    });
-                }
-            }).detach();
+        if self.labels.store.is_some() {
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+            if let Err(error) = self.labels.send(LabelWrite::Set { paths, label, done: done_tx }) {
+                self.status = format!("Метка не сохранена: {error}");
+            } else {
+                let task = cx.background_spawn(async move {
+                    done_rx.recv().unwrap_or_else(|_| Err(std::io::Error::other("поток сохранения меток остановлен")))
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Err(error) = task.await {
+                        let _ = this.update(cx, |this, cx| {
+                            this.status = format!("Метка не сохранена: {error}");
+                            cx.notify();
+                        });
+                    }
+                }).detach();
+            }
         } else {
             self.status.push_str(" (не сохранится: база меток недоступна)");
         }
@@ -138,10 +197,43 @@ impl Explorer {
             labels::move_in_map(&mut self.labels.map, from, to);
         }
         self.labels.revision += 1;
-        if let Some(store) = self.labels.store.clone() {
-            std::thread::spawn(move || {
-                for (from, to) in moves { let _ = store.moved(&from, &to); }
-            });
+        if self.labels.store.is_some() {
+            let _ = self.labels.send(LabelWrite::Move(moves));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_writes_and_moves_commit_in_fifo_order() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("papka-labels-test-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _clean = CleanDir(dir.clone());
+        let store = Arc::new(Labels::open(dir.join("labels.sqlite3")).unwrap());
+        let mut state = LabelState::from_store(Some(store.clone()));
+        let a = dir.join("alpha.dwg");
+        let b = dir.join("beta.dwg");
+        let (tx1, _rx1) = std::sync::mpsc::sync_channel(1);
+        state.send(LabelWrite::Set { paths: vec![a.clone()], label: Some(Label::Work), done: tx1 }).unwrap();
+        state.send(LabelWrite::Move(vec![(a.clone(), b.clone())])).unwrap();
+        let (tx2, _rx2) = std::sync::mpsc::sync_channel(1);
+        state.send(LabelWrite::Set { paths: vec![b.clone()], label: Some(Label::Issued), done: tx2 }).unwrap();
+        state.send(LabelWrite::Move(vec![(b.clone(), a.clone())])).unwrap();
+        let (tx3, _rx3) = std::sync::mpsc::sync_channel(1);
+        state.send(LabelWrite::Set { paths: vec![a.clone()], label: Some(Label::Review), done: tx3 }).unwrap();
+        let (flush_tx, flush_rx) = std::sync::mpsc::sync_channel(1);
+        state.send(LabelWrite::Flush(flush_tx)).unwrap();
+        flush_rx.recv().unwrap();
+        let all = store.all().unwrap();
+        assert_eq!(all.get(&labels::key(&a)), Some(&Label::Review));
+        assert_eq!(all.get(&labels::key(&b)), None);
     }
 }

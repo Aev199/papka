@@ -638,9 +638,35 @@ fn check_search_keys(win: &mut Window, cx: &mut App, entity: &Entity<Explorer>) 
         wheel(win,cx);
         send_key(win,cx,"down");
         check(cx,overlay,1);
+        if overlay == "update" {
+            send_key(win,cx,"tab");
+            assert_eq!(entity.read(cx).updates.dialog_focus, Some(crate::updates::UpdateAction::Retry));
+            send_key(win,cx,"shift-tab");
+            assert_eq!(entity.read(cx).updates.dialog_focus, Some(crate::updates::UpdateAction::Close));
+        }
         send_key(win,cx,"escape");
         assert!(!entity.read(cx).interface_modal(), "Esc did not dismiss {overlay}");
+        if overlay == "update" {
+            assert_eq!(entity.read(cx).updates.dialog_focus, None);
+        }
     }
+    entity.update(cx, |ui, cx| ui.open_version_rules(win, cx));
+    draw(win, cx);
+    let builtin_before = entity.read(cx).version_editing.as_ref().unwrap().builtin;
+    assert_eq!(entity.read(cx).version_editing.as_ref().unwrap().focus, crate::version_rules::Focus::Input);
+    send_key(win, cx, "tab");
+    assert_eq!(entity.read(cx).version_editing.as_ref().unwrap().focus, crate::version_rules::Focus::Builtin);
+    send_key(win, cx, "space");
+    assert_eq!(entity.read(cx).version_editing.as_ref().unwrap().builtin, !builtin_before);
+    send_key(win, cx, "tab");
+    assert_eq!(entity.read(cx).version_editing.as_ref().unwrap().focus, crate::version_rules::Focus::Cancel);
+    send_key(win, cx, "tab");
+    assert_eq!(entity.read(cx).version_editing.as_ref().unwrap().focus, crate::version_rules::Focus::Save);
+    send_key(win, cx, "shift-tab");
+    assert_eq!(entity.read(cx).version_editing.as_ref().unwrap().focus, crate::version_rules::Focus::Cancel);
+    send_key(win, cx, "escape");
+    assert!(entity.read(cx).version_editing.is_none());
+    assert!(entity.read(cx).focus_handle.is_focused(win));
     // A second document of the same kind must not inherit the first one's
     // scroll position. Read the visible text with a real selection gesture.
     let text = || crate::quick_look::QuickContent::text(std::path::Path::new("sample.txt"), "FIRST\n".repeat(12)+&"LAST\n".repeat(100));

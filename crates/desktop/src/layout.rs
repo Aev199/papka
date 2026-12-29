@@ -36,6 +36,7 @@ pub fn column_motion_extent(logical:f32,viewport:f32,offset:f32,moving:bool)->f3
 }
 /// Widths never depend on viewport size, depth or selection. Horizontal
 /// scrolling is the only response to an overflowing trail.
+#[cfg(test)]
 pub fn column_widths(_width: f32, count: usize, base: f32) -> Vec<f32> {
     vec![base.clamp(COLUMN_MIN, COLUMN_MAX); count]
 }

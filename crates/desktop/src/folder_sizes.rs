@@ -12,6 +12,7 @@ use crate::Explorer;
 
 // Keep I/O bounded even on machines with many cores.
 const MAX_WALKS: usize = 3;
+const MAX_KNOWN: usize = 2048;
 
 #[derive(Default)]
 pub(crate) struct FolderSizes {
@@ -144,12 +145,13 @@ impl FolderSizes {
 
     fn reconcile(&mut self, visible: &HashSet<PathBuf>) {
         if self.visible.as_ref() == Some(visible) { return; }
-        let departed: HashSet<_> = self.visible.iter().flatten().chain(self.scheduled.keys())
-            .filter(|p| !visible.contains(*p)).cloned().collect();
         self.scheduled.retain(|p, _| visible.contains(p));
         // A folder no longer watched must be measured again on return.
-        self.known.retain(|p, _| self.requested.contains(p)
-            || !p.parent().is_some_and(|parent| departed.contains(parent)));
+        self.known.retain(|p, _| {
+            self.requested.contains(p)
+                || self.selection.as_ref().is_some_and(|s| s.folders.contains(p))
+                || p.parent().is_some_and(|parent| visible.contains(parent))
+        });
         self.visible = Some(visible.clone());
         let unwanted: Vec<_> = self.queue.iter().chain(self.running.keys())
             .filter(|path| !self.wanted(path, visible)).cloned().collect();
@@ -209,6 +211,16 @@ impl FolderSizes {
         if token.load(Ordering::Relaxed) { return None; }
         if let Some(s) = &mut self.selection && s.pending.remove(path) { s.add(size); }
         self.known.insert(path.to_path_buf(), Some(size));
+        if self.known.len() > MAX_KNOWN {
+            let visible = self.visible.as_ref();
+            self.known.retain(|p, _| {
+                p == path
+                    || self.requested.contains(p)
+                    || self.running.contains_key(p)
+                    || self.selection.as_ref().is_some_and(|s| s.folders.contains(p))
+                    || visible.is_some_and(|set| p.parent().is_some_and(|parent| set.contains(parent)))
+            });
+        }
         self.revision = self.revision.wrapping_add(1);
         Some(self.requested.remove(path))
     }
@@ -532,5 +544,34 @@ mod tests {
         assert!(!Arc::ptr_eq(&old, &new));
         assert_eq!(state.finish(&p, &old, FolderSize::default()), None);
         assert_eq!(state.finish(&p, &new, FolderSize::default()), Some(true));
+    }
+
+    #[test]
+    fn reconcile_evicts_non_visible_entries_and_caps_known_cache() {
+        let mut state = FolderSizes::default();
+        let search_hit = PathBuf::from("other").join("hit");
+        let visible_child = path("visible");
+        let size = FolderSize { bytes: 42, complete: true, ..Default::default() };
+        state.reconcile(&HashSet::new());
+        state.enqueue(search_hit.clone(), false);
+        let (p, token) = state.next().unwrap();
+        assert_eq!(p, search_hit);
+        state.finish(&p, &token, size);
+        state.known.insert(visible_child.clone(), Some(size));
+
+        state.reconcile(&HashSet::from([PathBuf::from("root")]));
+        assert!(!state.known.contains_key(&search_hit));
+        assert_eq!(state.known.get(&visible_child), Some(&Some(size)));
+
+        for i in 0..(MAX_KNOWN + 10) {
+            state.known.insert(PathBuf::from("stale").join(i.to_string()), Some(size));
+        }
+        let extra = PathBuf::from("stale").join("latest");
+        state.enqueue(extra.clone(), true);
+        let (_, token) = state.next().unwrap();
+        state.finish(&extra, &token, size);
+        assert!(state.known.len() <= MAX_KNOWN);
+        assert_eq!(state.known.get(&extra), Some(&Some(size)));
+        assert_eq!(state.known.get(&visible_child), Some(&Some(size)));
     }
 }

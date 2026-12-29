@@ -43,6 +43,7 @@ impl NewType {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn extension_valid(ext: &str) -> bool {
     ext.starts_with('.') && ext.len() > 1 && ext.len() <= 32
         && ext[1..].chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')

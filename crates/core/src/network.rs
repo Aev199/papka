@@ -1,8 +1,12 @@
 //! Explicit, read-only enumeration of the Windows network provider. No
 //! address/port sweeps, credentials, mappings, or background LAN probing.
-use std::{collections::BTreeMap, path::PathBuf, sync::atomic::{AtomicBool,Ordering}};
+use std::{collections::BTreeMap, path::PathBuf, sync::atomic::AtomicBool};
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 const MAX_SHARES: usize = 256;
+#[cfg_attr(not(windows), allow(dead_code))]
 const MAX_CONTAINERS: usize = 48;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Share {
@@ -31,6 +35,7 @@ pub fn unc_path(text: &str) -> Option<PathBuf> {
     }) { return None; }
     Some(PathBuf::from(normalized.trim_end_matches('\\')))
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 fn insert_share(out: &mut BTreeMap<String, Share>, remote: &str) {
     let Some(path) = unc_path(remote) else { return; };
     let label = path.to_string_lossy().to_string();

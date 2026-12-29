@@ -147,14 +147,17 @@ impl Explorer {
         if self.transfers.edit_busy() {
             return;
         }
-        let current = self.bulk_rename.as_ref().filter(|d| !d.loading).and_then(|d| d.preview.as_ref());
-        if !current.is_some_and(|p| shown.ptr_eq(&Arc::downgrade(p)) && p.can_apply())
+        let Some(preview) = self.bulk_rename.as_ref().filter(|d| !d.loading).and_then(|d| d.preview.as_ref()) else {
+            cx.notify();
+            return;
+        };
+        if !shown.ptr_eq(&Arc::downgrade(preview)) || !preview.can_apply()
             || &*self.bulk_template_input.read(cx).value() != template
         {
             cx.notify();
             return;
         }
-        let paths: Vec<_> = current.unwrap().entries.iter()
+        let paths: Vec<_> = preview.entries.iter()
             .flat_map(|row| [row.source.clone(), row.destination.clone()]).collect();
         if self.transfers.deletion_conflicts(&paths) {
             self.status = "Один из путей занят передачей".into();
@@ -166,9 +169,11 @@ impl Explorer {
             cx.notify();
             return;
         };
-        let dialog = self.bulk_rename.take().unwrap();
+        let Some(preview) = self.bulk_rename.take().and_then(|dialog| dialog.preview) else {
+            return;
+        };
         window.focus(&self.focus_handle, cx);
-        let mut queue = match Arc::unwrap_or_clone(dialog.preview.unwrap()).into_queue() {
+        let mut queue = match Arc::unwrap_or_clone(preview).into_queue() {
             Ok(queue) => queue,
             Err(error) => {
                 self.status = error.to_string();

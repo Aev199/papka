@@ -5823,7 +5823,11 @@ impl Render for Explorer {
             && self.tour.is_none() && !self.updates.dialog && !self.about_open && self.comparison.is_none()
             && preview_frame.is_none() && self.bulk_rename.is_none() && self.bulk_rename_errors.is_empty()
         ).map(|prompt|prompt.id);
-        if conflict_key.is_some() && !self.focus_handle.is_focused(window) {
+        let update_key = self.updates.dialog
+            && !matches!(self.updates.phase, crate::updates::Phase::Idle | crate::updates::Phase::Checking)
+            && self.version_editing.is_none() && self.palette.is_none()
+            && self.settings.is_none() && self.tour.is_none();
+        if (conflict_key.is_some() || update_key) && !self.focus_handle.is_focused(window) {
             window.focus(&self.focus_handle,cx);
         }
         let mut root = div().relative().size_full().flex().flex_col().bg(self.window_material.chrome_bg())
@@ -5833,7 +5837,9 @@ impl Render for Explorer {
             // GPUI resolves bound actions before raw key listeners. While a
             // menu owns the keyboard, Home/End, arrows, Enter and Escape
             // must reach cascade_key without invoking the file-list actions.
-            .key_context(if conflict_key.is_some() { "PapkaConflict" }
+            .key_context(if self.version_editing.is_some() { "PapkaVersionRules" }
+                else if conflict_key.is_some() { "PapkaConflict" }
+                else if update_key { "PapkaUpdate" }
                 else if self.confirm_recycle.is_some() && self.close_error.is_none() { "PapkaDelete" }
                 else if self.project_to_delete.is_some() { "PapkaDeleteProject" }
                 else if self.saving_workspace || self.creating_folder || self.renaming.is_some() { "PapkaNameDialog" }
@@ -5862,6 +5868,21 @@ impl Render for Explorer {
                             }
                         }
                     }
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.version_editing.as_ref().is_some_and(|e| e.focus != crate::version_rules::Focus::Input) {
+                    if !event.is_held && !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
+                        match event.keystroke.key.as_str() {
+                            "space" => this.version_rules_activate(true, window, cx),
+                            "enter" => this.version_rules_activate(false, window, cx),
+                            _ => {}
+                        }
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if update_key {
                     cx.stop_propagation();
                     return;
                 }
@@ -5900,6 +5921,17 @@ impl Render for Explorer {
             .on_action(cx.listener(|this, _: &keys::PreviousSettingsPage, window, cx| this.change_settings_page(2,window,cx)))
             .on_action(cx.listener(|this,_: &keys::SettingsToggle,_,cx|this.settings_toggle(cx)))
             .on_action(cx.listener(|this,_: &keys::SettingsApply,_,cx|this.apply_settings(cx)))
+            .on_action(cx.listener(|this, _: &keys::VersionRulesTab, window, cx| this.version_rules_tab(false, window, cx)))
+            .on_action(cx.listener(|this, _: &keys::VersionRulesTabPrev, window, cx| this.version_rules_tab(true, window, cx)))
+            .on_action(cx.listener(|this, _: &keys::UpdateTab, _, cx| {
+                if this.updates.dialog { this.updates.tab_focus(false); cx.notify(); }
+            }))
+            .on_action(cx.listener(|this, _: &keys::UpdateTabPrev, _, cx| {
+                if this.updates.dialog { this.updates.tab_focus(true); cx.notify(); }
+            }))
+            .on_action(cx.listener(|this, _: &keys::UpdateAccept, _, cx| {
+                if this.updates.dialog { this.activate_update_focus(cx); }
+            }))
             .on_drag_move::<TabDrag>(cx.listener(|this,event: &gpui::DragMoveEvent<TabDrag>,_,cx| {
                 this.file_drag = false;
                 this.manual_drag.pointer = None;
@@ -6219,7 +6251,12 @@ impl Render for Explorer {
             if phase.active {window.request_animation_frame();}
             root=root.child(self.about_panel(phase,cx));
         }
-        let update=(self.updates.dialog && !matches!(self.updates.phase,crate::updates::Phase::Idle|crate::updates::Phase::Checking)).then(||self.updates.phase.clone());
+        let update=(self.updates.dialog && !matches!(self.updates.phase,crate::updates::Phase::Idle|crate::updates::Phase::Checking))
+            .then(||crate::updates::UpdateDialogState{
+                phase:self.updates.phase.clone(),
+                focus:self.updates.dialog_focus,
+                has_page:self.updates.has_offered_page(),
+            });
         if let Some((state,phase))=self.motion.surfaces.update.sample(update,now,animate) {
             if phase.active {window.request_animation_frame();}root=root.child(self.update_dialog(&state,phase,cx));
         }

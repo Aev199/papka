@@ -1,7 +1,7 @@
 //! Manual file ordering: a presentation-only preview, followed by an explicit
 //! same-folder commit. No file operation is dispatched by this module.
 use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::Arc, time::{Duration,Instant}};
-use gpui::{AppContext, Context, Pixels, Point, ScrollHandle, px};
+use gpui::{Context, Pixels, Point, ScrollHandle, px};
 use filemanager_core::{browser::Listing, manual_order::{ManualOrders, reorder}};
 use crate::{Explorer, FileDragInfo, GroupId, list_motion::ListMotion, row_motion::Row};
 

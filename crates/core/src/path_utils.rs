@@ -289,6 +289,7 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Windows 11 22H2+ (build 22621) supports DWMWA_SYSTEMBACKDROP_TYPE (Mica Alt).
 /// Windows 10 and non-Windows platforms stay opaque without transparency artifacts.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn is_mica_supported_build(build: u32) -> bool { build >= 22621 }
 
 #[cfg(windows)]

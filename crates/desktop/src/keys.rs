@@ -18,6 +18,7 @@ actions!(filemanager, [
     ExtendPageUp, ExtendPageDown, ClipboardCopy, ClipboardCut, ClipboardPaste, UndoLast,
     OpenJump, FilterEnter, FilterSearch, LabelWork, LabelReview, LabelIssued, LabelObsolete, LabelImportant, LabelClear,
     CopyToOther, MoveToOther, NewFile, Terminal, TerminalAdmin, ViewThumbs,
+    VersionRulesTab, VersionRulesTabPrev, UpdateTab, UpdateTabPrev, UpdateAccept,
 ]);
 
 const CONTEXT: &str = "Filemanager";
@@ -100,6 +101,17 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("enter", AcceptDeleteChoice, Some("PapkaDelete")),
         KeyBinding::new("tab", ToggleDeleteChoice, Some("PapkaDelete")),
         KeyBinding::new("shift-tab", ToggleDeleteChoice, Some("PapkaDelete")),
+        KeyBinding::new("tab", VersionRulesTab, Some("VersionRules > Input")),
+        KeyBinding::new("shift-tab", VersionRulesTabPrev, Some("VersionRules > Input")),
+        KeyBinding::new("escape", DismissOverlay, Some("VersionRules > Input")),
+        KeyBinding::new("tab", VersionRulesTab, Some("VersionRules")),
+        KeyBinding::new("shift-tab", VersionRulesTabPrev, Some("VersionRules")),
+        KeyBinding::new("escape", DismissOverlay, Some("VersionRules")),
+        KeyBinding::new("tab", UpdateTab, Some("PapkaUpdate")),
+        KeyBinding::new("shift-tab", UpdateTabPrev, Some("PapkaUpdate")),
+        KeyBinding::new("enter", UpdateAccept, Some("PapkaUpdate")),
+        KeyBinding::new("space", UpdateAccept, Some("PapkaUpdate")),
+        KeyBinding::new("escape", DismissOverlay, Some("PapkaUpdate")),
         // Only an explicit click on the destructive action deletes a saved project.
         KeyBinding::new("escape", DismissOverlay, Some("PapkaDeleteProject")),
         KeyBinding::new("enter", DismissOverlay, Some("PapkaDeleteProject")),
@@ -616,6 +628,7 @@ impl Explorer {
 
     /// Mouse selection: plain click selects one item, Ctrl toggles, Shift
     /// selects the range from the anchor.
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn click_entry(
         &mut self,
         side: GroupId,
@@ -743,6 +756,10 @@ impl Explorer {
         self.scroll_handles.retain(|(group, path), _| {
             self.dirs.cache.contains_key(path)
                 || self.browser.group(*group).is_some_and(|g| g.tabs.iter().any(|t| t.pane.path == *path))
+        });
+        self.open_stacks.retain(|(path, _)| {
+            self.dirs.cache.contains_key(path)
+                || self.browser.groups.iter().any(|g| g.tabs.iter().any(|t| t.pane.path == *path))
         });
         let rename = if self.motion.renamed.as_ref().is_some_and(|(from,_)| from.parent() == Some(folder)) {
             self.motion.renamed.take()
@@ -1365,7 +1382,10 @@ impl Explorer {
         // A card in another pane must not consume Esc from this pane's editor.
         if self.card_covers_list() && self.dismiss_project_card(cx) {return;}
         if std::mem::take(&mut self.about_open) {cx.notify();return;}
-        if std::mem::take(&mut self.updates.dialog) {cx.notify();return;}
+        if self.updates.dialog {
+            self.close_update_dialog(cx);
+            return;
+        }
         if self.feed.editing.take().is_some() {
             let handle = self.focus_handle.clone();
             window.focus(&handle, cx);
@@ -1719,6 +1739,7 @@ impl Explorer {
         self.scroll_handles.retain(|(id,_),_|ids.contains(id));
         self.folder_views.retain(|(id,_),_|ids.contains(id));
         self.kinds.retain(&ids);
+        self.labels.retain_groups(&ids);
         self.tab_scroll.retain(|id,_|ids.contains(id));
         self.tab_reveal.retain(|id,_|ids.contains(id));
     }

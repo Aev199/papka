@@ -441,7 +441,8 @@ fn poll(state: &State, config: &Configuration, polled: &mut HashMap<PathBuf, Opt
             changes.directories.insert(root);
             continue;
         };
-        let changed = poll_changes(&previous, polled[&root].as_ref().unwrap());
+        let Some(current) = polled.get(&root).and_then(Option::as_ref) else { continue };
+        let changed = poll_changes(&previous, current);
         // An offline F5 can remove the displayed rows even when no metadata
         // changed. Re-read exactly once when the share becomes available.
         if changed.is_empty() && !restored {

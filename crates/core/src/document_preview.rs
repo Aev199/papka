@@ -90,7 +90,9 @@ fn run(path: &Path) -> windows::core::Result<()> {
     }
     let _apartment = ComApartment;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let ext: Vec<u16> = format!(".{}", path.extension().unwrap().to_string_lossy())
+    let ext = path.extension()
+        .ok_or_else(|| windows::core::Error::new(E_FAIL, "У файла нет расширения для предпросмотра."))?;
+    let ext: Vec<u16> = format!(".{}", ext.to_string_lossy())
         .encode_utf16()
         .chain(Some(0))
         .collect();
@@ -154,7 +156,7 @@ fn run(path: &Path) -> windows::core::Result<()> {
         }
         let title: Vec<u16> = format!(
             "{} — предпросмотр",
-            path.file_name().unwrap().to_string_lossy()
+            path.file_name().map(|name| name.to_string_lossy()).unwrap_or_else(|| path.to_string_lossy())
         )
         .encode_utf16()
         .chain(Some(0))
