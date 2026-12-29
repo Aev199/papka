@@ -60,8 +60,15 @@ impl RenamePreview {
 enum Fragment {
     Literal(String),
     Stem,
+    LowerStem,
+    UpperStem,
     Extension,
+    LowerExtension,
+    UpperExtension,
     Number,
+    NumberPadded(usize),
+    Date,
+    Replace { from: String, to: String },
 }
 #[cfg(windows)]
 fn comparison_key(path: &std::path::Path) -> Vec<u16> {
@@ -110,16 +117,39 @@ fn parse(template: &str) -> io::Result<Vec<Fragment>> {
         let end = token
             .find('}')
             .ok_or_else(|| io::Error::other("Unclosed template token"))?;
-        result.push(match &token[..end] {
+        let name = &token[..end];
+        let fragment = match name {
             "stem" => Fragment::Stem,
+            "lower" => Fragment::LowerStem,
+            "upper" => Fragment::UpperStem,
             "ext" => Fragment::Extension,
+            "ext:lower" => Fragment::LowerExtension,
+            "ext:upper" => Fragment::UpperExtension,
             "n" => Fragment::Number,
+            "date" => Fragment::Date,
+            _ if name.starts_with("n:") => {
+                let width_str = &name[2..];
+                let width = width_str.parse::<usize>().ok()
+                    .filter(|&w| (1..=8).contains(&w))
+                    .ok_or_else(|| io::Error::other("Invalid padding width in {n:00}"))?;
+                Fragment::NumberPadded(width)
+            }
+            _ if name.starts_with("replace:") => {
+                let spec = &name["replace:".len()..];
+                let (from, to) = spec.split_once('=')
+                    .ok_or_else(|| io::Error::other("Use {replace:old=new} syntax"))?;
+                if from.is_empty() {
+                    return Err(io::Error::other("Search text in {replace:old=new} cannot be empty"));
+                }
+                Fragment::Replace { from: from.to_owned(), to: to.to_owned() }
+            }
             _ => {
                 return Err(io::Error::other(
-                    "Use only {stem}, {ext} and {n} template tokens",
+                    "Use only {stem}, {lower}, {upper}, {ext}, {n}, {n:03}, {date} and {replace:old=new} template tokens",
                 ));
             }
-        });
+        };
+        result.push(fragment);
         rest = &token[end + 1..];
     }
     Ok(result)
@@ -182,15 +212,31 @@ fn prepare_preview<'a>(
                     .map(|ext| format!(".{ext}"))
                     .unwrap_or_default()
             };
-            let number = (index + 1).to_string();
+            let number = index + 1;
+            let date_str = meta
+                .modified()
+                .ok()
+                .map(chrono::DateTime::<chrono::Local>::from)
+                .unwrap_or_else(chrono::Local::now)
+                .format("%Y-%m-%d")
+                .to_string();
             let mut new_name = String::new();
             for part in &fragments {
-                new_name.push_str(match part {
-                    Fragment::Literal(text) => text,
-                    Fragment::Stem => stem,
-                    Fragment::Extension => &extension,
-                    Fragment::Number => &number,
-                });
+                match part {
+                    Fragment::Literal(text) => new_name.push_str(text),
+                    Fragment::Stem => new_name.push_str(stem),
+                    Fragment::LowerStem => new_name.push_str(&stem.to_lowercase()),
+                    Fragment::UpperStem => new_name.push_str(&stem.to_uppercase()),
+                    Fragment::Extension => new_name.push_str(&extension),
+                    Fragment::LowerExtension => new_name.push_str(&extension.to_lowercase()),
+                    Fragment::UpperExtension => new_name.push_str(&extension.to_uppercase()),
+                    Fragment::Number => new_name.push_str(&number.to_string()),
+                    Fragment::NumberPadded(width) => {
+                        new_name.push_str(&format!("{number:0width$}"));
+                    }
+                    Fragment::Date => new_name.push_str(&date_str),
+                    Fragment::Replace { from, to } => new_name.push_str(&stem.replace(from, to)),
+                }
             }
             destination = source.with_file_name(&new_name);
             validate_leaf_name(&new_name)?;
@@ -424,5 +470,32 @@ mod tests {
         assert!(queue.run_all()[0].1.is_err());
         assert_eq!(fs::read(a).unwrap(), b"original");
         assert_eq!(fs::read(destination).unwrap(), b"external work");
+    }
+
+    #[test]
+    fn extended_tokens_format_case_padding_date_and_replace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("Draft_One.TXT");
+        let b = tmp.path().join("Draft_Two.TXT");
+        fs::write(&a, b"1").unwrap();
+        fs::write(&b, b"2").unwrap();
+
+        let padded = preview(&[a.clone(), b.clone()], "{n:03}_{lower}{ext:lower}").unwrap();
+        assert_eq!(padded.entries[0].destination.file_name().unwrap(), "001_draft_one.txt");
+        assert_eq!(padded.entries[1].destination.file_name().unwrap(), "002_draft_two.txt");
+
+        let replaced = preview(&[a.clone()], "{replace:Draft=Final}{ext:upper}").unwrap();
+        assert_eq!(replaced.entries[0].destination.file_name().unwrap(), "Final_One.TXT");
+
+        let dated = preview(&[a.clone()], "{date}_{upper}{ext:lower}").unwrap();
+        let name = dated.entries[0].destination.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.ends_with("_DRAFT_ONE.txt"), "got {name}");
+        assert_eq!(name.as_bytes()[4], b'-');
+        assert_eq!(name.as_bytes()[7], b'-');
+
+        assert!(preview(&[a.clone()], "{n:0}").is_err());
+        assert!(preview(&[a.clone()], "{n:99}").is_err());
+        assert!(preview(&[a.clone()], "{replace:=new}").is_err());
+        assert!(preview(&[a], "{replace:missing}").is_err());
     }
 }

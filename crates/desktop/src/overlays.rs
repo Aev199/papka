@@ -539,7 +539,7 @@ impl Explorer {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Массовое переименование"))
                 .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
-                    .child("{stem} — имя, {ext} — расширение с точкой, {n} — номер. До применения файлы не меняются."))
+                    .child("{stem}, {lower}, {upper} — имя; {ext}, {ext:lower} — расширение; {n}, {n:03} — номер; {date} — дата; {replace:а=б}."))
                 .child(Input::new(&self.bulk_template_input))
                 .child(rows)
                 .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM))
