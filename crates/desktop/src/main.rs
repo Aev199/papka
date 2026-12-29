@@ -7,6 +7,8 @@ mod theme;
 mod ui_tokens;
 mod view;
 mod overlays;
+mod inspector_view;
+mod context_menu_view;
 mod bulk_rename;
 mod inspector;
 mod interface;
