@@ -63,8 +63,13 @@ impl Explorer {
 
     pub(crate) fn comparison_view(&self, comparison:&crate::compare::Comparison, phase:crate::popup_motion::Phase, cx: &mut Context<Self>) -> AnyElement {
         use filemanager_core::folder_compare::Difference::*;
+        let content = comparison.content;
         let (to_right, to_left) = (comparison.count(true), comparison.count(false));
         let body: AnyElement = match &comparison.rows {
+            None if content.is_some() => div().p_4().child("Сверяем файлы побайтово… Esc — остановить").into_any_element(),
+            Some(Ok(rows)) if content.is_some() && rows.is_empty() => div().p_4().text_color(rgb(SUCCESS))
+                .child(if content.is_some_and(|s| s.equal > 0) { "Различий в структуре и содержимом файлов не найдено." }
+                    else { "Структура совпадает. Файлов для сверки нет." }).into_any_element(),
             None => div().p_4().text_color(rgb(TEXT_DIM)).child(if comparison.preparing { "Готовим копирование… Esc — отменить" } else { "Сравниваем…" }).into_any_element(),
             Some(Err(error)) => div().p_4().text_color(rgb(DANGER)).child(format!("Сравнить не удалось: {error}")).into_any_element(),
             Some(Ok(rows)) if rows.is_empty() => div().p_4().text_color(rgb(SUCCESS)).child("По именам, размерам и датам различий нет. Допуск по времени — 2 с. Содержимое не проверялось.").into_any_element(),
@@ -81,6 +86,8 @@ impl Explorer {
                             LeftNewer => ("→", SUCCESS, "Слева новее"),
                             RightNewer => ("←", SUCCESS, "Справа новее"),
                             SizeDiffers => ("≠", WARNING, "Разный размер"),
+                            ContentDiffers => ("≠", WARNING, "Разные данные"),
+                            Unchecked => ("?", DANGER, "Не проверено"),
                             TypeDiffers => ("≠", WARNING, "Файл и папка"),
                         };
                         let (left, right) = crate::compare::side_labels(row);
@@ -106,7 +113,17 @@ impl Explorer {
         };
         let request = comparison.request_id;
         let footer = div().p_3().flex_none().flex().flex_col().gap_2().border_t_1().border_color(rgb(BORDER));
-        let footer = if let Some(approval) = comparison.approval {
+        let footer = if let Some(stats) = content {
+            footer.when(matches!(comparison.rows.as_ref(), Some(Ok(_))), |bar| bar.child(
+                div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(if stats.unchecked > 0 { DANGER } else { TEXT_DIM }))
+                    .child(format!("Пары файлов · совпало {} · различается {} · не проверено {}. Только чтение.",
+                        stats.equal, stats.different, stats.unchecked))))
+                .child(div().flex().flex_wrap().justify_end().gap_2()
+                    .child(text_button("comparison-fast", "Вернуться к быстрому сравнению", ButtonKind::Ghost)
+                        .on_click(cx.listener(move |this,_,_,cx| this.rerun_comparison(request,cx))))
+                    .child(text_button("comparison-close", "Закрыть", ButtonKind::Ghost)
+                        .on_click(cx.listener(move |this,_,_,cx| this.close_comparison(request,cx)))))
+        } else if let Some(approval) = comparison.approval {
             let (direction, count, target) = if approval.to_right {
                 ("вправо", to_right, &comparison.right)
             } else { ("влево", to_left, &comparison.left) };
@@ -126,6 +143,8 @@ impl Explorer {
                 .child(div().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
                     .child("Сравнение по имени, размеру и дате. Новые версии заменят старые. Строки ≠ не копируются."))
                 .child(div().flex().flex_wrap().items_center().justify_end().gap_2()
+                    .when(comparison.rows.is_some(), |bar| bar.child(text_button("comparison-content", "Проверить содержимое", ButtonKind::Ghost)
+                        .on_click(cx.listener(move |this,_,_,cx| this.verify_comparison(request,cx)))))
                     .child(text_button("comparison-again", "Сравнить снова", ButtonKind::Ghost)
                         .on_click(cx.listener(move |this,_,_,cx| this.rerun_comparison(request, cx))))
                     .child(text_button("comparison-left", format!("← Скопировать влево ({to_left})"), if to_left > 0 { ButtonKind::Primary } else { ButtonKind::Ghost })
@@ -140,7 +159,7 @@ impl Explorer {
             .shadow(overlay_shadow(true))
             .on_mouse_down(MouseButton::Left, |_,_,cx| cx.stop_propagation())
             .child(div().p_3().flex().flex_col().gap_1().border_b_1().border_color(rgb(BORDER))
-                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child("Сравнение папок"))
+                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(if content.is_some() { "Проверка содержимого · только чтение" } else { "Сравнение папок" }))
                 .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).truncate().child(format!("Слева: {}", comparison.left.display())))
                 .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).truncate().child(format!("Справа: {}", comparison.right.display()))))
             .child(div().h(px(24.)).flex().items_center().gap_2().px_2().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))

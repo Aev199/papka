@@ -178,7 +178,7 @@ pub(crate) fn execute(
             crate::copy_verification::verify(&plan.source, staged, control)?;
             copied.verify(staged)?;
             release_name()
-        })
+        }).map(|mut receipt| { receipt.content_verified = true; receipt })
     } else {
         release_name().and_then(|()| {
             guard.source.verify(&plan.source)?;
@@ -249,7 +249,9 @@ fn replace_in_place(
         })
     })();
     match incoming {
-        Ok(incoming) => {
+        Ok(mut incoming) => {
+            // Copy replacements always passed the staged byte check above.
+            incoming.content_verified |= plan.action == crate::operations::Action::Copy;
             // Keep the persisted intent if cleanup fails or the backup has
             // changed. The journal can then show the surviving file.
             if checkpoint("replace_cleaning_backup").is_ok()
@@ -460,6 +462,7 @@ mod tests {
         let receipt = super::replace_in_place(&plan, &guard, &target, &CopyControl::default(), &|_| Ok(())).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"new model");
         assert!(!receipt.can_undo());
+        assert!(receipt.content_verified);
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2, "no backup left behind");
     }
 

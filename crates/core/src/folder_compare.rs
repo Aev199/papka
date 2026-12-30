@@ -1,6 +1,7 @@
 //! Compares two folder trees by name, size and modification time, as Total
 //! Commander's "Synchronize directories": a local copy against the share.
-//! Contents are not read; a folder that exists on one side only is one row.
+//! The optional read-only mode checks main file streams byte by byte.
+//! In both modes, a folder that exists on one side only is one row.
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -21,6 +22,8 @@ pub enum Difference {
     SizeDiffers,
     /// A file and a folder have the same name. Never synchronized.
     TypeDiffers,
+    ContentDiffers,
+    Unchecked,
 }
 
 #[derive(Clone, Debug)]
@@ -105,14 +108,82 @@ fn seconds(time: Option<SystemTime>) -> u64 {
 /// with an error when `cancel` is set or any subtree cannot be read.
 pub fn compare(left: &Path, right: &Path, cancel: &AtomicBool) -> io::Result<Vec<Row>> {
     let mut rows = Vec::new();
-    walk(left, right, Path::new(""), cancel, &mut rows)?;
+    walk(left, right, Path::new(""), cancel, &mut rows, &mut None)?;
     check_cancel(cancel)?;
     Ok(rows)
 }
 
-fn walk(left: &Path, right: &Path, relative: &Path, cancel: &AtomicBool, rows: &mut Vec<Row>) -> io::Result<()> {
-    let a = read(&left.join(relative),cancel).map_err(|error| at(&left.join(relative), error))?;
-    let b = read(&right.join(relative),cancel).map_err(|error| at(&right.join(relative), error))?;
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ContentStats {
+    pub equal: usize,
+    pub different: usize,
+    pub unchecked: usize,
+}
+
+/// Read-only. Differences never imply a safe synchronization direction.
+pub fn compare_content(left: &Path, right: &Path, cancel: &AtomicBool) -> io::Result<(Vec<Row>, ContentStats)> {
+    let mut rows = Vec::new();
+    let mut stats = ContentStats::default();
+    walk(left, right, Path::new(""), cancel, &mut rows, &mut Some(&mut stats))?;
+    check_cancel(cancel)?;
+    Ok((rows, stats))
+}
+
+fn check_file(path: &Path, file: &fs::File, expected: &Entry) -> io::Result<()> {
+    let (id, meta) = crate::undo_snapshot::identity(path)?;
+    #[cfg(windows)]
+    let opened = crate::undo_snapshot::opened_identity(file)?.0;
+    #[cfg(unix)]
+    let opened = {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        (m.dev(), m.ino())
+    };
+    #[cfg(not(any(windows, unix)))]
+    let opened = id;
+    if opened != id || Some(id) != expected.identity || !meta.is_file()
+        || meta.len() != expected.size || Some(meta.modified()?) != expected.modified {
+        return Err(io::Error::other("Файл изменился во время сверки"));
+    }
+    Ok(())
+}
+
+fn same_bytes(left: &Path, right: &Path, l: &Entry, r: &Entry, cancel: &AtomicBool) -> io::Result<bool> {
+    use std::io::Read;
+    let open = |path: &Path, entry: &Entry| {
+        check_cancel(cancel)?;
+        crate::folder_copy::checked_metadata(path)?;
+        let file = crate::copy_verification::open_read(path)?;
+        check_file(path, &file, entry)?;
+        Ok::<_, io::Error>(file)
+    };
+    let mut a = open(left, l)?;
+    let mut b = open(right, r)?;
+    let mut equal = l.size == r.size;
+    let mut remaining = l.size;
+    let size = remaining.min(128 * 1024) as usize;
+    let (mut x, mut y) = (vec![0; size], vec![0; size]);
+    while equal && remaining > 0 {
+        check_cancel(cancel)?;
+        let n = remaining.min(size as u64) as usize;
+        a.read_exact(&mut x[..n])?;
+        check_cancel(cancel)?;
+        b.read_exact(&mut y[..n])?;
+        equal = x[..n] == y[..n];
+        remaining -= n as u64;
+    }
+    if equal && (a.read(&mut [0])? != 0 || b.read(&mut [0])? != 0) {
+        return Err(io::Error::other("Размер изменился во время сверки"));
+    }
+    check_file(left, &a, l)?;
+    check_file(right, &b, r)?;
+    Ok(equal)
+}
+
+fn walk(left: &Path, right: &Path, relative: &Path, cancel: &AtomicBool, rows: &mut Vec<Row>,
+        content: &mut Option<&mut ContentStats>) -> io::Result<()> {
+    let a = read(left,cancel).map_err(|error| at(left, error))?;
+    let b = read(right,cancel).map_err(|error| at(right, error))?;
     check_cancel(cancel)?;
     let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
     keys.sort(); keys.dedup();
@@ -124,14 +195,25 @@ fn walk(left: &Path, right: &Path, relative: &Path, cancel: &AtomicBool, rows: &
         match (a.get(key), b.get(key)) {
             (Some(l), None) => rows.push(Row { relative: path, is_dir: l.is_dir, left: Some(side(l)), right: None, difference: Difference::OnlyLeft }),
             (None, Some(r)) => rows.push(Row { relative: path, is_dir: r.is_dir, left: None, right: Some(side(r)), difference: Difference::OnlyRight }),
-            (Some(l), Some(r)) if l.is_dir && r.is_dir => walk(left, right, &path, cancel, rows)?,
+            (Some(l), Some(r)) if l.is_dir && r.is_dir => walk(&left.join(&l.name), &right.join(&r.name), &path, cancel, rows, content)?,
             (Some(l), Some(r)) if l.is_dir != r.is_dir => {
                 // A file against a folder: shown, never copied over each other.
                 rows.push(Row { relative: path, is_dir: l.is_dir, left: Some(side(l)), right: Some(side(r)), difference: Difference::TypeDiffers });
             }
             (Some(l), Some(r)) => {
                 let (lt, rt) = (seconds(l.modified), seconds(r.modified));
-                let difference = if lt > rt + TIME_SLACK { Some(Difference::LeftNewer) }
+                let difference = if let Some(stats) = content {
+                    let result = same_bytes(&left.join(&l.name), &right.join(&r.name), l, r, cancel);
+                    check_cancel(cancel)?;
+                    match result {
+                        Ok(true) => { stats.equal += 1; None }
+                        Ok(false) => {
+                            stats.different += 1;
+                            Some(if l.size == r.size { Difference::ContentDiffers } else { Difference::SizeDiffers })
+                        }
+                        Err(_) => { stats.unchecked += 1; Some(Difference::Unchecked) }
+                    }
+                } else if lt > rt + TIME_SLACK { Some(Difference::LeftNewer) }
                     else if rt > lt + TIME_SLACK { Some(Difference::RightNewer) }
                     else if l.size != r.size { Some(Difference::SizeDiffers) }
                     else { None };
@@ -149,6 +231,56 @@ fn walk(left: &Path, right: &Path, relative: &Path, cancel: &AtomicBool, rows: &
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn content_comparison_ignores_dates_and_finds_equal_length_edits() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let stop = AtomicBool::new(false);
+        for dir in [a.path(), b.path()] {
+            fs::create_dir(dir.join("sub")).unwrap();
+            touch(&dir.join("sub/empty"), b"", 0);
+            touch(&dir.join("sub/drawing"), &vec![1; 150000], 0);
+        }
+        let mut changed = vec![1; 150000];
+        changed[149999] = 2;
+        touch(&b.path().join("sub/drawing"), &changed, 0);
+        assert!(compare(a.path(), b.path(), &stop).unwrap().is_empty());
+        touch(&a.path().join("sub/empty"), b"", 300);
+        let (rows, stats) = compare_content(a.path(), b.path(), &stop).unwrap();
+        assert_eq!((stats.equal, stats.different, stats.unchecked), (1,1,0));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].difference, Difference::ContentDiffers);
+        stop.store(true, Ordering::Relaxed);
+        assert!(compare_content(a.path(), b.path(), &stop).is_err());
+    }
+
+    #[test]
+    fn stale_file_cannot_pass_a_content_check() {
+        let d = tempfile::tempdir().unwrap();
+        let stop = AtomicBool::new(false);
+        let path = d.path().join("draft");
+        fs::write(&path, b"abc").unwrap();
+        let entries = read(d.path(), &stop).unwrap();
+        let before = &entries["draft"];
+        fs::rename(&path, d.path().join("old")).unwrap();
+        fs::write(&path, b"abc").unwrap();
+        assert!(same_bytes(&path, &path, before, before, &stop).is_err());
+    }
+
+    #[test]
+    fn content_counts_pairs_only_and_reports_missing_items() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        fs::write(a.path().join("first"), b"aaa").unwrap();
+        fs::write(b.path().join("first"), b"bb").unwrap();
+        fs::create_dir(a.path().join("left")).unwrap();
+        fs::write(b.path().join("right"), b"only").unwrap();
+        let (rows, stats) = compare_content(a.path(), b.path(), &AtomicBool::new(false)).unwrap();
+        assert_eq!((stats.equal, stats.different, stats.unchecked), (0, 1, 0));
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().any(|row| row.difference == Difference::SizeDiffers));
+    }
 
     fn touch(path: &Path, content: &[u8], age_seconds: u64) {
         fs::write(path, content).unwrap();

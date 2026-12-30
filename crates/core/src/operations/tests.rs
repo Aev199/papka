@@ -913,6 +913,7 @@
         let receipt = Plan::prepare(Action::Copy, &source, Some(&dest))
             .unwrap().execute().unwrap();
         assert_eq!(receipt.action, Action::Copy);
+        assert!(!receipt.content_verified);
         assert_eq!(fs::read(&dest).unwrap(), b"full original contents");
         assert_eq!(fs::metadata(&dest).unwrap().modified().unwrap(), time);
         let left = fs::read_dir(tmp.path()).unwrap()

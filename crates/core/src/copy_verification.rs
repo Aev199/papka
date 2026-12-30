@@ -49,7 +49,7 @@ fn stream_path(path: &Path, suffix: &std::ffi::OsStr) -> PathBuf {
     name.into()
 }
 
-fn open_read(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn open_read(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]

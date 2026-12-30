@@ -217,6 +217,7 @@ mod tests {
             .execute_cross_volume(&CopyControl::default(), &|_| Ok(()))
             .unwrap();
         assert!(!source.exists());
+        assert!(receipt.content_verified);
         assert!(target.join("empty").is_dir());
         receipt.undo_with_checkpoint(&|_| Ok(())).unwrap();
         assert!(source.join("empty").is_dir());
