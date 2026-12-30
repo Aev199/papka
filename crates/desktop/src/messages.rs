@@ -93,13 +93,13 @@ pub(crate) fn journal_folders(entry: &crate::InterruptedAction) -> Vec<(&'static
     use filemanager_core::path_utils::{normalize_extended_path, same_path};
     let mut folders = Vec::new();
     let source = normalize_extended_path(&entry.source);
-    let from = match entry.action.as_str() {
-        "create_folder" | "create_file" => Some(source.as_path()),
-        "undo_recycle" => None,
-        _ => source.parent(),
+    let (from_label, from) = match entry.action.as_str() {
+        "create_folder" | "create_file" => ("Папка", Some(source.as_path())),
+        "undo_recycle" => ("Откуда", None),
+        _ => ("Откуда", source.parent()),
     };
     if let Some(folder) = from.filter(|p| p.is_absolute()) {
-        folders.push(("Откуда", folder.to_owned()));
+        folders.push((from_label, folder.to_owned()));
     }
     if let Some(target) = entry.destination.as_ref().map(|p| normalize_extended_path(p))
         && let Some(folder) = target.parent().filter(|p| p.is_absolute())
@@ -112,7 +112,8 @@ pub(crate) fn journal_folders(entry: &crate::InterruptedAction) -> Vec<(&'static
 pub(crate) fn check_both_paths(entry: &crate::InterruptedAction) -> bool {
     matches!(entry.status.as_str(), "failed" | "interrupted")
         && matches!(entry.phase.as_deref(), Some("move_source_to_bin" | "move_source_permanent"
-            | "undo_copy_to_bin" | "undo_copy_permanent"))
+            | "undo_copy_to_bin" | "undo_copy_permanent"
+            | "move_recycling_source" | "undo_recycling_copy"))
 }
 
 pub fn operation_labels(entry: &crate::InterruptedAction) -> (String,Option<String>) {
@@ -219,8 +220,16 @@ mod tests {
         assert_eq!(super::journal_folders(&entry)[1], ("Куда",root.join("other")));
         entry.phase = Some("move_source_permanent".into());
         assert!(super::check_both_paths(&entry));
+        entry.phase = Some("move_recycling_source".into());
+        assert!(super::check_both_paths(&entry));
+        entry.phase = Some("undo_recycling_copy".into());
+        assert!(super::check_both_paths(&entry));
         entry.status = "done".into();
         assert!(!super::check_both_paths(&entry));
+        entry.action = "create_file".into();
+        entry.source = root.clone();
+        entry.destination = Some(root.join("new.txt"));
+        assert_eq!(super::journal_folders(&entry), vec![("Папка", root.clone())]);
         entry.phase = None;
         entry.action="rename".into();
         entry.destination=Some(r"\\?\UNC\srv\share\Destination already exists.txt".into());

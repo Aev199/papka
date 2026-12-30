@@ -39,6 +39,8 @@ pub struct Row {
     pub left: Option<Side>,
     pub right: Option<Side>,
     pub difference: Difference,
+    /// Reason a pair could not be verified (e.g. locked or modified during read).
+    pub note: Option<String>,
 }
 
 impl Row {
@@ -193,15 +195,16 @@ fn walk(left: &Path, right: &Path, relative: &Path, cancel: &AtomicBool, rows: &
         let path = relative.join(&name);
         let side = |e: &Entry| Side { size: e.size, modified: e.modified, identity: e.identity };
         match (a.get(key), b.get(key)) {
-            (Some(l), None) => rows.push(Row { relative: path, is_dir: l.is_dir, left: Some(side(l)), right: None, difference: Difference::OnlyLeft }),
-            (None, Some(r)) => rows.push(Row { relative: path, is_dir: r.is_dir, left: None, right: Some(side(r)), difference: Difference::OnlyRight }),
+            (Some(l), None) => rows.push(Row { relative: path, is_dir: l.is_dir, left: Some(side(l)), right: None, difference: Difference::OnlyLeft, note: None }),
+            (None, Some(r)) => rows.push(Row { relative: path, is_dir: r.is_dir, left: None, right: Some(side(r)), difference: Difference::OnlyRight, note: None }),
             (Some(l), Some(r)) if l.is_dir && r.is_dir => walk(&left.join(&l.name), &right.join(&r.name), &path, cancel, rows, content)?,
             (Some(l), Some(r)) if l.is_dir != r.is_dir => {
                 // A file against a folder: shown, never copied over each other.
-                rows.push(Row { relative: path, is_dir: l.is_dir, left: Some(side(l)), right: Some(side(r)), difference: Difference::TypeDiffers });
+                rows.push(Row { relative: path, is_dir: l.is_dir, left: Some(side(l)), right: Some(side(r)), difference: Difference::TypeDiffers, note: None });
             }
             (Some(l), Some(r)) => {
                 let (lt, rt) = (seconds(l.modified), seconds(r.modified));
+                let mut note = None;
                 let difference = if let Some(stats) = content {
                     let result = same_bytes(&left.join(&l.name), &right.join(&r.name), l, r, cancel);
                     check_cancel(cancel)?;
@@ -211,14 +214,18 @@ fn walk(left: &Path, right: &Path, relative: &Path, cancel: &AtomicBool, rows: &
                             stats.different += 1;
                             Some(if l.size == r.size { Difference::ContentDiffers } else { Difference::SizeDiffers })
                         }
-                        Err(_) => { stats.unchecked += 1; Some(Difference::Unchecked) }
+                        Err(err) => {
+                            stats.unchecked += 1;
+                            note = Some(err.to_string());
+                            Some(Difference::Unchecked)
+                        }
                     }
                 } else if lt > rt + TIME_SLACK { Some(Difference::LeftNewer) }
                     else if rt > lt + TIME_SLACK { Some(Difference::RightNewer) }
                     else if l.size != r.size { Some(Difference::SizeDiffers) }
                     else { None };
                 if let Some(difference) = difference {
-                    rows.push(Row { relative: path, is_dir: false, left: Some(side(l)), right: Some(side(r)), difference });
+                    rows.push(Row { relative: path, is_dir: false, left: Some(side(l)), right: Some(side(r)), difference, note });
                 }
             }
             (None, None) => {}

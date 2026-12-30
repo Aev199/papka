@@ -99,6 +99,11 @@ impl Explorer {
                 this.labels.finish_write(result);
                 if let Some(error) = &this.labels.save_error {
                     this.status = error.clone();
+                } else if this.labels.pending.is_empty() {
+                    if this.close_error.as_deref().is_some_and(|e| e.starts_with("Не удалось сохранить метки:")) {
+                        this.close_error = None;
+                        this.status = "Метки сохранены".into();
+                    }
                 } else {
                     this.save_labels(cx);
                 }

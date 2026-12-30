@@ -132,22 +132,28 @@ impl Explorer {
         if let Some(previous) = self.comparison.replace(view) {
             previous.cancelled.store(true,Ordering::Relaxed);
         }
-        let task = cx.background_spawn(async move {
+        let network = filemanager_core::path_utils::is_network_path(&left)
+            || filemanager_core::path_utils::is_network_path(&right);
+        let task = cx.background_spawn(crate::network::scan(network, move || {
             let rows = if content {
                 filemanager_core::folder_compare::compare_content(&left, &right, &cancelled)
                     .map(|(rows, stats)| (rows, Some(stats)))
             } else {
                 compare(&left, &right, &cancelled).map(|rows| (rows, None))
             }.map_err(|e| e.to_string());
-            if cancelled.load(Ordering::Relaxed) { return None; }
-            if content { return Some((rows, false, false)); }
+            if cancelled.load(Ordering::Relaxed) { return Ok(None); }
+            if content { return Ok(Some((rows, false, false))); }
             // Ask the same drive classifier as the replacement worker. Never
             // query network/mapped drives on every frame of the comparison.
             let recycle = filemanager_core::path_utils::has_recycle_bin;
-            Some((rows, recycle(&left), recycle(&right)))
-        });
+            Ok(Some((rows, recycle(&left), recycle(&right))))
+        }));
         cx.spawn(async move |this, cx| {
-            let Some((rows, recycle_left, recycle_right)) = task.await else { return };
+            let (rows, recycle_left, recycle_right) = match task.await {
+                Ok(Some(done)) => done,
+                Ok(None) => return,
+                Err(error) => (Err(error.to_string()), false, false),
+            };
             let _ = this.update(cx, |this, cx| {
                 if let Some(view) = this.comparison.as_mut().filter(|c| c.accepts(request_id)) {
                     view.recycle_left = recycle_left;
@@ -269,7 +275,7 @@ mod sync_tests {
         assert_eq!(view.permanent_replacements(true),0);
         let rows = [OnlyLeft,OnlyRight,RightNewer,RightNewer,LeftNewer,SizeDiffers,TypeDiffers]
             .into_iter().map(|difference| Row {
-                difference, relative: "file".into(), is_dir:false, left:None, right:None,
+                difference, relative: "file".into(), is_dir:false, left:None, right:None, note: None,
             }).collect();
         view.rows = Some(Ok(std::sync::Arc::new(rows)));
         assert_eq!((view.count(true),view.count(false)),(2,3));

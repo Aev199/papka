@@ -148,11 +148,17 @@ impl Explorer {
             let target = report.targets.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join("\n");
             let target_label = if report.targets.len() == 1 { format!("в «{}»", browser::display_name(&report.targets[0])) }
                 else { format!("Папок назначения: {}", report.targets.len()) };
+            let (headline, detail) = report.title.split_once('\n')
+                .map_or((report.title.as_str(), None), |(head, rest)| (head, Some(rest)));
             card = card.child(div().flex().items_center().gap_2()
                 .child(div().flex_1().min_w_0().font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(if failed { DANGER } else { TEXT })).child(report.title.clone()))
+                    .text_color(rgb(if failed { DANGER } else { TEXT })).child(headline.to_owned()))
                 .child(icon_button("transfer-close", "fm/x.svg", "Закрыть", false, true)
                     .on_click(cx.listener(move |this, _, _, cx| { this.transfers.dismiss(id); cx.notify(); }))));
+            if let Some(detail) = detail {
+                card = card.child(div().min_w_0().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
+                    .child(detail.to_owned()));
+            }
             if !failed || report.targets.len() > 1 {
                 card = card.child(div().id("transfer-report-target").min_w_0().truncate().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
                     .child(target_label)

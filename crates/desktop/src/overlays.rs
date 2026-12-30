@@ -92,15 +92,21 @@ impl Explorer {
                         };
                         let (left, right) = crate::compare::side_labels(row);
                         let path = row.relative.display().to_string();
+                        let reason = row.note.as_deref().map(crate::messages::localize);
+                        let path_tip = match &reason {
+                            Some(why) => format!("{path}\n{why}"),
+                            None => path.clone(),
+                        };
                         let line = div().relative().h(px(24.)).flex().items_center().gap_2().px_2().text_size(px(ui::SECONDARY_TEXT));
                         #[cfg(all(test, target_os="linux"))]
                         let line = line.child(crate::layout_smoke::probe("comparison-row"))
                             .when(index == 0, |row| row.child(crate::layout_smoke::probe("comparison-first")))
                             .when(index + 1 == rows.len(), |row| row.child(crate::layout_smoke::probe("comparison-last")));
                         line.child(div().w(px(18.)).flex_none().text_color(rgb(color)).child(mark))
-                            .child(div().w(px(110.)).flex_none().text_color(rgb(TEXT_DIM)).truncate().child(tip))
+                            .child(div().id(("comparison-status",index)).w(px(110.)).flex_none().text_color(rgb(TEXT_DIM)).truncate().child(tip)
+                                .when_some(reason, |cell, why| cell.tooltip(move |window,cx| Tooltip::new(why.clone()).build(window,cx))))
                             .child(div().id(("comparison-path",index)).flex_1().min_w_0().truncate().text_color(rgb(TEXT))
-                                .child(path.clone()).tooltip(move |window,cx| Tooltip::new(path.clone()).build(window,cx)))
+                                .child(path).tooltip(move |window,cx| Tooltip::new(path_tip.clone()).build(window,cx)))
                             .child(div().w(px(170.)).flex_none().truncate().text_color(rgb(TEXT_MUTED)).child(left))
                             .child(div().w(px(170.)).flex_none().truncate().text_color(rgb(TEXT_MUTED)).child(right))
                     }).collect::<Vec<_>>()

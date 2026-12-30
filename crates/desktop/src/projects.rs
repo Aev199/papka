@@ -68,6 +68,7 @@ impl Explorer {
         if !self.can_stop_work(cx) { return false; }
         if let Some(error) = self.labels.save_error.clone() {
             self.close_error = Some(error);
+            self.save_labels(cx);
             cx.notify();
             return false;
         }
