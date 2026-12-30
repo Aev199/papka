@@ -37,8 +37,8 @@ impl Explorer {
                 .child(div().pb_1().text_size(px(ui::CAPTION_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(TEXT_DIM))
                     .child(*heading));
             for (keys, action) in *rows {
-                group = group.child(div().flex().items_start().gap_3().py(px(3.)).text_size(px(ui::BODY_TEXT)).line_height(px(18.))
-                    .child(div().w(px(130.)).flex_none().text_color(rgb(TEXT_MUTED)).child(*keys))
+                group = group.child(div().flex().items_center().gap_3().py(px(3.)).text_size(px(ui::BODY_TEXT)).line_height(px(18.))
+                    .child(div().w(px(138.)).flex_none().flex().items_center().child(crate::view::kbd_chip(*keys)))
                     .child(div().flex_1().min_w_0().text_color(rgb(TEXT)).child(*action)));
             }
             list = list.child(group);
@@ -49,7 +49,7 @@ impl Explorer {
             .on_mouse_down(MouseButton::Left, |_,_,cx| cx.stop_propagation())
             .child(div().text_size(px(ui::DIALOG_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child("Основные приёмы"))
             .child(div().id("tour-content").min_h_0().flex_1().overflow_y_scroll().child(list))
-            .child(div().pt_1().flex_none().flex().items_center().gap_2()
+            .child(div().pt_3().border_t_1().border_color(rgb(BORDER)).flex_none().flex().items_center().gap_2()
                 .child(div().flex_1().min_w_0().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
                     .child("Открыть снова: «?» вверху справа или Ctrl+K"))
                 .child(text_button("tour-next", "Понятно", ButtonKind::Primary)
@@ -165,7 +165,7 @@ impl Explorer {
             .shadow(overlay_shadow(true))
             .on_mouse_down(MouseButton::Left, |_,_,cx| cx.stop_propagation())
             .child(div().p_3().flex().flex_col().gap_1().border_b_1().border_color(rgb(BORDER))
-                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(if content.is_some() { "Проверка содержимого · только чтение" } else { "Сравнение папок" }))
+                .child(div().text_size(px(ui::DIALOG_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(if content.is_some() { "Проверка содержимого · только чтение" } else { "Сравнение папок" }))
                 .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).truncate().child(format!("Слева: {}", comparison.left.display())))
                 .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).truncate().child(format!("Справа: {}", comparison.right.display()))))
             .child(div().h(px(24.)).flex().items_center().gap_2().px_2().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
@@ -482,7 +482,7 @@ impl Explorer {
                 .child(div().text_color(rgb(TEXT_DIM)).child(format!("Настройки и журналы: {data}")))
                 .when(filemanager_core::path_utils::TEST_PROFILE, |panel| panel.child(div().text_color(rgb(TEXT_MUTED))
                     .child("Изолированный профиль. Самообновление отключено. Файловые операции выполняются с реальными файлами.")))
-                .child(div().pt_1().flex().flex_wrap().gap_1()
+                .child(div().pt_2p5().border_t_1().border_color(rgb(BORDER)).flex().flex_wrap().gap_1()
                     .child(text_button("about-tour", "Основные приёмы", ButtonKind::Ghost)
                         .on_click(cx.listener(|this,_,_,cx| {this.about_open=false;this.open_tour(cx);})))
                     .child(text_button("about-update", if matches!(self.updates.phase, crate::updates::Phase::Checking) {"Проверяем…"} else {"Проверить обновления"}, ButtonKind::Ghost)
@@ -508,11 +508,13 @@ impl Explorer {
                 .child(div().w(px(card_width)).max_h(px(card_height)).min_h_0().p_4().flex().flex_col().gap_3()
                     .rounded(px(ui::OVERLAY_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG)).shadow(overlay_shadow(true))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child("Ошибки переименования группы")
+                    .child(div().text_size(px(ui::DIALOG_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).child("Ошибки переименования группы"))
                     .child(rows)
-                    .child("Завершённые действия можно отменить Ctrl+Z после закрытия этого списка.")
-                    .child(text_button("bulk-result-close", "Закрыть", ButtonKind::Ghost)
-                        .on_click(cx.listener(|this, _, window, cx| this.key_dismiss(&keys::DismissOverlay, window, cx)))))
+                    .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM))
+                        .child("Завершённые действия можно отменить Ctrl+Z после закрытия этого списка."))
+                    .child(div().pt_2().border_t_1().border_color(rgb(BORDER)).flex().justify_end()
+                        .child(text_button("bulk-result-close", "Закрыть", ButtonKind::Ghost)
+                            .on_click(cx.listener(|this, _, window, cx| this.key_dismiss(&keys::DismissOverlay, window, cx))))))
                 .when(phase.closing,|view|view.child(crate::popup_motion::shield())).into_any_element();
         }
         let mut rows = div().id("bulk-rename-rows").min_h_0().flex_1().max_h(px(320.)).overflow_y_scrollbar()
@@ -536,7 +538,7 @@ impl Explorer {
         let reviewed = state.preview.as_ref().filter(|preview|
             !state.loading && !self.transfers.edit_busy() && preview.can_apply()
         );
-        let mut buttons = div().flex().justify_end().gap_2()
+        let mut buttons = div().pt_2().border_t_1().border_color(rgb(BORDER)).flex().justify_end().gap_2()
             .child(text_button("bulk-cancel", "Отмена", ButtonKind::Ghost)
                 .on_click(cx.listener(|this, _, window, cx| this.key_dismiss(&keys::DismissOverlay, window, cx))));
         if let Some(preview) = reviewed {
@@ -562,7 +564,7 @@ impl Explorer {
             .child(div().w(px(card_width)).max_h(px(card_height)).min_h_0().p_4().flex().flex_col().gap_3().rounded(px(ui::OVERLAY_RADIUS))
                 .bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG)).shadow(overlay_shadow(true))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Массовое переименование"))
+                .child(div().text_size(px(ui::DIALOG_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).child("Массовое переименование"))
                 .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
                     .child("Токены: {stem}, {lower}, {upper}, {ext}, {ext:lower}, {n}, {n:03}, {date}, {replace:а=б}."))
                 .child(Input::new(&self.bulk_template_input))

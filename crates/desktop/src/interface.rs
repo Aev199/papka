@@ -667,12 +667,7 @@ impl Explorer {
                         .child(gpui::svg().path(command_icon(command.id)).size(px(ui::SMALL_ICON_SIZE)).flex_none()
                             .text_color(rgb(if chosen { ACCENT } else { TEXT_MUTED })))
                         .child(div().flex_1().min_w_0().truncate().child(command.label))
-                        .when(!command.shortcut.is_empty(), |row| row.child(
-                            div().flex_none().px_1p5().py(px(1.)).rounded(px(ui::CONTROL_RADIUS))
-                                .bg(rgb(PANEL)).border_1().border_color(rgb(BORDER))
-                                .text_size(px(ui::CAPTION_TEXT))
-                                .text_color(rgb(TEXT_MUTED))
-                                .child(command.shortcut)))
+                        .when(!command.shortcut.is_empty(), |row| row.child(crate::view::kbd_chip(command.shortcut)))
                         .when(enabled, |row|row.on_click(cx.listener(move |this, _, window, cx| {
                             this.execute_command(command, window, cx)
                         }))),
@@ -697,9 +692,7 @@ impl Explorer {
                         .child("Esc закрыть"),
                 )
         } else if let Some(settings) = settings {
-            let kbd = |text: &'static str| div().flex_none().px_1p5().py(px(1.)).rounded(px(ui::CONTROL_RADIUS))
-                .bg(rgb(PANEL)).border_1().border_color(rgb(BORDER))
-                .text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_MUTED)).child(text);
+            let kbd = crate::view::kbd_chip;
             let switch = |on: bool| {
                 div().w(px(30.)).h(px(16.)).flex_none().rounded_full().px(px(2.)).flex().items_center()
                     .when(on, |track| track.justify_end().bg(rgb(SELECTED))

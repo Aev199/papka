@@ -189,7 +189,7 @@ impl Explorer {
                 .child(div().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
                     .child("{N} — число (2, 1.6, 1_6), {A} — буква, {дата} — дата. Знаки _ - . и пробел взаимозаменяемы, регистр не важен.")))
             .when_some(editing.error.clone(), |card, error| card.child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER)).child(error)))
-            .child(div().flex().justify_end().gap_2()
+            .child(div().pt_2p5().border_t_1().border_color(rgb(BORDER)).flex().justify_end().gap_2()
                 .child(text_button("version-cancel", "Отмена", ButtonKind::Ghost)
                     .when(focus == Focus::Cancel, |b| b.border_2().border_color(focus_ring(false)))
                     .on_click(cx.listener(|this, _, window, cx| this.close_version_rules(window, cx))))

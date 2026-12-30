@@ -90,9 +90,13 @@ pub fn text_alpha(alpha: u8) -> gpui::Rgba {
 pub fn danger_alpha(alpha: u8) -> gpui::Rgba {
     gpui::rgba((themed(DANGER) << 8) | alpha as u32)
 }
+/// Any theme colour with an explicit alpha channel (0..=255).
+pub fn color_alpha(color: u32, alpha: u8) -> gpui::Rgba {
+    gpui::rgba((themed(color) << 8) | alpha as u32)
+}
 /// The accent with transparency, for selections and drop highlights.
 pub fn accent_alpha(alpha: u8) -> gpui::Rgba {
-    gpui::rgba((themed(ACCENT) << 8) | alpha as u32)
+    color_alpha(ACCENT, alpha)
 }
 
 static WINDOW_GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -103,26 +107,27 @@ pub fn set_window_glass(on: bool) { WINDOW_GLASS.store(on, std::sync::atomic::Or
 pub fn native_mica_active() -> bool {
     window_glass() && filemanager_core::path_utils::supports_mica_backdrop()
 }
-/// Subtle layered drop shadows for floating overlays (menus, palette, modals, Quick Look).
-/// The workspace file views stay flat; only floating surfaces cast a soft shadow.
+/// Subtle layered drop shadows plus a 1 px top specular inner edge for floating
+/// overlays (menus, palette, modals, Quick Look). Workspace file views stay flat.
 pub fn overlay_shadow(modal: bool) -> Vec<gpui::BoxShadow> {
     overlay_shadow_for(is_light(), modal)
 }
 
 fn overlay_shadow_for(light: bool, modal: bool) -> Vec<gpui::BoxShadow> {
-    let shadow = |hex: u32, y: f32, blur: f32, spread: f32| gpui::BoxShadow {
+    let shadow = |hex: u32, y: f32, blur: f32, spread: f32, inset: bool| gpui::BoxShadow {
         color: gpui::rgb_to_hsla(gpui::rgba(hex)),
         offset: gpui::point(gpui::px(0.), gpui::px(y)),
         blur_radius: gpui::px(blur),
         spread_radius: gpui::px(spread),
-        inset: false,
+        inset,
     };
+    let specular = shadow(if light { 0xFFFFFFB0 } else { 0xFFFFFF12 }, 1., 0., 0., true);
     if modal {
         let (ambient, key) = if light { (0x17213A1C, 0x10193430) } else { (0x00000064, 0x00000082) };
-        vec![shadow(ambient, 2., 6., 0.), shadow(key, 14., 32., -4.)]
+        vec![shadow(ambient, 2., 6., 0., false), shadow(key, 14., 32., -4., false), specular]
     } else {
         let (ambient, key) = if light { (0x18243C20, 0x111B3426) } else { (0x00000068, 0x00000074) };
-        vec![shadow(ambient, 1., 3., 0.), shadow(key, 7., 16., -3.)]
+        vec![shadow(ambient, 1., 3., 0., false), shadow(key, 7., 16., -3., false), specular]
     }
 }
 
@@ -166,7 +171,8 @@ fn overlay_shadows_stay_layered_in_both_themes() {
         let menu = overlay_shadow_for(light, false);
         let dialog = overlay_shadow_for(light, true);
         for layers in [&menu, &dialog] {
-            assert_eq!(layers.len(), 2);
+            assert_eq!(layers.len(), 3);
+            assert!(!layers[0].inset && !layers[1].inset && layers[2].inset);
             assert!(layers[0].blur_radius < layers[1].blur_radius);
             assert!(layers[0].offset.y < layers[1].offset.y);
         }

@@ -280,7 +280,19 @@ impl Explorer {
                     .child(small_icon("fm/x.svg",TEXT_MUTED))
                     .tooltip(|window,cx|Tooltip::new("Закрыть проект — вернуть прежние вкладки").build(window,cx))
                     .on_click(cx.listener(move |this,_,_,cx| {cx.stop_propagation();this.close_project(group,cx);})))))
-            .child(strip)
+            .child({
+                let overflow_left = scroll.offset().x < px(-1.);
+                let overflow_right = scroll.max_offset().x > px(1.)
+                    && -scroll.offset().x + px(1.) < scroll.max_offset().x;
+                div().relative().flex_1().min_w_0().h_full().overflow_hidden()
+                    .child(strip)
+                    .when(overflow_left, |rail| rail.child(
+                        div().absolute().left_0().top(px(4.)).bottom(px(4.)).w(px(2.))
+                            .rounded_full().bg(accent_alpha(0x66))))
+                    .when(overflow_right, |rail| rail.child(
+                        div().absolute().right_0().top(px(4.)).bottom(px(4.)).w(px(2.))
+                            .rounded_full().bg(accent_alpha(0x66))))
+            })
             // After the strip is laid out: a line behind its tab (renamed,
             // added, the window resized), or a strip just changed, asks for
             // one more frame.
@@ -582,12 +594,13 @@ impl Explorer {
                     // use the space left by short names instead of clipping
                     // every one to the same slice of an otherwise empty bar.
                     .when_else(last,
-                        |crumb| crumb.flex_none().min_w_0().max_w(px(current_width)).font_weight(gpui::FontWeight::SEMIBOLD),
+                        |crumb| crumb.flex_none().min_w_0().max_w(px(current_width))
+                            .font_weight(gpui::FontWeight::SEMIBOLD).bg(text_alpha(0x09)),
                         |crumb| crumb.min_w(px(ancestor_width.min(prefix))).max_w(px(crate::layout::BREADCRUMB_MAX)))
                     .truncate().px_1p5().py_0p5()
-                    .rounded_sm().cursor_pointer()
+                    .rounded(px(ui::CONTROL_RADIUS)).cursor_pointer()
                     .text_color(rgb(if last { TEXT } else { TEXT_MUTED }))
-                    .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                    .hover(|style| style.bg(rgb(PRESSED)).text_color(rgb(TEXT)))
                     .child(label)
                     .tooltip(move |window, cx| {
                         let tip = if last { format!("{full} · Изменить путь (Ctrl+L)").into() } else { full.clone() };
@@ -644,10 +657,10 @@ impl Explorer {
     fn crumb_chevron(&self, side: GroupId, index: usize, parent: PathBuf, next: Option<PathBuf>, cx: &mut Context<Self>) -> AnyElement {
         let open = self.context_menu.as_ref().is_some_and(|menu| matches!(&menu.target,
             MenuTarget::Children(group, folder, _) if *group == side && *folder == parent));
-        div().id(("crumb-next", index)).flex_none().size(px(18.)).rounded_sm().flex().items_center().justify_center()
+        div().id(("crumb-next", index)).flex_none().size(px(18.)).rounded(px(ui::CONTROL_RADIUS)).flex().items_center().justify_center()
             .cursor_pointer().hover(|style| style.bg(rgb(PRESSED)))
-            .when(open, |chevron| chevron.bg(rgb(PRESSED)))
-            .child(small_icon(if open { "fm/chevron-down.svg" } else { "fm/chevron-right.svg" }, if open { TEXT } else { TEXT_DIM }))
+            .when(open, |chevron| chevron.bg(rgb(ACCENT_SOFT)))
+            .child(small_icon(if open { "fm/chevron-down.svg" } else { "fm/chevron-right.svg" }, if open { ACCENT } else { TEXT_DIM }))
             // No tip over its own open menu.
             .when(!open, |chevron| chevron.tooltip(|window, cx| Tooltip::new("Папки здесь").build(window, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -706,6 +719,8 @@ impl Explorer {
         #[cfg(all(test, target_os="linux"))]
         let bar = bar.relative().child(crate::layout_smoke::probe(
             if side == self.active_side() { "focused-nav" } else { "other-nav" }));
+        let in_archive = filemanager_core::archive::is_inside(&pane.path)
+            || filemanager_core::archive::split(&pane.path).is_some();
         bar.bg(gpui::rgb(self.pane_chrome(side).header)).border_b_1().border_color(rgb(BORDER))
             .child(icon_button("back", "fm/arrow-left.svg", "Назад (Alt+←)", false, can_back).h(px(metrics.control)).w(px(nav.button))
                 .when(can_back, |button| button.on_click(cx.listener(move |this, _, window, cx| {
@@ -721,6 +736,14 @@ impl Explorer {
                 }))))
             .when(nav.favorite, |bar| bar.child(div().w_2()))
             .child(self.breadcrumbs(side,cx))
+            .when(in_archive && nav.favorite, |bar| bar.child(
+                div().id(("archive-readonly", side.0)).flex_none().h(px(22.)).px_2()
+                    .flex().items_center().gap_1().rounded(px(ui::CONTROL_RADIUS))
+                    .bg(color_alpha(KIND_ARCHIVE, 0x22)).border_1().border_color(color_alpha(KIND_ARCHIVE, 0x55))
+                    .text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_MUTED))
+                    .child(small_icon("fm/archive.svg", KIND_ARCHIVE))
+                    .child("Только чтение")
+                    .tooltip(|window, cx| Tooltip::new(crate::archives::READ_ONLY).build(window, cx))))
             .when(nav.favorite, |bar| bar.child(icon_button("favorite-current","fm/star.svg",
                 if self.favorites.contains(&pane.path) {"Убрать из избранного"} else {"Добавить в избранное"},
                 self.favorites.contains(&pane.path),true).h(px(metrics.control)).w(px(nav.button))

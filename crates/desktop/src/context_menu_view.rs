@@ -73,7 +73,7 @@ impl Explorer {
         enabled: bool,
     ) -> Stateful<Div> {
         Self::menu_row(id,icon_path,label,danger,enabled)
-            .child(div().flex_none().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).child(shortcut))
+            .when(!shortcut.is_empty(), |row| row.child(crate::view::kbd_chip(shortcut)))
     }
 
     fn menu_row(

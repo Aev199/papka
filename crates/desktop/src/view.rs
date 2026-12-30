@@ -367,7 +367,7 @@ pub(crate) fn text_button(id: impl Into<ElementId>, label: impl Into<SharedStrin
     // so it stays visible on a dialog of its own colour.
     let (bg, hover, fg, frame) = match kind {
         ButtonKind::Primary => (SELECTED, PRIMARY_HOVER, SELECTION_TEXT, SELECTED),
-        ButtonKind::Danger => (0x9E3A43, 0xB8454F, 0xFFFFFF, 0x9E3A43),
+        ButtonKind::Danger => (DANGER_FILL, DANGER_HOVER, SELECTION_TEXT, DANGER_FILL),
         ButtonKind::Ghost => (RAISED, HOVER, TEXT, BORDER_STRONG),
     };
     let id=id.into();
@@ -384,13 +384,21 @@ pub(crate) fn text_button(id: impl Into<ElementId>, label: impl Into<SharedStrin
         .child(div().relative().min_w_0().truncate().child(label.into()))
 }
 
+/// Tactile keycap badge for shortcuts across command palette, help, tour, and menus.
+pub(crate) fn kbd_chip(label: impl Into<SharedString>) -> Div {
+    div().flex_none().px_1p5().py(px(1.)).rounded(px(ui::CONTROL_RADIUS))
+        .bg(rgb(PANEL)).border_1().border_color(rgb(BORDER))
+        .text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_MUTED))
+        .child(label.into())
+}
+
 /// Compact, non-animated choice control for settings. Callers own the
 /// selected state and click action; geometry and presentation are shared.
 pub(crate) fn choice_chip(id: impl Into<ElementId>, label: impl Into<SharedString>, chosen: bool) -> Stateful<Div> {
     let id = id.into();
     div().id(id.clone()).relative().overflow_hidden().h(px(ui::CHOICE_HEIGHT)).px_2().flex().flex_none().items_center()
         .rounded(px(ui::CONTROL_RADIUS)).cursor_pointer().text_size(px(ui::SECONDARY_TEXT)).border_1()
-        .when(chosen, |chip| chip.bg(rgb(ACCENT_SOFT)).border_color(rgb(ACCENT_SOFT)).text_color(rgb(TEXT)))
+        .when(chosen, |chip| chip.bg(rgb(ACCENT_SOFT)).border_color(accent_alpha(0x66)).text_color(rgb(TEXT)))
         .when(!chosen, |chip| chip.border_color(rgb(BORDER)).text_color(rgb(TEXT_MUTED))
             .hover(|s| s.text_color(rgb(TEXT))).on_hover(|_,window,_|window.refresh())
             .child(div().absolute().inset_0().child(crate::button_motion::background(id,None,themed(HOVER)))))
@@ -1295,11 +1303,13 @@ impl Explorer {
         } else {
         tile=tile.child(div().relative().when(cut, |frame| frame.opacity(CUT_OPACITY)).w_full().h(px(picture_size)).flex_none().flex().items_center().justify_center()
                 .child(match picture {
-                    Some(file) => img(file).max_w(px(tile_w - 12.)).max_h(px(picture_size)).object_fit(ObjectFit::Contain)
-                        // A file that only looks like a picture keeps its icon.
-                        .with_fallback(move || svg().path(icon_path).size(px((picture_size / 2.).round())).text_color(rgb(tint)).into_any_element())
-                        // A thumbnail just made comes in softly.
-                        .opacity(if entry.hidden && !cut { 0.55 } else { 1. } * self.motion.picture_opacity(&format!("thumb:{}", path.display()))).into_any_element(),
+                    Some(file) => div().rounded(px(ui::CONTROL_RADIUS)).overflow_hidden()
+                        .border_1().border_color(text_alpha(0x18))
+                        .opacity(if entry.hidden && !cut { 0.55 } else { 1. } * self.motion.picture_opacity(&format!("thumb:{}", path.display())))
+                        .child(img(file).max_w(px(tile_w - 14.)).max_h(px(picture_size - 2.)).object_fit(ObjectFit::Contain)
+                            // A file that only looks like a picture keeps its icon.
+                            .with_fallback(move || svg().path(icon_path).size(px((picture_size / 2.).round())).text_color(rgb(tint)).into_any_element()))
+                        .into_any_element(),
                     None => svg().path(icon_path).size(px((picture_size / 2.).round())).text_color(rgb(tint))
                         .when(entry.hidden && !cut, |svg| svg.opacity(0.55)).into_any_element(),
                 }));

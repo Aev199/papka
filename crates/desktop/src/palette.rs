@@ -34,6 +34,9 @@ pub const FOLDER: u32 = 0xE6B54A;
 pub const DANGER: u32 = 0xEF6F7A;
 /// Background of a hovered destructive command, not a selection.
 pub const DANGER_SOFT: u32 = 0x3A2128;
+/// Solid fill and hover for destructive confirmation buttons (white text).
+pub const DANGER_FILL: u32 = 0x9E3A43;
+pub const DANGER_HOVER: u32 = 0xB8454F;
 pub const WARNING: u32 = 0xE5BD62;
 /// A lit favourite star.
 pub const FAVORITE: u32 = 0xF5C04A;
@@ -168,6 +171,8 @@ pub fn resolve(light: bool, color: u32) -> u32 {
             FOLDER => 0xB9831B,
             DANGER => 0xBD3343,
             DANGER_SOFT => 0xFCE8EB,
+            DANGER_FILL => 0xC43544,
+            DANGER_HOVER => 0xA92836,
             WARNING => 0x896000,
             FAVORITE => 0xC98A00,
             SUCCESS => 0x24734A,
@@ -208,6 +213,8 @@ mod tests {
     fn rename_errors_are_readable_on_the_preview_surface() {
         for light in [false,true] {
             assert!(contrast(resolve(light,DANGER),resolve(light,SURFACE)) >= 4.5);
+            assert!(contrast(SELECTION_TEXT,resolve(light,DANGER_FILL)) >= 4.5);
+            assert!(contrast(SELECTION_TEXT,resolve(light,DANGER_HOVER)) >= 4.5);
         }
     }
     #[test]

@@ -535,6 +535,7 @@ impl Explorer {
             for note in found.notes.iter().take(40) { list = list.child(format!("•  {note}")); }
             list
         };
+        let footer = || div().pt_2p5().border_t_1().border_color(rgb(BORDER)).flex().gap_2().justify_end();
         let current = format!("Сейчас установлена {VERSION}");
         match &state.phase {
             Phase::Available(found) => {
@@ -547,7 +548,7 @@ impl Explorer {
                     .when(found.origin == Origin::DownloadedUnverified, |card| card.child(div().text_size(px(crate::ui_tokens::SECONDARY_TEXT)).text_color(rgb(DANGER))
                         .child("Файл не удалось сверить с выпуском: GitHub недоступен. Устанавливайте его, только если сами скачали его со страницы Papka.")))
                     .child(notes(found))
-                    .child(div().flex().gap_2().justify_end()
+                    .child(footer()
                         .child(button("update-skip", "Пропустить версию", UpdateAction::Skip).on_click(cx.listener(|this, _, _, cx| this.skip_update(cx))))
                         .child(button("update-later", "Позже", UpdateAction::Close).on_click(cx.listener(move |this, _, _, cx| close(this, cx))))
                         .child(button("update-now", "Обновить", UpdateAction::Update).on_click(cx.listener(|this, _, _, cx| this.download_update(cx)))));
@@ -568,7 +569,7 @@ impl Explorer {
                     .child(div().text_size(px(crate::ui_tokens::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
                         .child("Она запустится после перезапуска. Вкладки и панели сохранятся. Прежняя версия оставлена рядом — её можно вернуть в «О программе»."))
                     .when_some(self.updates.note.clone(), |card, note| card.child(div().text_size(px(crate::ui_tokens::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM)).child(note)))
-                    .child(div().flex().gap_2().justify_end()
+                    .child(footer()
                         .child(button("update-later", "Позже", UpdateAction::Close).on_click(cx.listener(move |this, _, _, cx| close(this, cx))))
                         .child(button("update-restart", "Перезапустить", UpdateAction::Restart).on_click(cx.listener(|this, _, _, cx| this.restart_for_update(cx)))));
             }
@@ -577,21 +578,21 @@ impl Explorer {
                     .child(div().text_size(px(crate::ui_tokens::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child(
                         "Похоже, выход в интернет разрешён только браузеру. Скачайте Papka.exe в браузере — Папка заметит файл в «Загрузках» и предложит установить его."))
                     .child(div().text_size(px(crate::ui_tokens::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).child(reason.clone()))
-                    .child(div().flex().gap_2().justify_end()
+                    .child(footer()
                         .child(button("update-later", "Закрыть", UpdateAction::Close).on_click(cx.listener(move |this, _, _, cx| close(this, cx))))
                         .child(button("update-browser", "Скачать в браузере", UpdateAction::DownloadBrowser).on_click(cx.listener(|this, _, _, cx| this.download_in_browser(cx)))));
             }
             Phase::RolledBack => {
                 card = card.child(heading("Предыдущая версия возвращена".into()))
                     .child(div().text_size(px(crate::ui_tokens::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child("Она запустится после перезапуска. Откат можно отменить тем же способом."))
-                    .child(div().flex().gap_2().justify_end()
+                    .child(footer()
                         .child(button("update-later", "Позже", UpdateAction::Close).on_click(cx.listener(move |this, _, _, cx| close(this, cx))))
                         .child(button("update-restart", "Перезапустить", UpdateAction::Restart).on_click(cx.listener(|this, _, _, cx| this.restart_for_update(cx)))));
             }
             Phase::Failed(error) => {
                 card = card.child(heading("Обновление не удалось".into()))
                     .child(div().text_size(px(crate::ui_tokens::SECONDARY_TEXT)).text_color(rgb(DANGER)).child(error.clone()))
-                    .child(div().flex().gap_2().justify_end()
+                    .child(footer()
                         .when(state.has_page, |row| row.child(button("update-page", "Страница выпуска", UpdateAction::OpenPage)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(found) = &this.updates.offered { cx.open_url(&found.page); }

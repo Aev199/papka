@@ -161,10 +161,16 @@ impl Explorer {
             let rename = stage.clone();
             let labels = stage.clone();
             return panel
-                .child(div().flex().items_center().gap_2()
-                    .child(icon("fm/layers.svg", TEXT_MUTED))
-                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(format!("Выбрано: {}", self.marked.len()))))
-                .child(div().flex().flex_col().gap_1p5()
+                .child(div().flex().items_center().gap_2p5()
+                    .child(div().size(px(32.)).flex_none().rounded(px(ui::PANEL_RADIUS))
+                        .bg(accent_alpha(0x22)).border_1().border_color(accent_alpha(0x44))
+                        .flex().items_center().justify_center().child(icon("fm/layers.svg", ACCENT)))
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
+                        .child(div().text_size(px(ui::SECTION_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(format!("Выбрано: {}", self.marked.len())))
+                        .child(div().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_MUTED)).child("Группа элементов"))))
+                .child(div().flex().flex_col().gap_1p5().p_2p5()
+                    .rounded(px(ui::PANEL_RADIUS)).bg(rgb(SURFACE)).border_1().border_color(rgb(BORDER))
                     .child(property("Состав", format!("Файлов {files} · Папок {folders}")))
                     .when(!types.is_empty(), |d| d.child(property("Типы", types)))
                     .child(chrome_control("group-size").child(property("Размер",size))
@@ -203,11 +209,14 @@ impl Explorer {
             None => (browser::display_name(&current), "fm/folder-fill.svg", FOLDER),
         };
         panel = panel.child(
-            div().flex().items_center().gap_2()
-                .child(match selected_entry.as_ref().filter(|entry| !entry.is_directory).and_then(|entry| self.system_icon(&entry.path)) {
-                    Some(image) => img(image).size(px(16.)).flex_none().into_any_element(),
-                    None => icon(icon_path, tint).into_any_element(),
-                })
+            div().flex().items_center().gap_2p5()
+                .child(div().size(px(32.)).flex_none().rounded(px(ui::PANEL_RADIUS))
+                    .bg(color_alpha(tint, 0x22)).border_1().border_color(color_alpha(tint, 0x44))
+                    .flex().items_center().justify_center()
+                    .child(match selected_entry.as_ref().filter(|entry| !entry.is_directory).and_then(|entry| self.system_icon(&entry.path)) {
+                        Some(image) => img(image).size(px(18.)).flex_none().into_any_element(),
+                        None => icon(icon_path, tint).into_any_element(),
+                    }))
                 .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
                     .child(div().text_size(px(ui::SECTION_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD)
                         .overflow_hidden().child(title))
@@ -222,7 +231,8 @@ impl Explorer {
                 let other = selected.clone();
                 if entry.is_directory {
                     if let Some(brief) = self.inspector.folder.as_ref().filter(|_| self.inspector.path.as_ref() == Some(&entry.path)) {
-                        let mut contents = div().flex().flex_col().gap_1().flex_none()
+                        let mut contents = div().flex().flex_col().gap_1().flex_none().p_2p5()
+                            .rounded(px(ui::PANEL_RADIUS)).bg(rgb(SURFACE)).border_1().border_color(rgb(BORDER))
                             .child(property("Внутри", format!("Файлов {} · Папок {}", brief.files, brief.folders)))
                             .when(!brief.types.is_empty(), |d| d.child(property("Типы", brief.types.clone())));
                         if brief.truncated {
@@ -239,7 +249,7 @@ impl Explorer {
                             let (symbol, tint) = entry_icon(child);
                             let name = child.name.clone();
                             contents = contents.child(div().id(("inspector-child",index)).flex().items_center().gap_1()
-                                .min_w_0().h(px(26.)).rounded_sm().cursor_pointer().hover(|s|s.bg(rgb(HOVER)))
+                                .min_w_0().h(px(26.)).px_1().rounded(px(ui::CONTROL_RADIUS)).cursor_pointer().hover(|s|s.bg(rgb(HOVER)))
                                 .tooltip(move |window,cx|Tooltip::new(name.clone()).build(window,cx))
                                 .child(small_icon(symbol,tint))
                                 .child(div().flex_1().min_w_0().truncate().text_size(px(ui::SECONDARY_TEXT)).child(child.name.clone()))
@@ -274,7 +284,8 @@ impl Explorer {
                                     if this.inspector_targets(tab,std::slice::from_ref(&other)) { this.open_entry(other.clone(),false,this.active_side(),cx); }
                                 }))));
                 }
-                let mut props = div().flex().flex_col().gap_1p5();
+                let mut props = div().flex().flex_col().gap_1p5().p_2p5()
+                    .rounded(px(ui::PANEL_RADIUS)).bg(rgb(SURFACE)).border_1().border_color(rgb(BORDER));
                 if !entry.is_directory {
                     props = props.child(property("Размер", format_size(entry.size)));
                 } else if let Some(Some(size)) = self.sizes.known.get(&entry.path) {
@@ -325,7 +336,8 @@ impl Explorer {
             }
             None => {
                 let count = self.folder_view(self.browser.active, &current).map(|(_, indices)| indices.len());
-                panel = panel.child(div().flex().flex_col().gap_1p5()
+                panel = panel.child(div().flex().flex_col().gap_1p5().p_2p5()
+                    .rounded(px(ui::PANEL_RADIUS)).bg(rgb(SURFACE)).border_1().border_color(rgb(BORDER))
                     .child(property("Папка", current.display().to_string()))
                     .when_some(count, |this, count| this.child(property("Содержит", items_label(count)))));
             }
@@ -480,7 +492,7 @@ impl Explorer {
                 let chosen = index == self.feed.period;
                 div().id(("feed-period", index)).h(px(22.)).px_2().flex().items_center().rounded(px(ui::CONTROL_RADIUS)).cursor_pointer()
                     .text_size(px(ui::CAPTION_TEXT)).border_1()
-                    .when(chosen, |chip| chip.bg(rgb(ACCENT_SOFT)).border_color(rgb(ACCENT_SOFT)).text_color(rgb(TEXT)))
+                    .when(chosen, |chip| chip.bg(rgb(ACCENT_SOFT)).border_color(accent_alpha(0x66)).text_color(rgb(TEXT)))
                     .when(!chosen, |chip| chip.border_color(rgb(BORDER)).text_color(rgb(TEXT_MUTED)).hover(|style| style.bg(rgb(HOVER))))
                     .child(*label)
                     .on_click(cx.listener(move |this, _, _, cx| this.set_feed_period(index, cx)))
