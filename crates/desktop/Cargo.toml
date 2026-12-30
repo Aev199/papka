@@ -13,6 +13,7 @@ path = "src/main.rs"
 winresource = "0.1"
 
 [dependencies]
+futures-channel = "0.3"
 markdown = "=1.0.0"
 filemanager-core = { path = "../core" }
 gpui = { package = "gpui-ce", version = "=0.2.2" }

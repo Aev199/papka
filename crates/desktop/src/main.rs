@@ -1268,11 +1268,18 @@ impl Explorer {
             }
         }
         cx.spawn(async move |weak, cx| {
+            let mut last_tick = std::time::SystemTime::now();
             loop {
                 cx.background_executor().timer(Duration::from_millis(250)).await;
                 let running = weak.update(cx, |this, cx| {
                     let Some(watcher) = &this.watcher else { return false; };
-                    let changes = watcher.drain();
+                    let mut changes = watcher.drain();
+                    let now = std::time::SystemTime::now();
+                    if network::needs_recheck(last_tick, now) {
+                        changes.directories.extend(this.visible_directories().into_iter()
+                            .filter(|path| filemanager_core::path_utils::is_network_path(path)));
+                    }
+                    last_tick = now;
                     // A passing problem (a burst of changes, one unreadable
                     // file) is reported once, never left on screen.
                     if let Some(error) = changes.error {
@@ -1386,13 +1393,13 @@ impl Explorer {
             }).detach();
         }
         let task_path = folder.clone();
-        let task = cx.background_spawn(async move {
+        let task = cx.background_spawn(network::scan(network, move || {
             // A zip or 7z archive, or a folder in one, reads as a folder.
             match filemanager_core::archive::split(&task_path) {
                 Some((archive, inner)) => filemanager_core::archive::listing(&archive, &inner).map(archives::for_display),
                 None => browser::scan_directory(&task_path, browser::LISTING_LIMIT),
             }
-        });
+        }));
         cx.spawn(async move |weak, cx| {
             let result = task.await.map_err(|error| error.to_string());
             let _ = weak.update(cx, |this, cx| {

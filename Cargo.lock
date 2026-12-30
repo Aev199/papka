@@ -1931,6 +1931,7 @@ name = "filemanager-desktop"
 version = "0.1.0"
 dependencies = [
  "filemanager-core",
+ "futures-channel",
  "gpui-ce",
  "gpui_ce_components",
  "gpui_ce_components_assets",

@@ -258,7 +258,9 @@ pub(crate) struct Report {
 
 /// «Скопировано: 5, ошибок: 2, отменено: 3» — only the parts that happened.
 pub(crate) fn report_title(done: &str, ok: usize, failed: usize, cancelled: usize) -> String {
-    let mut title = format!("{done}: {ok}");
+    let mut title = if ok > 0 && (failed > 0 || cancelled > 0) {
+        format!("Частично · {}: {ok}", done.to_lowercase())
+    } else { format!("{done}: {ok}") };
     if failed > 0 { title.push_str(&format!(", ошибок: {failed}")); }
     if cancelled > 0 { title.push_str(&format!(", отменено: {cancelled}")); }
     title
@@ -783,7 +785,7 @@ mod tests {
         assert_eq!(transfers.report.as_ref().unwrap().failures, vec![failure.clone()]);
         // Its clean result does not wipe them, and more errors join them.
         assert_eq!(transfers.finish(report_title("Перемещено", 1, 0, 0), "u".into(), Vec::new()), None);
-        assert_eq!(transfers.report.as_ref().unwrap().title, "Скопировано: 3, ошибок: 1");
+        assert_eq!(transfers.report.as_ref().unwrap().title, "Частично · скопировано: 3, ошибок: 1");
         let second = Failure { route:failure_route("Перемещение",std::path::Path::new("u")), path: "b/y.dwg".into(), error: "Диск переполнен".into() };
         transfers.finish(report_title("Перемещено", 0, 1, 0), "u".into(), vec![second]);
         let report = transfers.report.as_ref().unwrap();
@@ -873,7 +875,7 @@ mod tests {
     #[test]
     fn titles_and_error_text_name_only_what_happened() {
         assert_eq!(report_title("Скопировано", 5, 0, 0), "Скопировано: 5");
-        assert_eq!(report_title("Перемещено", 5, 2, 3), "Перемещено: 5, ошибок: 2, отменено: 3");
+        assert_eq!(report_title("Перемещено", 5, 2, 3), "Частично · перемещено: 5, ошибок: 2, отменено: 3");
         let failures = [Failure { route:failure_route("Копирование",std::path::Path::new("t")), path: "a/x.dwg".into(), error: "Отказано в доступе".into() }];
         assert_eq!(failures_text("Скопировано: 0, ошибок: 1", &failures), "Скопировано: 0, ошибок: 1\n\nКопирование → t\na/x.dwg: Отказано в доступе");
     }

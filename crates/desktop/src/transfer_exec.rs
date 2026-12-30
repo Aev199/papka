@@ -312,8 +312,9 @@ impl Explorer {
 
     /// A copy or move ended: one short line below, and the panel with
     /// every error in full. A clean result leaves the screen by itself.
-    pub(crate) fn finish_transfer(&mut self, done: &'static str, ok: usize, cancelled: usize, target: PathBuf,
+    pub(crate) fn finish_transfer(&mut self, done: &'static str, receipts: &[Receipt], cancelled: usize, target: PathBuf,
         failures: Vec<transfers::Failure>, skipped_note:Option<String>, cx: &mut Context<Self>) {
+        let ok = receipts.len();
         let title = transfers::report_title(done, ok, failures.len(), cancelled);
         // Items that did not get through flash red where they still are.
         self.motion.flash_as(motion::Flash::Failed, failures.iter().map(|failure| failure.path.clone()).collect::<Vec<_>>());
@@ -324,7 +325,16 @@ impl Explorer {
         } else {
             format!("{title}.")
         };
-        if let Some(note) = skipped_note { self.status = format!("{} {note}.", self.status); }
+        let mut title = title;
+        if let Some(note) = skipped_note {
+            self.status = format!("{} {note}.", self.status);
+            title.push_str(&format!(" · {note}"));
+        }
+        if ok > 0 {
+            let verified = receipts.iter().filter(|r| r.content_verified).count();
+            let undoable = receipts.iter().filter(|r| r.can_undo()).count();
+            title.push_str(&format!("\nСверено побайтово {verified}/{ok} · Можно отменить {undoable}/{ok}"));
+        }
         if let Some(id) = self.transfers.finish(title, target, failures) {
             cx.spawn(async move |weak, cx| {
                 cx.background_executor().timer(Duration::from_secs(6)).await;
@@ -363,10 +373,10 @@ impl Explorer {
                 .filter_map(|(_, result)| result.as_ref().ok().filter(|r| !r.merged_directory()).cloned())
                 .collect();
             let retry_items = transfers::retry_groups(&zone, &mut failures, &target, control.take_failed_steps());
-            (zone, target, skipped_count, created.len(), retry_items, failures, cancelled, created)
+            (zone, target, skipped_count, retry_items, failures, cancelled, created)
         });
         cx.spawn(async move |weak, cx| {
-            let (zone, target, skipped_count, ok, retry_items, failures, cancelled, created) = task.await;
+            let (zone, target, skipped_count, retry_items, failures, cancelled, created) = task.await;
             let _ = weak.update(cx, |this, cx| {
                 // Failed Drop Zone items stay staged; staging done meanwhile is kept.
                 if restore_failed { this.zone.restore(zone); }
@@ -381,7 +391,7 @@ impl Explorer {
                     });
                 }
                 this.refresh_transfer_paths(&target, &[], &created, cx);
-                this.finish_transfer("Скопировано", ok, cancelled, target, failures, skipped_note, cx);
+                this.finish_transfer("Скопировано", &created, cancelled, target, failures, skipped_note, cx);
                 if !created.is_empty() {
                     this.motion.flash(created.iter().filter_map(|receipt| receipt.destination.clone()));
                     let label = format!("копирование ({})", created.len());
@@ -449,7 +459,7 @@ impl Explorer {
                     });
                 }
                 this.refresh_transfer_paths(&target, &sources, &receipts, cx);
-                this.finish_transfer("Перемещено", moved, cancelled, target, failures, skipped_note, cx);
+                this.finish_transfer("Перемещено", &receipts, cancelled, target, failures, skipped_note, cx);
                 if moved > 0 {
                     this.motion.flash(receipts.iter().filter_map(|receipt| receipt.destination.clone()));
                     // The user may already be working in the destination.

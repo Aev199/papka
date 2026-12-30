@@ -242,6 +242,8 @@ pub struct Receipt {
     pub destination: Option<PathBuf>,
     pub modified: Option<SystemTime>,
     pub size: u64,
+    /// True only after successful byte comparison, independent of undo availability.
+    pub content_verified: bool,
     merged_directory: bool,
     created_snapshot: Option<crate::undo_snapshot::Snapshot>,
     recycled: Option<crate::recycle_bin::RecycleToken>,
@@ -630,6 +632,7 @@ impl Plan {
         checkpoint: &dyn Fn(&str) -> io::Result<()>) -> io::Result<Receipt> {
         let (mut copy, undo) = crate::cross_volume_move::execute(self, control, checkpoint)?;
         copy.action = Action::Move;
+        copy.content_verified = true;
         copy.cross_move = Some(Arc::new(undo));
         Ok(copy)
     }
@@ -677,7 +680,7 @@ impl Plan {
             }
             return Ok(Receipt {
                 action: self.action, source: self.source.clone(), destination: self.destination.clone(),
-                modified: None, size: 0, merged_directory: true,
+                modified: None, size: 0, content_verified: false, merged_directory: true,
                 created_snapshot: None, recycled: None, cross_move: None, replacement: None,
             });
         }
@@ -712,7 +715,7 @@ impl Plan {
                     return Ok(Receipt {
                         action: self.action, source: self.source.clone(),
                         destination, modified, size,
-                        created_snapshot: Some(snapshot), recycled: None, cross_move: None, replacement: None, merged_directory: false,
+                        created_snapshot: Some(snapshot), recycled: None, cross_move: None, replacement: None, content_verified: false, merged_directory: false,
                     });
                 }
                 if !meta.is_file() { return Err(invalid("Unsupported source type")); }
@@ -862,7 +865,7 @@ impl Plan {
             action: self.action, source: self.source.clone(), destination,
             modified: last_metadata.as_ref().and_then(|m| m.modified().ok()),
             size: last_metadata.as_ref().map_or(size, |m| m.len()),
-            created_snapshot, recycled, cross_move: None, replacement: None, merged_directory: false,
+            created_snapshot, recycled, cross_move: None, replacement: None, content_verified: false, merged_directory: false,
         })
     }
 }
@@ -881,6 +884,19 @@ impl Receipt {
     }
     /// A directory shared by both trees was never created in the destination.
     pub fn merged_directory(&self) -> bool { self.merged_directory }
+
+    pub(crate) fn undo_note(&self) -> Option<&'static str> {
+        if self.can_undo() { return None; }
+        Some(match self.action {
+            Action::Delete => "Отмена недоступна — безвозвратное удаление.",
+            Action::Recycle => "Отмена недоступна — нет идентификатора объекта. Проверьте Корзину Windows.",
+            _ if self.merged_directory => "Объединение папок — отмена учитывается по отдельным шагам.",
+            _ if self.replacement.is_some() => "Отмена недоступна — нельзя безопасно отменить замену.",
+            _ if self.cross_move.as_ref().is_some_and(|undo| !undo.can_undo()) =>
+                "Отмена недоступна — нет данных для восстановления исходника из Корзины.",
+            _ => "Отмена недоступна — не удалось зафиксировать состояние объекта.",
+        })
+    }
 
     pub fn can_undo(&self) -> bool {
         if self.merged_directory { return self.action == Action::Move; }

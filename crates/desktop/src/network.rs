@@ -5,6 +5,23 @@ use gpui::{AppContext,Context,Focusable,Window};
 use filemanager_core::{browser::DirectoryTarget,network::Share};
 use crate::Explorer;
 
+// Wall time also advances through suspend on systems where Instant pauses.
+pub(crate) fn needs_recheck(previous: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(previous).is_ok_and(|gap| gap.as_secs() >= 15)
+}
+
+// The caller reserves one of three listing slots before spawning. A stalled
+// SMB request must not occupy the shared executor that also runs local work.
+pub(crate) async fn scan<T: Send + 'static>(network: bool,
+    read: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> std::io::Result<T> {
+    if !network { return read(); }
+    let (tx, rx) = futures_channel::oneshot::channel();
+    std::thread::Builder::new().name("papka-network-list".into()).spawn(move || {
+        let _ = tx.send(read());
+    })?;
+    rx.await.map_err(|_| std::io::Error::other("Чтение сетевой папки прервано"))?
+}
+
 #[derive(Default)]
 pub(crate) struct NetworkState {
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -168,6 +185,15 @@ impl Explorer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn long_pause_requires_a_fresh_listing_but_regular_ticks_do_not() {
+        use std::time::{Duration, SystemTime};
+        let start = SystemTime::now();
+        assert!(!super::needs_recheck(start, start + Duration::from_millis(250)));
+        assert!(super::needs_recheck(start, start + Duration::from_secs(15)));
+        assert!(!super::needs_recheck(start + Duration::from_secs(60), start));
+    }
+
     use super::*;
 
     #[test]

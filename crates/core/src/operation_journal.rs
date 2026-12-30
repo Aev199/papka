@@ -283,9 +283,11 @@ impl OperationJournal {
 
     pub fn finish(&self, id: i64, result: &io::Result<crate::operations::Receipt>) -> io::Result<()> {
         let status = if result.is_ok() { "done" } else { "failed" };
-        let error = result.as_ref().err().map(|err| {
-            err.to_string().chars().take(1200).collect::<String>()
-        });
+        // Like finish_undo, keep successful warnings separate from failure status.
+        let error = match result {
+            Ok(receipt) => receipt.undo_note().map(str::to_owned),
+            Err(err) => Some(err.to_string().chars().take(1200).collect::<String>()),
+        };
         let recovery = result.as_ref().err().and_then(crate::replacement::recovery).map(ToString::to_string);
         let changed = self.connection()?.execute(
             "UPDATE operation_jobs SET status=?2,error=?3,updated_ms=?4,recovery=?5,
@@ -665,6 +667,23 @@ mod tests {
         assert_eq!(fs::read(&backup).unwrap(), b"foreign");
         assert!(!target.exists());
     }
+    #[test]
+    fn permanent_delete_keeps_undo_reason_after_restart_without_flagging_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::write(&source, b"data").unwrap();
+        let plan = Plan::prepare(Action::Delete, &source, None).unwrap();
+        let db = temp.path().join("jobs.sqlite");
+        let journal = OperationJournal::open(&db).unwrap();
+        let id = journal.queue(&plan).unwrap();
+        journal.start(id).unwrap();
+        journal.finish(id, &Ok(plan.execute().unwrap())).unwrap();
+        drop(journal);
+        let rows = OperationJournal::open(db).unwrap().recent(1).unwrap();
+        assert_eq!(rows[0].status, "done");
+        assert!(rows[0].error.as_deref().unwrap().contains("безвозвратное"));
+    }
+
     #[test]
     fn recent_operations_include_done_and_failed_with_bounded_limit() {
         let temp = tempfile::tempdir().unwrap();

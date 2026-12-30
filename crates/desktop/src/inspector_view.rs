@@ -129,7 +129,14 @@ impl Explorer {
                             }))
                     }))
                     .child(div().text_color(rgb(TEXT_MUTED)).child(format!("Откуда: {}",crate::messages::readable_paths(&entry.source.display().to_string()))))
-                    .children(destination.map(|text|div().text_color(rgb(TEXT_MUTED)).child(text)));
+                    .children(destination.map(|text|div().text_color(rgb(TEXT_MUTED)).child(text)))
+                    .children(crate::messages::check_both_paths(entry).then_some(
+                        "Возможно частичное выполнение. Перед повтором проверьте обе папки."))
+                    .child(div().flex().flex_wrap().gap_1().children(
+                        crate::messages::journal_folders(entry).into_iter().map(|(label, folder)| {
+                            text_button(SharedString::from(format!("journal-{recovery_id}-{label}")), label, ButtonKind::Ghost)
+                                .on_click(cx.listener(move |this, _, _, cx| this.open_in_new_tab(&folder, cx)))
+                        })));
                 #[cfg(all(test, target_os = "linux"))]
                 let row = row.relative().child(crate::layout_smoke::probe("review-entry"));
                 panel = panel.child(row);

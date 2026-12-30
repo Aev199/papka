@@ -26,6 +26,7 @@ pub(crate) struct Comparison {
     pub(crate) scroll: gpui::UniformListScrollHandle,
     pub(crate) cancelled: std::sync::Arc<AtomicBool>,
     pub(crate) preparing: bool,
+    pub(crate) content: Option<filemanager_core::folder_compare::ContentStats>,
     pub(crate) recycle_left: bool,
     pub(crate) recycle_right: bool,
     pub(crate) approval: Option<PermanentSync>,
@@ -42,7 +43,7 @@ impl Comparison {
             scroll: Default::default(),
             cancelled: std::sync::Arc::new(AtomicBool::new(false)),
             left, right, rows: None, approval: None,
-            preparing: false, recycle_left: false, recycle_right: false,
+            preparing: false, content: None, recycle_left: false, recycle_right: false,
         }
     }
     fn permanent_replacements(&self, to_right: bool) -> usize {
@@ -56,6 +57,7 @@ impl Comparison {
         self.request_id==request && self.rows.is_none() && !self.cancelled.load(Ordering::Relaxed)
     }
     pub(crate) fn count(&self, to_right: bool) -> usize {
+        if self.content.is_some() { return 0; }
         self.rows.as_ref().and_then(|r| r.as_ref().ok()).map_or(0, |rows| rows.iter().filter(|row| moves(row, to_right)).count())
     }
 }
@@ -98,31 +100,47 @@ impl Explorer {
             cx.notify();
             return;
         }
-        self.compare_folders(left, right, cx);
+        self.compare_folders(left, right, false, cx);
     }
 
     pub(crate) fn rerun_comparison(&mut self, request: u64, cx: &mut Context<Self>) {
         let Some(view) = self.comparison.as_ref().filter(|c| c.request_id == request && c.approval.is_none()) else { return };
-        self.compare_folders(view.left.clone(), view.right.clone(), cx);
+        self.compare_folders(view.left.clone(), view.right.clone(), false, cx);
+    }
+
+    pub(crate) fn verify_comparison(&mut self, request: u64, cx: &mut Context<Self>) {
+        let Some(view) = self.comparison.as_ref().filter(|c| c.request_id == request
+            && c.approval.is_none() && c.rows.is_some() && !c.preparing) else { return };
+        self.compare_folders(view.left.clone(), view.right.clone(), true, cx);
     }
 
     pub(crate) fn close_comparison(&mut self, request: u64, cx: &mut Context<Self>) {
         let Some(view) = self.comparison.as_ref().filter(|v| v.request_id==request && v.approval.is_none()) else { return };
+        if view.content.is_some() && view.rows.is_none() {
+            self.status = "Проверка содержимого не завершена".into();
+        }
         view.cancelled.store(true,Ordering::Relaxed);
         self.comparison = None;
         cx.notify();
     }
 
-    fn compare_folders(&mut self, left: PathBuf, right: PathBuf, cx: &mut Context<Self>) {
-        let view = Comparison::new(left.clone(), right.clone());
+    fn compare_folders(&mut self, left: PathBuf, right: PathBuf, content: bool, cx: &mut Context<Self>) {
+        let mut view = Comparison::new(left.clone(), right.clone());
+        if content { view.content = Some(Default::default()); }
         let request_id = view.request_id;
         let cancelled = view.cancelled.clone();
         if let Some(previous) = self.comparison.replace(view) {
             previous.cancelled.store(true,Ordering::Relaxed);
         }
         let task = cx.background_spawn(async move {
-            let rows = compare(&left, &right, &cancelled).map_err(|e| e.to_string());
+            let rows = if content {
+                filemanager_core::folder_compare::compare_content(&left, &right, &cancelled)
+                    .map(|(rows, stats)| (rows, Some(stats)))
+            } else {
+                compare(&left, &right, &cancelled).map(|rows| (rows, None))
+            }.map_err(|e| e.to_string());
             if cancelled.load(Ordering::Relaxed) { return None; }
+            if content { return Some((rows, false, false)); }
             // Ask the same drive classifier as the replacement worker. Never
             // query network/mapped drives on every frame of the comparison.
             let recycle = filemanager_core::path_utils::has_recycle_bin;
@@ -134,7 +152,10 @@ impl Explorer {
                 if let Some(view) = this.comparison.as_mut().filter(|c| c.accepts(request_id)) {
                     view.recycle_left = recycle_left;
                     view.recycle_right = recycle_right;
-                    view.rows = Some(rows.map(std::sync::Arc::new));
+                    view.rows = Some(rows.map(|(rows, stats)| {
+                        view.content = stats;
+                        std::sync::Arc::new(rows)
+                    }));
                     cx.notify();
                 }
             });
@@ -173,6 +194,7 @@ impl Explorer {
     /// items and replacements separately, run one after another.
     fn sync_comparison(&mut self, to_right: bool, cx: &mut Context<Self>) {
         let Some(comparison) = self.comparison.as_mut() else { return };
+        if comparison.content.is_some() { return; }
         let Some(Ok(rows)) = comparison.rows.take() else { return };
         comparison.preparing = true;
         let request = comparison.request_id;
@@ -256,5 +278,7 @@ mod sync_tests {
         assert_eq!((view.permanent_replacements(true),view.permanent_replacements(false)),(0,2));
         view.recycle_left = true;
         assert_eq!(view.permanent_replacements(false),0);
+        view.content = Some(Default::default());
+        assert_eq!((view.count(true),view.count(false)),(0,0));
     }
 }

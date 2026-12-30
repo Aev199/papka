@@ -857,7 +857,17 @@ impl Explorer {
             self.anchor = self.selected.clone();
         }
         // Do not pull an independently scrolled list back on every F5.
-        if was != now { self.reveal_selected(); }
+        if was != now {
+            if let Some(index) = was && !self.thumbs_view(side) {
+                let handle = self.scroll_handle(side, folder);
+                let base = handle.0.borrow().base_handle.clone();
+                let height = f32::from(base.bounds().size.height);
+                let row = crate::layout::row_height();
+                let top = index as f32 * row + f32::from(base.offset().y);
+                if height > 0. && (top + row <= 0. || top >= height) { return; }
+            }
+            self.reveal_selected();
+        }
     }
 
     /// Scrolls the list holding the selection so it is visible.
