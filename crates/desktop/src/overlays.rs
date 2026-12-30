@@ -37,8 +37,13 @@ impl Explorer {
                 .child(div().pb_1().text_size(px(ui::CAPTION_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(TEXT_DIM))
                     .child(*heading));
             for (keys, action) in *rows {
-                group = group.child(div().flex().items_center().gap_3().py(px(3.)).text_size(px(ui::BODY_TEXT)).line_height(px(18.))
-                    .child(div().w(px(138.)).flex_none().flex().items_center().child(crate::view::kbd_chip(*keys)))
+                let left = if *keys == "F1" {
+                    div().w(px(130.)).flex_none().flex().items_start().child(crate::view::kbd_chip(*keys))
+                } else {
+                    div().w(px(130.)).flex_none().font_weight(gpui::FontWeight::MEDIUM).text_color(rgb(TEXT_MUTED)).child(*keys)
+                };
+                group = group.child(div().flex().items_start().gap_3().py(px(3.)).text_size(px(ui::BODY_TEXT)).line_height(px(18.))
+                    .child(left)
                     .child(div().flex_1().min_w_0().text_color(rgb(TEXT)).child(*action)));
             }
             list = list.child(group);
