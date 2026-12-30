@@ -98,7 +98,7 @@ impl QuickLook {
         (shell_alpha, content_alpha, self.request_pending, active, finished)
     }
 
-    fn closing(&self) -> bool { self.closing }
+    pub(crate) fn closing(&self) -> bool { self.closing }
     pub(crate) fn ready(&self) -> bool { !self.request_pending && !self.closing }
 
     pub(super) fn stage(&mut self,content:QuickContent) {

@@ -422,6 +422,7 @@ impl Explorer {
             // Like Quick Look on a Mac: the window rises a little as it fades in.
             .child(card.mt(px(16. * (1.-shell_alpha))))
             .opacity(shell_alpha)
+            .when(look.closing(), |view| view.child(crate::popup_motion::shield()))
             .into_any_element()
     }
 

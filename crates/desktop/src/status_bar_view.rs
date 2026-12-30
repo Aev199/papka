@@ -100,7 +100,8 @@ impl Explorer {
                         window.focus(&this.focus_handle,cx);
                         cx.notify();
                     }))))
-            .when(filter_shown, |this| this.child(
+            .when(filter_shown, |this| this.child(crate::disclosure_motion::fade_in(
+                "quick-filter-fade".into(),
                 chrome_control("filter-field").key_context("QuickFilter").flex_none().w(px(layout.input))
                     .tooltip({ let search = self.search_mode; move |window, cx| Tooltip::new(if search {
                         "Поиск в этой папке и во всех вложенных: Enter — найти, ↑ ↓ — выбор, Esc — закрыть."
@@ -111,7 +112,9 @@ impl Explorer {
                         // Preserve the clear action and neighbouring controls.
                         // At 84px two icons scroll even a three-letter query.
                         .when(layout.input >= 100., |input| input.prefix(small_icon("fm/search.svg", TEXT_DIM)))
-                        .cleanable(true))))
+                        .cleanable(true))
+                    .into_any_element(),
+            )))
             // «Тип»: only drawings, PDF, … in this pane, in one click.
             .when(!card, |this| this.child({
                 let active = self.kinds.get(self.browser.active).is_some();

@@ -347,7 +347,7 @@ impl Explorer {
             let open = self.inspector.show_changes;
             panel = panel.child(div().id("inspect-changes").flex().items_center().gap_1().h(px(28.)).cursor_pointer()
                 .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
-                .child(small_icon(if open { "fm/chevron-down.svg" } else { "fm/chevron-right.svg" }, TEXT_MUTED))
+                .child(crate::disclosure_motion::chevron("inspector-changes-turn".into(), open, small_icon("fm/chevron-right.svg", TEXT_MUTED)))
                 .child("Изменения в папке")
                 .on_click(cx.listener(|this,_,_,cx| { this.inspector.show_changes = !this.inspector.show_changes; cx.notify(); })));
         }

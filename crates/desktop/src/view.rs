@@ -1956,7 +1956,7 @@ impl Render for Explorer {
                 else if self.project_to_delete.is_some() { "PapkaDeleteProject" }
                 else if self.saving_workspace || self.creating_folder || self.renaming.is_some() { "PapkaNameDialog" }
                 else if self.context_menu.is_some() { "PapkaMenu" }
-                else if preview_frame.is_some() { "PapkaPreview" } else { "Filemanager" })
+                else if self.quick_look.as_ref().is_some_and(|l| !l.closing()) { "PapkaPreview" } else { "Filemanager" })
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                 if event.button != MouseButton::Left || event.click_count != 2 { this.blank_click = None; }
                 this.smooth.clear();
@@ -2011,7 +2011,7 @@ impl Render for Explorer {
                     (this.updates.dialog,held.update.retained()),
                     (this.about_open,held.about.retained()),
                     (this.comparison.is_some(),held.comparison.retained()),
-                    (this.quick_look.is_some(),false),
+                    (this.quick_look.as_ref().is_some_and(|l| !l.closing()),this.quick_look.as_ref().is_some_and(|l| l.closing())),
                     (this.bulk_rename.is_some()||!this.bulk_rename_errors.is_empty(),held.bulk.retained()),
                     (this.transfers.pending.is_some(),held.conflict.retained()),
                     (this.dialog_content().is_some(),held.prompt.retained()),

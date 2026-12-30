@@ -4,7 +4,7 @@ use std::time::Instant;
 #[cfg(test)]
 use std::time::Duration;
 
-use gpui::{App, ElementId, IntoElement, RenderOnce, Styled, Window, canvas, px};
+use gpui::{App, ElementId, IntoElement, ParentElement, RenderOnce, Styled, Window, canvas, div, px, rgb};
 
 #[cfg(test)]
 const HOVER_TIME: Duration = crate::motion_policy::HOVER;
@@ -15,11 +15,39 @@ pub(crate) fn background(id: ElementId, normal: Option<u32>, hover: u32) -> impl
     ButtonBackground { id, normal, hover }
 }
 
+/// Animated settings toggle switch: slides the knob and blends track/knob
+/// colours over `TRANSIENT_MS` without animating on initial mount.
+pub(crate) fn toggle_switch(id: ElementId, on: bool) -> impl IntoElement {
+    ToggleSwitch { id, on }
+}
+
 #[derive(IntoElement)]
 struct ButtonBackground {
     id: ElementId,
     normal: Option<u32>,
     hover: u32,
+}
+
+#[derive(IntoElement)]
+struct ToggleSwitch {
+    id: ElementId,
+    on: bool,
+}
+
+#[derive(Default)]
+struct SwitchMotion {
+    initialized: bool,
+    tween: crate::motion_policy::Tween,
+}
+
+impl SwitchMotion {
+    fn sample(&mut self, on: bool, now: Instant, animate: bool) -> (f32, bool) {
+        let target = if on { 1. } else { 0. };
+        let instant = !self.initialized || !animate;
+        self.initialized = true;
+        let (value, active) = self.tween.sample(target, instant, now, crate::motion::TRANSIENT_MS);
+        (value.clamp(0., 1.), active)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -100,6 +128,39 @@ impl RenderOnce for ButtonBackground {
     }
 }
 
+impl RenderOnce for ToggleSwitch {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(self.id, cx, |_, _| SwitchMotion::default());
+        let now = Instant::now();
+        let (t, moving) = state.update(cx, |motion, _| {
+            motion.sample(self.on, now, crate::theme::animations())
+        });
+        if moving { window.request_animation_frame(); }
+        let track_fill = crate::palette::mix(
+            crate::theme::themed(crate::palette::PANEL),
+            crate::theme::themed(crate::palette::SELECTED),
+            t,
+        );
+        let track_border = crate::palette::mix(
+            crate::theme::themed(crate::palette::BORDER_STRONG),
+            crate::theme::themed(crate::palette::SELECTED),
+            t,
+        );
+        let knob_color = crate::palette::mix(
+            crate::theme::themed(crate::palette::TEXT_MUTED),
+            crate::theme::themed(crate::palette::SELECTION_TEXT),
+            t,
+        );
+        let knob_size = 10. + 2. * t;
+        let knob_x = 2. + 13. * t;
+        let knob_y = (14. - knob_size) * 0.5;
+        div().w(px(30.)).h(px(16.)).flex_none().rounded_full().relative()
+            .bg(rgb(track_fill)).border_1().border_color(rgb(track_border))
+            .child(div().absolute().left(px(knob_x)).top(px(knob_y))
+                .size(px(knob_size)).rounded_full().bg(rgb(knob_color)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,5 +201,22 @@ mod tests {
         let (amount, moving) = tween.sample(true, Instant::now(), false);
         assert_eq!(amount, 1.);
         assert!(!moving);
+    }
+
+    #[test]
+    fn switch_mounts_settled_and_reverses_mid_toggle() {
+        let start = Instant::now();
+        let mut motion = SwitchMotion::default();
+        assert_eq!(motion.sample(true, start, true), (1., false));
+        let (begin, moving) = motion.sample(false, start, true);
+        assert_eq!(begin, 1.);
+        assert!(moving);
+        let mid = start + Duration::from_millis(crate::motion::TRANSIENT_MS / 2);
+        let (half, moving) = motion.sample(false, mid, true);
+        assert!(moving && half > 0. && half < 1.);
+        let (reversed, moving) = motion.sample(true, mid, true);
+        assert!((reversed - half).abs() < 0.001 && moving);
+        assert_eq!(motion.sample(true, mid + Duration::from_millis(crate::motion::TRANSIENT_MS), true), (1., false));
+        assert_eq!(motion.sample(false, mid + Duration::from_millis(crate::motion::TRANSIENT_MS), false), (0., false));
     }
 }

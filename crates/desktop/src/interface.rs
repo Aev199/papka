@@ -693,13 +693,6 @@ impl Explorer {
                 )
         } else if let Some(settings) = settings {
             let kbd = crate::view::kbd_chip;
-            let switch = |on: bool| {
-                div().w(px(30.)).h(px(16.)).flex_none().rounded_full().px(px(2.)).flex().items_center()
-                    .when(on, |track| track.justify_end().bg(rgb(SELECTED))
-                        .child(div().size(px(12.)).rounded_full().bg(rgb(SELECTION_TEXT))))
-                    .when(!on, |track| track.justify_start().bg(rgb(PANEL)).border_1().border_color(rgb(BORDER_STRONG))
-                        .child(div().size(px(10.)).rounded_full().bg(rgb(TEXT_MUTED))))
-            };
             // A toggle switch row; arrows walk them, Space toggles.
             let check = |index: usize, cx: &mut Context<Self>| {
                 let on = flag_value(settings, index);
@@ -717,7 +710,7 @@ impl Explorer {
                     .when(index != settings.selected, |row| row.hover(|row| row.bg(rgb(HOVER))))
                     .child(div().flex_1().min_w_0().truncate().child(SETTING_FLAGS[index]))
                     .when(index==3,|row|row.child(kbd("Ctrl+H")))
-                    .child(switch(on))
+                    .child(crate::button_motion::toggle_switch(("setting-switch", index).into(), on))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(s) = this.settings.as_mut().filter(|s| !s.saving && !s.help_only) {
                             s.selected = index;
@@ -890,7 +883,10 @@ impl Explorer {
                 .child(div().id(("settings-options", settings.page)).relative().flex_1().min_h_0()
                     .child(div().id("settings-viewport").size_full().flex().flex_col()
                         .overflow_y_scroll().track_scroll(scroll).lock_scroll_axis()
-                        .pr(px(12.)).child(body.flex_none()))
+                        .pr(px(12.)).child(crate::disclosure_motion::fade_in(
+                            ("settings-page-fade", settings.page).into(),
+                            body.flex_none().into_any_element(),
+                        )))
                     .vertical_scrollbar(scroll))
                 .when_some(settings.error.clone(), |body, error| body.child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER)).child(error)))
                 .child(div().pt_1().border_t_1().border_color(rgb(BORDER)).flex().flex_none().items_center().gap_2()

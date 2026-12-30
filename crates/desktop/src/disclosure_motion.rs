@@ -27,6 +27,12 @@ pub(crate) fn chevron(id: ElementId, open: bool, content: Svg) -> impl IntoEleme
     Chevron { id, open, content }
 }
 
+/// Gentle opacity entrance when a keyed surface mounts (Quick Filter, Settings tabs).
+/// Keeps layout geometry unchanged and stops requesting frames once settled.
+pub(crate) fn fade_in(id: ElementId, content: AnyElement) -> impl IntoElement {
+    FadeIn { id, content }
+}
+
 #[derive(IntoElement)]
 struct Reveal {
     id: ElementId,
@@ -40,6 +46,33 @@ struct Chevron {
     id: ElementId,
     open: bool,
     content: Svg,
+}
+
+#[derive(IntoElement)]
+struct FadeIn {
+    id: ElementId,
+    content: AnyElement,
+}
+
+struct FadeState {
+    started: Instant,
+}
+
+impl FadeState {
+    fn sample(&self, now: Instant, animate: bool) -> (f32, bool) {
+        if !animate {
+            return (1., false);
+        }
+        let span = crate::motion_policy::diagnostic_span(
+            std::time::Duration::from_millis(crate::motion::TRANSIENT_MS),
+        );
+        let elapsed = now.saturating_duration_since(self.started);
+        if elapsed >= span {
+            return (1., false);
+        }
+        let t = crate::motion_policy::ease_out(elapsed, span);
+        (0.55 + 0.45 * t, true)
+    }
 }
 
 #[derive(Default)]
@@ -119,6 +152,17 @@ impl RenderOnce for Chevron {
     }
 }
 
+impl RenderOnce for FadeIn {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(self.id, cx, |_, _| FadeState { started: Instant::now() });
+        let (alpha, active) = state.read(cx).sample(Instant::now(), crate::theme::animations());
+        if active {
+            window.request_animation_frame();
+        }
+        div().flex_none().opacity(alpha).child(self.content)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +211,17 @@ mod tests {
         motion.sample(false, now, true);
         motion.sample(true, now, true);
         assert_eq!(motion.sample(false, now + Duration::from_millis(25), false), (0., false));
+    }
+
+    #[test]
+    fn fade_in_starts_soft_settles_and_skips_when_disabled() {
+        let start = Instant::now();
+        let fade = FadeState { started: start };
+        let (initial, active) = fade.sample(start, true);
+        assert!((initial - 0.55).abs() < 0.001 && active);
+        let (mid, active) = fade.sample(start + Duration::from_millis(crate::motion::TRANSIENT_MS / 2), true);
+        assert!(active && mid > initial && mid < 1.);
+        assert_eq!(fade.sample(start + Duration::from_millis(crate::motion::TRANSIENT_MS), true), (1., false));
+        assert_eq!(fade.sample(start, false), (1., false));
     }
 }
