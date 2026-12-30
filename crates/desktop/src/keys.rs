@@ -1352,7 +1352,7 @@ impl Explorer {
     /// It only dismisses transient UI state and a pending Recycle approval.
     pub(crate) fn key_dismiss(&mut self, _: &DismissOverlay, window: &mut Window, cx: &mut Context<Self>) {
         if self.version_editing.is_some() { self.close_version_rules(window, cx); return; }
-        if self.close_error.take().is_some() {cx.notify();return;}
+        if self.close_error.take().is_some() { self.save_labels(cx); cx.notify(); return; }
         if self.confirm_recycle.take().is_some() {
             self.status = "Удаление отменено".into();
             window.focus(&self.focus_handle,cx);

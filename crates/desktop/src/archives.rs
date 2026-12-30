@@ -215,17 +215,13 @@ impl Explorer {
                 this.transfers.fraction = None;
                 let (title, failures) = match result {
                     Ok(created) => {
-                        let title = format!("Создан архив: {}", browser::display_name(&created));
+                        let title = format!("Создан архив: {} · Ctrl+Z недоступен", browser::display_name(&created));
                         this.record_undo(crate::Undo {
                             receipts: Vec::new(),
                             unavailable: true,
                             label: format!("архив «{}»", browser::display_name(&created)),
                         });
                         this.motion.flash([created.clone()]);
-                        if this.pane_path(this.active_side()) == target {
-                            this.selected = Some(created);
-                            this.marked.clear();
-                        }
                         (title, Vec::new())
                     }
                     Err(error) if crate::transfers::is_cancellation(&error) => {

@@ -482,8 +482,104 @@ pub fn create_zip(
     control: &CopyControl,
 ) -> io::Result<PathBuf> {
     crate::guard::catch("создание архива", || {
-        create_zip_unguarded(sources, destination_dir, archive_name, control)
+        create_zip_unguarded(sources, destination_dir, archive_name, control, || {})
     })?
+}
+
+#[derive(PartialEq, Eq)]
+struct ZipItem {
+    src: PathBuf,
+    zip_path: String,
+    identity: (u64, u64),
+    is_dir: bool,
+    size: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+}
+
+fn zip_changed(path: &Path) -> io::Error {
+    io::Error::other(format!("Источник изменился при упаковке: {}", path.display()))
+}
+
+fn zip_plan(sources: &[PathBuf], control: &CopyControl, limit: usize) -> io::Result<(Vec<ZipItem>, u64)> {
+    let mut entries = Vec::new();
+    let mut total = 0u64;
+    let mut seen = HashSet::new();
+    for source in sources {
+        control.check()?;
+        crate::folder_copy::checked_metadata(source)?;
+        let parent = source.parent().ok_or_else(|| io::Error::other("Нельзя упаковать корень диска"))?;
+        for next in walkdir::WalkDir::new(source).follow_root_links(false).follow_links(false) {
+            control.check()?;
+            let entry = next.map_err(io::Error::other)?;
+            if entries.len() >= limit { return Err(limit_error()); }
+            let path = entry.path();
+            let mut zip_path = String::new();
+            for part in path.strip_prefix(parent).map_err(io::Error::other)?.components() {
+                let name = part.as_os_str().to_str().filter(|n| crate::operations::validate_leaf_name(n).is_ok())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
+                        format!("Недопустимое имя для ZIP: {}", path.display())))?;
+                if !zip_path.is_empty() { zip_path.push('/'); }
+                zip_path.push_str(name);
+            }
+            if !seen.insert(zip_path.to_lowercase()) {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("совпадающие имена в архиве: {zip_path}")));
+            }
+            let meta = crate::folder_copy::checked_metadata(path)?;
+            let (identity, stamp) = crate::undo_snapshot::identity(path)?;
+            if meta.file_type() != stamp.file_type() || entry.file_type() != stamp.file_type() {
+                return Err(zip_changed(path));
+            }
+            let is_dir = stamp.is_dir();
+            if is_dir { zip_path.push('/'); }
+            let size = if is_dir { 0 } else { stamp.len() };
+            total = total.checked_add(size).filter(|n| *n <= MAX_DECODED).ok_or_else(limit_error)?;
+            entries.push(ZipItem { src: path.to_owned(), zip_path, identity, is_dir, size,
+                modified: stamp.modified()?, created: stamp.created().ok() });
+        }
+    }
+    entries.sort_unstable_by(|a,b| a.zip_path.cmp(&b.zip_path));
+    Ok((entries, total))
+}
+
+impl ZipItem {
+    fn verify_reader(&self, file: &fs::File) -> io::Result<()> {
+        #[cfg(windows)]
+        let (id, meta) = crate::undo_snapshot::opened_identity(file)?;
+        #[cfg(unix)]
+        let (id, meta) = {
+            use std::os::unix::fs::MetadataExt;
+            let m = file.metadata()?;
+            ((m.dev(), m.ino()), m)
+        };
+        #[cfg(not(any(windows, unix)))]
+        let (id, meta) = crate::undo_snapshot::identity(&self.src)?;
+        if !meta.is_file() || self.identity != id || meta.len() != self.size
+            || meta.modified()? != self.modified || meta.created().ok() != self.created {
+            return Err(zip_changed(&self.src));
+        }
+        Ok(())
+    }
+
+    fn open(&self) -> io::Result<fs::File> {
+        crate::folder_copy::checked_metadata(&self.src)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).share_mode(FILE_SHARE_READ);
+        }
+        let file = opts.open(&self.src)?;
+        self.verify_reader(&file)?;
+        Ok(file)
+    }
 }
 
 fn create_zip_unguarded(
@@ -491,6 +587,7 @@ fn create_zip_unguarded(
     destination_dir: &Path,
     archive_name: &str,
     control: &CopyControl,
+    after_plan: impl FnOnce(),
 ) -> io::Result<PathBuf> {
     if sources.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "не выбраны файлы для архива"));
@@ -508,92 +605,8 @@ fn create_zip_unguarded(
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "папка назначения находится внутри архива"));
     }
 
-    struct ZipItem {
-        src: PathBuf,
-        zip_path: String,
-        is_dir: bool,
-        size: u64,
-        modified: Option<std::time::SystemTime>,
-    }
-
-    let mut entries: Vec<ZipItem> = Vec::new();
-    let mut total_bytes: u64 = 0;
-    let mut seen_names: HashSet<String> = HashSet::new();
-    for source in sources {
-        control.check()?;
-        let meta = crate::folder_copy::checked_metadata(source)?;
-        let root_name = source
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "некорректный путь источника"))?;
-        if meta.is_file() {
-            let clean_name = clean(&root_name);
-            if clean_name.is_empty() {
-                continue;
-            }
-            if !seen_names.insert(clean_name.to_lowercase()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("совпадающие имена в архиве: {clean_name}"),
-                ));
-            }
-            total_bytes = total_bytes.saturating_add(meta.len());
-            entries.push(ZipItem {
-                src: source.clone(),
-                zip_path: clean_name,
-                is_dir: false,
-                size: meta.len(),
-                modified: meta.modified().ok(),
-            });
-        } else if meta.is_dir() {
-            for walked in walkdir::WalkDir::new(source).follow_links(false) {
-                control.check()?;
-                let entry = walked.map_err(io::Error::other)?;
-                let entry_meta = crate::folder_copy::checked_metadata(entry.path())?;
-                let rel = entry.path().strip_prefix(source).map_err(io::Error::other)?;
-                let rel_text = rel
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                let zip_path = if rel_text.is_empty() {
-                    clean(&root_name)
-                } else {
-                    clean(&format!("{root_name}/{rel_text}"))
-                };
-                if zip_path.is_empty() {
-                    continue;
-                }
-                if !seen_names.insert(zip_path.to_lowercase()) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!("совпадающие имена в архиве: {zip_path}"),
-                    ));
-                }
-                if entry_meta.is_dir() {
-                    entries.push(ZipItem {
-                        src: entry.path().to_path_buf(),
-                        zip_path: format!("{zip_path}/"),
-                        is_dir: true,
-                        size: 0,
-                        modified: entry_meta.modified().ok(),
-                    });
-                } else if entry_meta.is_file() {
-                    total_bytes = total_bytes.saturating_add(entry_meta.len());
-                    entries.push(ZipItem {
-                        src: entry.path().to_path_buf(),
-                        zip_path,
-                        is_dir: false,
-                        size: entry_meta.len(),
-                        modified: entry_meta.modified().ok(),
-                    });
-                }
-                if entries.len() > MAX_ENTRIES {
-                    return Err(limit_error());
-                }
-            }
-        }
-    }
+    let (entries, total_bytes) = zip_plan(sources, control, MAX_ENTRIES)?;
+    after_plan();
     if entries.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "нет доступных файлов для упаковки"));
     }
@@ -608,29 +621,33 @@ fn create_zip_unguarded(
     let mut writer = zip::ZipWriter::new(temp);
     let mut buffer = [0u8; 64 * 1024];
 
-    for item in entries {
+    for item in &entries {
         control.check()?;
         let mut options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .large_file(item.size >= u32::MAX as u64);
-        if let Some(dt) = zip_datetime(item.modified) {
+        if let Some(dt) = zip_datetime(Some(item.modified)) {
             options = options.last_modified_time(dt);
         }
         if item.is_dir {
-            writer.add_directory(item.zip_path, options).map_err(zip_error)?;
+            writer.add_directory(item.zip_path.as_str(), options).map_err(zip_error)?;
             continue;
         }
-        writer.start_file(item.zip_path, options).map_err(zip_error)?;
-        let mut reader = fs::File::open(&item.src)?;
+        writer.start_file(item.zip_path.as_str(), options).map_err(zip_error)?;
+        let mut reader = item.open()?;
+        let mut remaining = item.size;
         loop {
             control.check()?;
             let read = reader.read(&mut buffer)?;
             if read == 0 {
                 break;
             }
+            remaining = remaining.checked_sub(read as u64).ok_or_else(|| zip_changed(&item.src))?;
             writer.write_all(&buffer[..read])?;
             control.add_copied_bytes(read as u64);
         }
+        if remaining != 0 { return Err(zip_changed(&item.src)); }
+        item.verify_reader(&reader)?;
     }
 
     let mut temp = writer.finish().map_err(zip_error)?;
@@ -638,7 +655,14 @@ fn create_zip_unguarded(
     temp.as_file_mut().sync_all()?;
     control.check()?;
 
+    let (current, _) = zip_plan(sources, control, MAX_ENTRIES)?;
+    if current != entries {
+        let path = current.iter().zip(&entries).find(|(a,b)| a != b)
+            .map(|(_,b)| b.src.as_path()).unwrap_or(first_source);
+        return Err(zip_changed(path));
+    }
     let final_path = crate::operations::free_destination(destination_dir, Path::new(&file_name), &[]);
+    control.check()?;
     temp.persist_noclobber(&final_path).map_err(|err| err.error)?;
     Ok(final_path)
 }
@@ -858,6 +882,66 @@ mod tests {
             "Проект.zip"
         );
         assert_eq!(default_zip_name(&[], false), "Архив.zip");
+    }
+
+    #[test]
+    fn zip_refuses_changes_between_scan_and_publication() {
+        for change in 0..3 {
+            let d = tempfile::tempdir().unwrap();
+            let root = d.path().join("project");
+            fs::create_dir(&root).unwrap();
+            let input = root.join("a.dwg");
+            fs::write(&input, b"original").unwrap();
+            let result = create_zip_unguarded(&[root.clone()], d.path(), "result", &CopyControl::default(), || {
+                match change {
+                    0 => fs::write(&input, b"").unwrap(),
+                    1 => {
+                        fs::rename(&input, d.path().join("old")).unwrap();
+                        fs::write(&input, b"modified").unwrap();
+                    }
+                    _ => fs::write(root.join("new"), b"additional").unwrap(),
+                }
+            });
+            assert!(result.is_err());
+            assert!(!d.path().join("result.zip").exists());
+            assert!(fs::read_dir(d.path()).unwrap().all(|f| !f.unwrap().file_name().to_string_lossy().ends_with(".fm-partial")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_rejects_late_link_and_never_skips_bad_names() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let input = root.join("ok");
+        fs::write(&input, b"original").unwrap();
+        let bad = root.join("bad.");
+        fs::write(&bad, b"unsupported").unwrap();
+        for paths in [vec![input.clone(), bad.clone()], vec![root]] {
+            let err = create_zip(&paths, d.path(), "bad", &CopyControl::default()).unwrap_err();
+            assert!(err.to_string().contains("bad."));
+        }
+        assert!(create_zip_unguarded(&[input.clone()], d.path(), "late", &CopyControl::default(), || {
+            fs::remove_file(&input).unwrap();
+            std::os::unix::fs::symlink(&bad, &input).unwrap();
+        }).is_err());
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn zip_limit_includes_loose_files_in_either_order() {
+        let d = tempfile::tempdir().unwrap();
+        let folder = d.path().join("folder");
+        let file = d.path().join("file");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("inner"), b"1").unwrap();
+        fs::write(&file, b"2").unwrap();
+        let c = CopyControl::default();
+        for paths in [[folder.clone(), file.clone()], [file, folder]] {
+            assert_eq!(zip_plan(&paths, &c, 3).unwrap().0.len(), 3);
+            assert!(zip_plan(&paths, &c, 2).is_err());
+        }
     }
 
     #[test]

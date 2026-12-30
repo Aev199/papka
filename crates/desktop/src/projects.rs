@@ -40,7 +40,9 @@ impl Explorer {
     // The title bar, Alt+F4, update restart and "close without saving"
     // must all leave an in-flight disk operation in its owning process.
     pub(crate) fn can_stop_work(&mut self, cx: &mut Context<Self>) -> bool {
-        let reason = if self.transfers.copying || self.transfers.busy {
+        let reason = if self.labels.writing {
+            "Дождитесь сохранения меток"
+        } else if self.transfers.copying || self.transfers.busy {
             self.transfers.panel_hidden = false;
             "Окно остаётся открытым. Дождитесь завершения операции с файлами"
         } else if self.transfers.pending.is_some() {
@@ -64,6 +66,11 @@ impl Explorer {
     }
     pub(crate) fn prepare_exit(&mut self, remember: bool, cx: &mut Context<Self>) -> bool {
         if !self.can_stop_work(cx) { return false; }
+        if let Some(error) = self.labels.save_error.clone() {
+            self.close_error = Some(error);
+            cx.notify();
+            return false;
+        }
         if let Some(message) = self.cards.close_blocker(cx) {
             self.status = message;
             cx.notify();

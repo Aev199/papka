@@ -742,7 +742,7 @@ fn check_delete_choices(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,fil
         let mut permanent = previous.clone();
         permanent.action = Action::Delete;
         ui.status = "Готово. Ctrl+Z — отменить.".into();
-        ui.push_undo(vec![previous,permanent],"группа".into());
+        ui.push_undo(vec![previous,permanent],"группа".into(), cx);
         assert!(ui.status.contains("1 из 2") && !ui.status.contains("Корзин"));
         assert_eq!(ui.undo_stack.last().unwrap().command_label().as_deref(),Some("Отменить частично: группа"));
         ui.undo_stack.truncate(depth);

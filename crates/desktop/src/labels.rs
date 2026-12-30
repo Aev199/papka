@@ -24,20 +24,25 @@ pub(crate) fn color(label: Label) -> u32 {
 }
 
 enum LabelWrite {
-    Set {
-        paths: Vec<PathBuf>,
-        label: Option<Label>,
-        done: std::sync::mpsc::SyncSender<std::io::Result<()>>,
-    },
-    Move(Vec<(PathBuf, PathBuf)>),
-    #[cfg(test)]
-    Flush(std::sync::mpsc::SyncSender<()>),
+    Set(Vec<PathBuf>, Option<Label>),
+    Move(PathBuf, PathBuf),
+}
+
+impl LabelWrite {
+    fn apply(&self, store: &Labels) -> std::io::Result<()> {
+        match self {
+            Self::Set(paths, label) => store.set(paths, *label),
+            Self::Move(from, to) => store.moved(from, to),
+        }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct LabelState {
     store: Option<Arc<Labels>>,
-    writer: Option<std::sync::mpsc::Sender<LabelWrite>>,
+    pending: std::collections::VecDeque<Arc<LabelWrite>>,
+    pub(crate) writing: bool,
+    pub(crate) save_error: Option<String>,
     map: HashMap<String, Label>,
     /// Panes that show only items with a label.
     pub(crate) filters: HashMap<GroupId, Label>,
@@ -56,36 +61,22 @@ impl LabelState {
         LabelState { store, map, ..LabelState::default() }
     }
 
-    fn send(&mut self, write: LabelWrite) -> std::io::Result<()> {
-        let Some(store) = self.store.clone() else {
-            return Err(std::io::Error::other("база меток недоступна"));
-        };
-        if self.writer.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel::<LabelWrite>();
-            std::thread::Builder::new().name("papka-labels-writer".into()).spawn(move || {
-                while let Ok(op) = rx.recv() {
-                    match op {
-                        LabelWrite::Set { paths, label, done } => {
-                            let _ = done.send(store.set(&paths, label));
-                        }
-                        LabelWrite::Move(moves) => {
-                            for (from, to) in moves { let _ = store.moved(&from, &to); }
-                        }
-                        #[cfg(test)]
-                        LabelWrite::Flush(done) => {
-                            let _ = done.send(());
-                        }
-                    }
-                }
-            })?;
-            self.writer = Some(tx);
+    // Keep the head until SQLite confirms the transaction. Later writes
+    // must never overtake a failed rename, even on retry.
+    fn begin_write(&mut self) -> Option<(Arc<Labels>, Arc<LabelWrite>)> {
+        if self.writing { return None; }
+        let next = (self.store.clone()?, self.pending.front()?.clone());
+        self.writing = true;
+        self.save_error = None;
+        Some(next)
+    }
+
+    fn finish_write(&mut self, result: std::io::Result<()>) {
+        self.writing = false;
+        match result {
+            Ok(()) => { self.pending.pop_front(); }
+            Err(error) => self.save_error = Some(format!("Не удалось сохранить метки: {error}")),
         }
-        let sent = self.writer.as_ref().is_some_and(|tx| tx.send(write).is_ok());
-        if !sent {
-            self.writer = None;
-            return Err(std::io::Error::other("поток сохранения меток остановлен"));
-        }
-        Ok(())
     }
 
     pub(crate) fn retain_groups(&mut self, ids: &[GroupId]) {
@@ -99,6 +90,23 @@ impl LabelState {
 }
 
 impl Explorer {
+    pub(crate) fn save_labels(&mut self, cx: &mut Context<Self>) {
+        let Some((store, op)) = self.labels.begin_write() else { return };
+        let task = cx.background_spawn(async move { op.apply(&store) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.labels.finish_write(result);
+                if let Some(error) = &this.labels.save_error {
+                    this.status = error.clone();
+                } else {
+                    this.save_labels(cx);
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     pub(crate) fn label_of(&self, path: &Path) -> Option<Label> {
         self.labels.get(path)
     }
@@ -122,22 +130,8 @@ impl Explorer {
             (None, _) => format!("Метки сняты: {count}"),
         };
         if self.labels.store.is_some() {
-            let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
-            if let Err(error) = self.labels.send(LabelWrite::Set { paths, label, done: done_tx }) {
-                self.status = format!("Метка не сохранена: {error}");
-            } else {
-                let task = cx.background_spawn(async move {
-                    done_rx.recv().unwrap_or_else(|_| Err(std::io::Error::other("поток сохранения меток остановлен")))
-                });
-                cx.spawn(async move |this, cx| {
-                    if let Err(error) = task.await {
-                        let _ = this.update(cx, |this, cx| {
-                            this.status = format!("Метка не сохранена: {error}");
-                            cx.notify();
-                        });
-                    }
-                }).detach();
-            }
+            self.labels.pending.push_back(Arc::new(LabelWrite::Set(paths, label)));
+            self.save_labels(cx);
         } else {
             self.status.push_str(" (не сохранится: база меток недоступна)");
         }
@@ -181,7 +175,7 @@ impl Explorer {
 
     /// Renamed and moved items keep their labels; an undone move takes
     /// them back (`undo` = true).
-    pub(crate) fn follow_labels(&mut self, receipts: &[Receipt], undo: bool) {
+    pub(crate) fn follow_labels(&mut self, receipts: &[Receipt], undo: bool, cx: &mut Context<Self>) {
         let moves: Vec<(PathBuf, PathBuf)> = receipts.iter()
             .filter(|receipt| !receipt.merged_directory() && matches!(receipt.action, Action::Move | Action::Rename))
             .filter_map(|receipt| receipt.destination.clone().map(|to| (receipt.source.clone(), to)))
@@ -198,7 +192,8 @@ impl Explorer {
         }
         self.labels.revision += 1;
         if self.labels.store.is_some() {
-            let _ = self.labels.send(LabelWrite::Move(moves));
+            self.labels.pending.extend(moves.into_iter().map(|(from,to)| Arc::new(LabelWrite::Move(from,to))));
+            self.save_labels(cx);
         }
     }
 }
@@ -221,17 +216,28 @@ mod tests {
         let mut state = LabelState::from_store(Some(store.clone()));
         let a = dir.join("alpha.dwg");
         let b = dir.join("beta.dwg");
-        let (tx1, _rx1) = std::sync::mpsc::sync_channel(1);
-        state.send(LabelWrite::Set { paths: vec![a.clone()], label: Some(Label::Work), done: tx1 }).unwrap();
-        state.send(LabelWrite::Move(vec![(a.clone(), b.clone())])).unwrap();
-        let (tx2, _rx2) = std::sync::mpsc::sync_channel(1);
-        state.send(LabelWrite::Set { paths: vec![b.clone()], label: Some(Label::Issued), done: tx2 }).unwrap();
-        state.send(LabelWrite::Move(vec![(b.clone(), a.clone())])).unwrap();
-        let (tx3, _rx3) = std::sync::mpsc::sync_channel(1);
-        state.send(LabelWrite::Set { paths: vec![a.clone()], label: Some(Label::Review), done: tx3 }).unwrap();
-        let (flush_tx, flush_rx) = std::sync::mpsc::sync_channel(1);
-        state.send(LabelWrite::Flush(flush_tx)).unwrap();
-        flush_rx.recv().unwrap();
+        state.pending.extend([
+            LabelWrite::Set(vec![a.clone()], Some(Label::Work)),
+            LabelWrite::Move(a.clone(), b.clone()),
+            LabelWrite::Set(vec![b.clone()], Some(Label::Issued)),
+            LabelWrite::Move(b.clone(), a.clone()),
+            LabelWrite::Set(vec![a.clone()], Some(Label::Review)),
+        ].into_iter().map(Arc::new));
+        let (_, first) = state.begin_write().unwrap();
+        assert!(state.begin_write().is_none());
+        state.finish_write(first.apply(&store));
+        let (_, failed) = state.begin_write().unwrap();
+        state.finish_write(Err(std::io::Error::other("database busy")));
+        assert!(state.save_error.is_some());
+        let (_, retry) = state.begin_write().unwrap();
+        assert!(Arc::ptr_eq(&failed, &retry));
+        state.finish_write(retry.apply(&store));
+        assert_eq!(store.all().unwrap().get(&labels::key(&b)), Some(&Label::Work));
+        while let Some((db, op)) = state.begin_write() {
+            op.apply(&db).unwrap();
+            state.finish_write(Ok(()));
+        }
+        assert!(!state.writing && state.save_error.is_none() && state.pending.is_empty());
         let all = store.all().unwrap();
         assert_eq!(all.get(&labels::key(&a)), Some(&Label::Review));
         assert_eq!(all.get(&labels::key(&b)), None);

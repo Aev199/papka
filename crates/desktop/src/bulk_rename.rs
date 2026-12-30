@@ -213,7 +213,7 @@ impl Explorer {
                     Some(error) => format!("Переименовано {done}/{total}. {error}. Завершённые действия можно отменить Ctrl+Z."),
                     None => format!("Переименовано: {done}. Ctrl+Z — отменить группу."),
                 };
-                if !receipts.is_empty() { this.push_undo(receipts, format!("переименование группы ({done})")); }
+                if !receipts.is_empty() { this.push_undo(receipts, format!("переименование группы ({done})"), cx); }
                 cx.notify();
             });
         }).detach();

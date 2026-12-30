@@ -385,7 +385,7 @@ impl Explorer {
                 if !created.is_empty() {
                     this.motion.flash(created.iter().filter_map(|receipt| receipt.destination.clone()));
                     let label = format!("копирование ({})", created.len());
-                    this.push_undo(created, label);
+                    this.push_undo(created, label, cx);
                 }
                 this.start_queued(cx);
                 cx.notify();
@@ -459,7 +459,7 @@ impl Explorer {
                     } else {
                         format!("перенос ({moved})")
                     };
-                    this.push_undo(receipts, label);
+                    this.push_undo(receipts, label, cx);
                 }
                 if let Some(error) = cut_error {
                     this.status.push_str(&format!(" Не удалось обновить буфер: {error}"));

@@ -84,7 +84,7 @@ impl Explorer {
                         this.motion.flash(receipt.destination.clone());
                         if let Some(dest) = receipt.destination.clone() {
                             let label = format!("создание {} «{}»", if file { "файла" } else { "папки" }, browser::display_name(&dest));
-                            this.push_undo(vec![receipt.clone()], label);
+                            this.push_undo(vec![receipt.clone()], label, cx);
                         }
                         let selected = normalized(receipt.destination);
                         if this.browser.active_tab().id() == origin.0 && !this.search.active
@@ -276,7 +276,7 @@ impl Explorer {
                         this.motion.flash(receipt.destination.clone());
                         let label = format!("переименование «{}»", browser::display_name(&receipt.source));
                         this.status = "Переименовано. Ctrl+Z — отменить.".into();
-                        this.push_undo(vec![receipt], label);
+                        this.push_undo(vec![receipt], label, cx);
                     }
                     Err(error) => {
                         if pending {
@@ -294,8 +294,8 @@ impl Explorer {
         }).detach();
     }
 
-    pub(crate) fn push_undo(&mut self, receipts: Vec<Receipt>, label: String) {
-        self.follow_labels(&receipts, false);
+    pub(crate) fn push_undo(&mut self, receipts: Vec<Receipt>, label: String, cx: &mut Context<Self>) {
+        self.follow_labels(&receipts, false, cx);
         let total = receipts.len();
         let manual_recycle = receipts.iter().any(|r| r.action == Action::Recycle && !r.can_undo());
         let receipts: Vec<_> = receipts.into_iter().filter(Receipt::can_undo).collect();
@@ -392,7 +392,7 @@ impl Explorer {
             let _ = weak.update(cx, |this, cx| {
                 this.transfers.busy = false;
                 this.start_queued(cx);
-                this.follow_labels(&undone, true);
+                this.follow_labels(&undone, true, cx);
                 let removed = |path: &std::path::Path| undone.iter().any(|receipt| {
                     !receipt.merged_directory() && matches!(receipt.action, Action::Copy | Action::Move | Action::Rename | Action::CreateFile | Action::CreateFolder)
                         && receipt.destination.as_ref().is_some_and(|destination|
@@ -600,7 +600,7 @@ impl Explorer {
             } else {
                 format!("удаление ({})", completed.len())
             };
-            self.push_undo(completed, label);
+            self.push_undo(completed, label, cx);
         }
     }
 
