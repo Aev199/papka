@@ -67,7 +67,7 @@ impl Explorer {
         let body: AnyElement = match &comparison.rows {
             None => div().p_4().text_color(rgb(TEXT_DIM)).child(if comparison.preparing { "Готовим копирование… Esc — отменить" } else { "Сравниваем…" }).into_any_element(),
             Some(Err(error)) => div().p_4().text_color(rgb(DANGER)).child(format!("Сравнить не удалось: {error}")).into_any_element(),
-            Some(Ok(rows)) if rows.is_empty() => div().p_4().text_color(rgb(SUCCESS)).child("Папки совпадают: имена, размеры и даты одинаковы.").into_any_element(),
+            Some(Ok(rows)) if rows.is_empty() => div().p_4().text_color(rgb(SUCCESS)).child("По именам, размерам и датам различий нет. Допуск по времени — 2 с. Содержимое не проверялось.").into_any_element(),
             Some(Ok(rows)) => {
                 // The plan covers all rows. Keep every one inspectable without
                 // materializing thousands of GPUI children on every redraw.

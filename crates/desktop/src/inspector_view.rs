@@ -75,9 +75,7 @@ impl Explorer {
                     .children(match entry.phase.as_deref() {
                         Some("move_copying") => Some("Этап: создание копии"),
                         Some("move_verifying_copy") => Some("Этап: проверка копии"),
-                        Some("move_recycling_source") => Some("Этап: перенос исходника в Корзину"),
                         Some("undo_restoring_source") => Some("Этап: восстановление исходника"),
-                        Some("undo_recycling_copy") => Some("Этап: перенос копии в Корзину"),
                         Some("replace_recycling_old") => Some("Этап: прежний файл в Корзину"),
                         Some("replace_setting_old_aside") => Some("Этап: перенос прежнего файла в резервный путь"),
                         Some("replace_restoring_backup") => Some("Этап: восстановление резервного файла"),
@@ -90,7 +88,8 @@ impl Explorer {
                         Some("replace_verifying_copy") => Some("Этап: проверка новой копии"),
                         Some("undo_replacement_incoming") => Some("Этап: отмена нового действия"),
                         Some("undo_replacement_restore_old") => Some("Этап: восстановление прежнего файла"),
-                        other => other,
+                        Some(other) => Some(crate::messages::cleanup_phase(other)),
+                        None => None,
                     }.map(str::to_owned))
                     .children(entry.error.as_ref().filter(|text|entry.recovery.as_ref()!=Some(text)).cloned())
                     .children(entry.recovery.clone())

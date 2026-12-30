@@ -154,8 +154,32 @@ pub fn deletion_origin(folder: &std::path::Path) -> (String,String) {
     (format!("Из папки: {tail}"),full)
 }
 
+// Checkpoints describe intent. Legacy rows never recorded the removal strategy.
+pub(crate) fn cleanup_phase(phase: &str) -> &str {
+    match phase {
+        "move_source_to_bin" => "Этап: перенос исходника в Корзину",
+        "move_source_permanent" => "Этап: безвозвратное удаление исходника",
+        "undo_copy_to_bin" => "Этап: перенос копии в Корзину",
+        "undo_copy_permanent" => "Этап: безвозвратное удаление копии",
+        "move_recycling_source" => "Этап: удаление исходника (способ не записан)",
+        "undo_recycling_copy" => "Этап: удаление копии (способ не записан)",
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cleanup_does_not_promise_recovery_for_legacy_or_permanent_removal() {
+        for key in ["move_recycling_source", "undo_recycling_copy"] {
+            assert!(super::cleanup_phase(key).contains("способ не записан"));
+        }
+        for prefix in ["move_source", "undo_copy"] {
+            assert!(super::cleanup_phase(&format!("{prefix}_permanent")).contains("безвозвратное"));
+            assert!(super::cleanup_phase(&format!("{prefix}_to_bin")).contains("Корзину"));
+        }
+    }
+
     #[test]
     fn the_journal_never_substitutes_a_recycle_bin_for_undo_or_unknown_targets() {
         let mut entry=crate::InterruptedAction{id:7,action:"undo_create_file".into(),source:"a.txt".into(),destination:None,

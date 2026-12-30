@@ -59,7 +59,8 @@ pub(crate) fn execute(
         target_snapshot.verify(target)?;
         control.check()?;
         // Writing this phase must succeed before the source mutation starts.
-        checkpoint("move_recycling_source")?;
+        let recycle = crate::path_utils::has_recycle_bin(&plan.source);
+        checkpoint(if recycle { "move_source_to_bin" } else { "move_source_permanent" })?;
         // The checkpoint itself may block or another process may write meanwhile.
         source_snapshot.verify(&plan.source)?;
         target_snapshot.verify(target)?;
@@ -68,7 +69,7 @@ pub(crate) fn execute(
         // A network share or USB drive has no Recycle Bin: the moved source
         // goes for good, as in Explorer (the copy was verified above), and
         // such a move cannot be undone.
-        if crate::path_utils::has_recycle_bin(&plan.source) {
+        if recycle {
             crate::recycle_bin::recycle(&plan.source)
         } else {
             crate::path_utils::remove_permanently(&plan.source).map(|()| None)
@@ -128,7 +129,8 @@ impl UndoState {
         let restored = restored.as_ref().unwrap();
         let original = restored.outcome.restored_path.as_ref().unwrap();
         let cleanup = (|| {
-            checkpoint("undo_recycling_copy")?;
+            let recycle = crate::path_utils::has_recycle_bin(target);
+            checkpoint(if recycle { "undo_copy_to_bin" } else { "undo_copy_permanent" })?;
             snapshot.verify(target)?;
             let original_snapshot = restored
                 .snapshot
@@ -140,7 +142,7 @@ impl UndoState {
             snapshot.verify(target)?;
             // The copy matches the restored original; without a Recycle
             // Bin there it is removed for good.
-            if crate::path_utils::has_recycle_bin(target) {
+            if recycle {
                 crate::recycle_bin::recycle(target)?;
             } else {
                 crate::path_utils::remove_permanently(target)?;
@@ -173,7 +175,7 @@ mod tests {
         let control = CopyControl::default();
         let error = plan
             .execute_cross_volume(&control, &|phase| {
-                if phase == "move_recycling_source" {
+                if matches!(phase, "move_source_to_bin" | "move_source_permanent") {
                     control.cancel();
                 }
                 Ok(())
@@ -192,7 +194,7 @@ mod tests {
         let plan = Plan::prepare(Action::Move, &source, Some(&target)).unwrap();
         assert!(plan
             .execute_cross_volume(&CopyControl::default(), &|phase| {
-                if phase == "move_recycling_source" {
+                if matches!(phase, "move_source_to_bin" | "move_source_permanent") {
                     fs::write(&target, b"new work must survive")?;
                 }
                 Ok(())
@@ -233,7 +235,7 @@ mod tests {
             .unwrap();
         assert!(receipt
             .undo_with_checkpoint(&|phase| {
-                if phase == "undo_recycling_copy" {
+                if matches!(phase, "undo_copy_to_bin" | "undo_copy_permanent") {
                     Err(std::io::Error::other("journal unavailable"))
                 } else {
                     Ok(())
@@ -270,7 +272,7 @@ mod tests {
         let plan = Plan::prepare(Action::Move, &source, Some(&target)).unwrap();
         let error = plan
             .execute_cross_volume(&CopyControl::default(), &|phase| {
-                if phase == "move_recycling_source" {
+                if matches!(phase, "move_source_to_bin" | "move_source_permanent") {
                     Err(std::io::Error::other("journal unavailable"))
                 } else {
                     Ok(())
@@ -326,7 +328,7 @@ mod tests {
             .unwrap();
         let error = receipt
             .undo_with_checkpoint(&|phase| {
-                if phase == "undo_recycling_copy" {
+                if matches!(phase, "undo_copy_to_bin" | "undo_copy_permanent") {
                     Err(std::io::Error::other("journal unavailable"))
                 } else {
                     Ok(())
@@ -418,7 +420,7 @@ mod volume_acceptance {
             let plan = Plan::prepare(Action::Move,&source,Some(&target)).unwrap();
             let control = CopyControl::default();
             let checkpoint = |phase: &str| {
-                if phase == "move_recycling_source" {
+                if matches!(phase, "move_source_to_bin" | "move_source_permanent") {
                     if cancel { control.cancel(); }
                     else { return Err(io::Error::other("journal offline")); }
                 }
