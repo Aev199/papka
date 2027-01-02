@@ -9,6 +9,7 @@ use gpui::{AnyElement, Context, MouseButton, div, prelude::*, px};
 
 use crate::Explorer;
 use crate::theme::*;
+use crate::ui_tokens as ui;
 
 /// The build's version: CI stamps it, local builds are "-dev".
 pub(crate) const VERSION: &str = match option_env!("PAPKA_VERSION") {
@@ -518,8 +519,11 @@ impl Explorer {
             Phase::Ready(_) | Phase::RolledBack => "Перезапустить".into(),
             _ => return None,
         };
-        Some(div().id("update-badge").mr_1().h(px(22.)).px_2().flex().items_center().gap_1().rounded(px(4.))
-            .cursor_pointer().bg(rgb(ACCENT_SOFT)).text_size(px(12.)).text_color(rgb(TEXT))
+        Some(div().id("update-badge").mr_1().h(px(22.)).px_2().flex().items_center().gap_1()
+            .rounded(px(ui::CONTROL_RADIUS)).border_1().border_color(accent_alpha(0x40))
+            .cursor_pointer().bg(rgb(ACCENT_SOFT)).text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT))
+            .hover(|s| s.bg(rgb(HOVER))).active(|s| s.opacity(0.8))
+            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Открыть сведения об обновлении").build(window, cx))
             .child(gpui::svg().path("fm/download.svg").size(px(12.)).text_color(rgb(ACCENT)))
             .child(label)
             .on_click(cx.listener(|this, _, _, cx| {

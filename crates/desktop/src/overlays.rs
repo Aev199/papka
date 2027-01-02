@@ -7,6 +7,7 @@ use gpui::{
 };
 use gpui_component::ElementExt;
 use gpui_component::input::Input;
+use gpui_component::scroll::ScrollableElement;
 use gpui_component::tooltip::Tooltip;
 
 use crate::Explorer;
@@ -60,6 +61,7 @@ impl Explorer {
                     .on_click(cx.listener(|this,_,_,cx| this.close_tour(cx)))));
         crate::popup_motion::backdrop("tour-backdrop").flex().items_center().justify_center()
             .bg(modal_backdrop())
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_tour(cx)))
             .child(card.mt(px(6.*(1.-phase.alpha))))
             .opacity(phase.alpha).when(phase.closing,|view|view.child(crate::popup_motion::shield()))
             .into_any_element()
@@ -252,16 +254,18 @@ impl Explorer {
             let selection = if current { look.selection.clone() } else { Default::default() };
             let frame = selection.frame();
             let rendered: AnyElement = match content {
-            QuickContent::Loading => div().text_color(rgb(TEXT_DIM)).child("Загрузка…").into_any_element(),
+            QuickContent::Loading => div().size_full().flex().items_center().justify_center().gap_2().text_color(rgb(TEXT_DIM))
+                .child(crate::view::loading_indicator(crate::view::icon("fm/loader.svg", ACCENT), "quick-look-spinner", std::time::Duration::from_millis(900)))
+                .child("Загрузка…").into_any_element(),
             QuickContent::Image(file) => zoomed(file,pose,false),
             QuickContent::Markdown(doc) => div().id(("quick-look-markdown", look.markdown_raw as usize))
-                .size_full().overflow_y_scroll().p_4().child(doc.render(look.markdown_raw, &frame)).into_any_element(),
+                .size_full().overflow_y_scrollbar().p_4().child(doc.render(look.markdown_raw, &frame)).into_any_element(),
             QuickContent::Text(text) => {
-                div().id("quick-look-text").size_full().overflow_y_scroll().p_3()
-                    .font_family("Consolas").text_size(px(ui::SECONDARY_TEXT)).line_height(px(18.)).text_color(rgb(TEXT))
+                div().id("quick-look-text").size_full().overflow_y_scrollbar().p_3()
+                    .font_family(if cfg!(target_os = "windows") { "Consolas" } else { "monospace" }).text_size(px(ui::SECONDARY_TEXT)).line_height(px(18.)).text_color(rgb(TEXT))
                     .child(frame.styled(text.text.clone(), text.styles(), '\n')).into_any_element()
             }
-            QuickContent::Word(preview) => div().id("quick-look-word").size_full().overflow_y_scroll().p_4()
+            QuickContent::Word(preview) => div().id("quick-look-word").size_full().overflow_y_scrollbar().p_4()
                 .text_size(px(ui::DIALOG_TITLE_TEXT)).line_height(px(23.)).text_color(rgb(TEXT))
                 .child(frame.plain(if preview.text.is_empty() { "В документе нет доступного текста".into() } else { preview.text.clone() }))
                 .into_any_element(),
@@ -360,7 +364,7 @@ impl Explorer {
         } else {
             "Пробел или Esc — закрыть · ↑ ↓ — соседние файлы"
         };
-        let compact_pdf = matches!(look.content,QuickContent::Pdf { .. }) && window_width < 1024.;
+        let compact_pdf = matches!(look.content,QuickContent::Pdf { .. }) && window_width < 1120.;
         // Multi-sheet books use the left side for tabs, not the usual
         // truncation notice. Give the notice priority over keyboard help.
         let (sheets,partial) = match &look.content {
@@ -384,6 +388,16 @@ impl Explorer {
             .on_mouse_down(MouseButton::Left, |_,_,cx| cx.stop_propagation())
             .child(div().h(px(40.)).flex_none().px_3().flex().items_center().gap_2().border_b_1().border_color(rgb(BORDER))
                 .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(name))
+                .when(look.zoomable() && (look.zoom - 1.).abs() > 0.01, |bar| bar.child(
+                    text_button("quick-look-zoom", format!("{}%", (look.zoom * 100.).round() as i32), ButtonKind::Ghost)
+                        .tooltip(|window, cx| Tooltip::new("Сбросить масштаб (100%)").build(window, cx))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(look) = this.quick_look.as_mut() {
+                                look.zoom = 1.;
+                                look.pan = Default::default();
+                                cx.notify();
+                            }
+                        }))))
                 .when(matches!(look.content, QuickContent::Markdown(_)), |bar| bar.child(
                     text_button("markdown-mode", if look.markdown_raw { "С оформлением" } else { "Исходный текст" }, ButtonKind::Ghost)
                         .on_click(cx.listener(|this, _, _, cx| {

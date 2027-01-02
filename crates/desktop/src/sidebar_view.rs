@@ -347,7 +347,8 @@ impl Explorer {
     fn drop_zone(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let items = self.zone.items();
         let mut zone = div().id("drop-zone").mx_2().p_2().rounded(px(ui::CONTROL_RADIUS)).flex().flex_col().gap_1()
-            .when(!items.is_empty(), |zone| zone.border_1().border_color(rgb(BORDER)).bg(rgb(SURFACE)))
+            .border_1().border_color(rgb(BORDER)).bg(rgb(SURFACE))
+            .when(items.is_empty(), |zone| zone.hover(|s| s.border_color(rgb(BORDER_STRONG))))
             .drag_over::<FileDragInfo>(|style, _, _, _| style.border_color(rgb(ACCENT)).bg(rgb(ACCENT_SOFT)))
             .on_drop(cx.listener(|this, data: &FileDragInfo, _, cx| this.stage_paths(&data.paths, cx)))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(rgb(ACCENT)).bg(rgb(ACCENT_SOFT)))
@@ -393,15 +394,12 @@ impl Explorer {
                     .on_click(cx.listener(|this, _, _, cx| this.paste(cx))))
                 .child(text_button("zone-move", "Переместить сюда", ButtonKind::Ghost).w_full().text_size(px(ui::SECONDARY_TEXT))
                     .on_click(cx.listener(|this, _, _, cx| this.move_staged(cx))))
-        ).child(
-            div().id("zone-clear").text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_DIM)).cursor_pointer()
-                .hover(|style| style.text_color(rgb(TEXT)))
-                .child("Очистить")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.clear_staging();
-                    this.status = "Отложенные файлы убраны; сами файлы не изменены".into();
-                    cx.notify();
-                }))
+                .child(text_button("zone-clear", "Очистить", ButtonKind::Ghost).w_full().text_size(px(ui::SECONDARY_TEXT))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_staging();
+                        this.status = "Отложенные файлы убраны; сами файлы не изменены".into();
+                        cx.notify();
+                    })))
         )
     }
 

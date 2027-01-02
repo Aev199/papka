@@ -26,7 +26,9 @@ pub(crate) const SETTINGS_ROW_HEIGHT: f32 = 28.;
 pub(crate) const CHOICE_HEIGHT: f32 = 24.;
 pub(crate) const PALETTE_HEADER_HEIGHT: f32 = 44.;
 pub(crate) const PALETTE_FOOTER_HEIGHT: f32 = 28.;
+#[cfg(test)]
 pub(crate) const CHECKBOX_SIZE: f32 = 16.;
+#[cfg(test)]
 pub(crate) const CHECKMARK_SIZE: f32 = 12.;
 pub(crate) const INSPECTOR_LABEL_WIDTH: f32 = 84.;
 pub(crate) const INSPECTOR_PREVIEW_HEIGHT: f32 = 240.;
@@ -126,7 +128,7 @@ impl StatusLayout {
     pub fn filter_captions(&self, copying: bool) -> (f32, f32) {
         if copying || self.chip == 0. { return (self.chip, self.chip); }
         let available = 2. * self.chip + self.transfer + 2. * STATUS_BUTTON_SIZE + 3. * 4.;
-        let kind = (available - 64.).min(128.);
+        let kind = (available - 60.).min(128.);
         (kind, (available - kind).min(128.))
     }
 }

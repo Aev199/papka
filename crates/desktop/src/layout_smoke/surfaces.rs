@@ -124,7 +124,7 @@ fn check_menu_focus(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>) {
         assert_eq!(aligned.len(),1,"no arrow beside {row:?} in {signs:?}");
         assert_eq!(aligned[0].size,size(px(14.),px(14.)));
     });
-    arrow(parent,290.);
+    arrow(parent,314.);
     assert_eq!(parent.left(),first.left());
     assert!(parent.top()>first.top());
     send_key(win,cx,"right");

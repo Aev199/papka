@@ -208,13 +208,20 @@ impl Explorer {
                     .rounded(px(1.)).bg(rgb(ACCENT))))
                 .when(!active,|row|row.text_color(rgb(TEXT_MUTED)).hover(|style|style.bg(rgb(HOVER)).text_color(rgb(TEXT))))
                 .tooltip(move |window,cx|Tooltip::new(tip.clone()).build(window,cx))
-                .when(!tab.pinned, |row|row.child(small_icon(if loading { "fm/loader.svg" } else { "fm/folder-fill.svg" },
-                    if loading { ACCENT } else if active && focused { FOLDER } else { TEXT_DIM })))
+                .when(!tab.pinned, |row|row.child(if loading {
+                    crate::view::loading_indicator(small_icon("fm/loader.svg", ACCENT), ("tab-loader", tab.id()), std::time::Duration::from_millis(900))
+                } else {
+                    small_icon("fm/folder-fill.svg", if active && focused { FOLDER } else { TEXT_DIM }).into_any_element()
+                }))
                 .when(tab.pinned, |row| {
                     let away = tab.pin_path.as_ref().is_some_and(|p| p != &tab.pane.path);
                     row.child(div().id(("tab-home",tab.id())).flex_none().size(px(20.)).rounded_sm()
                         .flex().items_center().justify_center()
-                        .child(small_icon(if loading {"fm/loader.svg"} else {"fm/home.svg"}, if away {TEXT_MUTED} else {ACCENT}))
+                        .child(if loading {
+                            crate::view::loading_indicator(small_icon("fm/loader.svg", ACCENT), ("tab-loader", tab.id()), std::time::Duration::from_millis(900))
+                        } else {
+                            small_icon("fm/home.svg", if away {TEXT_MUTED} else {ACCENT}).into_any_element()
+                        })
                         .when(away, |button|button.hover(|style|style.bg(rgb(PRESSED)))
                             .tooltip(|window,cx|Tooltip::new("К закреплённой папке (Alt+Home)").build(window,cx))
                             .on_click(cx.listener(move |this,_,window,cx| {
@@ -269,7 +276,7 @@ impl Explorer {
                 .relative().flex_none().max_w(px(badge_max)).h(px(24.)).ml_1().pl_2().pr_0p5().flex().items_center().gap_1p5()
                 .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(if card_open {SURFACE} else {ACCENT_SOFT})).text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT)).cursor_pointer()
                 // Open card: the name is the current "tab", marked like one.
-                .when(card_open && focused,|chip|chip.child(div().absolute().bottom(px((24. - metrics.tabs) / 2.)).left(px(10.)).right(px(10.)).h(px(2.))
+                .when(card_open && focused,|chip|chip.child(div().absolute().top_0().left(px(10.)).right(px(10.)).h(px(2.))
                     .rounded(px(1.)).bg(rgb(ACCENT))))
                 .tooltip({let name=name.clone(); move |window,cx|Tooltip::new(if card_open {format!("Проект «{name}»: щелчок — вернуться к папкам")} else {format!("Проект «{name}»: щелчок — карточка проекта")}).build(window,cx)})
                 .on_click(cx.listener(move |this,_,_,cx|this.toggle_project_card(group,cx)))
@@ -501,8 +508,7 @@ impl Explorer {
                     .cursor_pointer().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT))
                     .hover(|style| style.bg(rgb(HOVER))).active(|style| style.bg(rgb(PRESSED)))
                     .child("Все панели")
-                    .child(div().px_1().border_1().border_color(rgb(BORDER_STRONG)).rounded_sm()
-                        .text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_MUTED)).child("F11"))
+                    .child(crate::view::kbd_chip("F11"))
                     .tooltip(|window,cx| Tooltip::new("Вернуть раскладку (F11)").build(window,cx))
                     .on_click(cx.listener(|this,_,window,cx| {
                         if this.expanded_pane.is_some() { this.layout_command(CommandId::ExpandPane,window,cx); }
@@ -517,15 +523,22 @@ impl Explorer {
                 .on_click(cx.listener(|this,_,_,cx| {this.about_open=!this.about_open;cx.notify();})))
             .child(icon_button("toggle-inspector","fm/panel-right.svg","Панель сведений (Ctrl+I)",self.inspector_visible(),true)
                 .on_click(cx.listener(|this,_,_,cx| this.toggle_inspector(cx))))
-            .when(controls, |bar|bar.child(icon_button("window-minimize","fm/window-minimize.svg","Свернуть",false,true)
-                .on_click(|_,window,_|window.minimize_window()))
-            .child(icon_button("window-maximize","fm/window-maximize.svg","Развернуть / восстановить",false,true)
-                .when(cfg!(target_os="windows"), |button|button.window_control_area(gpui::WindowControlArea::Max))
-                .on_click(|_,window,_| {if !cfg!(target_os="windows") {window.zoom_window();}}))
-            .child(icon_button("window-close","fm/x.svg","Закрыть окно",false,true)
-                .on_click(cx.listener(|this,_,window,cx| {
-                    if this.prepare_window_close(cx) {window.remove_window();}
-                }))))
+            .when(controls, |bar|bar
+                .child(div().w(px(1.)).h(px(14.)).mx_1().bg(rgb(BORDER_STRONG)))
+                .child(icon_button("window-minimize","fm/window-minimize.svg","Свернуть",false,true)
+                    .on_click(|_,window,_|window.minimize_window()))
+                .child(icon_button("window-maximize","fm/window-maximize.svg","Развернуть / восстановить",false,true)
+                    .when(cfg!(target_os="windows"), |button|button.window_control_area(gpui::WindowControlArea::Max))
+                    .on_click(|_,window,_| {if !cfg!(target_os="windows") {window.zoom_window();}}))
+                .child(div().id("window-close").group("window-close").relative().overflow_hidden().flex_none()
+                    .size(px(ui::TOOLBAR_BUTTON_SIZE)).rounded(px(ui::CONTROL_RADIUS))
+                    .flex().items_center().justify_center().cursor_pointer()
+                    .hover(|s| s.bg(rgb(DANGER_FILL))).active(|s| s.bg(rgb(DANGER_HOVER)))
+                    .child(crate::view::icon("fm/x.svg", TEXT_MUTED).group_hover("window-close", |s| s.text_color(rgb(SELECTION_TEXT))))
+                    .tooltip(|window, cx| Tooltip::new("Закрыть окно").build(window, cx))
+                    .on_click(cx.listener(|this,_,window,cx| {
+                        if this.prepare_window_close(cx) {window.remove_window();}
+                    }))))
     }
 
     // ------------------------------------------------------------- toolbar
@@ -547,7 +560,8 @@ impl Explorer {
         let (start, ancestor_width, current_width) = crate::layout::breadcrumb_layout(available, chain.len());
         let mut crumbs = div().id("breadcrumbs").flex_1().min_w_0().h(px(ui::panels(self.compact_panels).control)).px_1()
             .flex().items_center().gap_0p5().overflow_hidden().rounded(px(ui::CONTROL_RADIUS))
-            .hover(|style| style.bg(rgb(HOVER))).cursor_text()
+            .bg(rgb(PANEL)).border_1().border_color(rgb(BORDER))
+            .hover(|style| style.bg(rgb(HOVER)).border_color(rgb(BORDER_STRONG))).cursor_text()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.focus_group(side,cx);
                 this.address_editing = Some(side);

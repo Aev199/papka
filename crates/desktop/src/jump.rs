@@ -246,16 +246,17 @@ impl Explorer {
             let name = filemanager_core::browser::display_name(&path);
             let parent = path.parent().map(|parent| parent.display().to_string()).unwrap_or_default();
             let target = path.clone();
-            list = list.child(gpui::div().id(("jump-folder", index)).mx_1().h(px(crate::ui_tokens::JUMP_ROW_HEIGHT)).px_3().flex().items_center().gap_3()
+            list = list.child(gpui::div().id(("jump-folder", index)).relative().mx_1().h(px(crate::ui_tokens::JUMP_ROW_HEIGHT)).px_3().flex().items_center().gap_3()
                 .rounded(px(crate::ui_tokens::CONTROL_RADIUS)).cursor_pointer()
-                .when(chosen, |row| row.bg(rgb(SELECTED)))
+                .when(chosen, |row| row.bg(rgb(ACCENT_SOFT)).child(crate::view::focus_mark()))
                 .when(!chosen, |row| row.hover(|style| style.bg(rgb(HOVER))))
                 .child(gpui::svg().path("fm/folder-fill.svg").size(px(16.)).flex_none()
-                    .text_color(rgb(if chosen { SELECTION_TEXT } else { FOLDER })))
+                    .text_color(rgb(FOLDER)))
                 .child(gpui::div().flex_1().min_w_0().flex().flex_col()
-                    .child(gpui::div().truncate().text_color(rgb(if chosen { SELECTION_TEXT } else { TEXT })).child(name))
-                    .child(gpui::div().truncate().text_size(px(11.)).text_color(rgb(if chosen { SELECTION_TEXT } else { TEXT_DIM })).child(parent)))
-                .child(gpui::div().flex_none().text_size(px(11.)).text_color(rgb(if chosen { SELECTION_TEXT } else { TEXT_DIM })).child(source))
+                    .child(gpui::div().truncate().text_color(rgb(TEXT))
+                        .when(chosen, |d| d.font_weight(gpui::FontWeight::MEDIUM)).child(name))
+                    .child(gpui::div().truncate().text_size(px(11.)).text_color(rgb(TEXT_DIM)).child(parent)))
+                .child(gpui::div().flex_none().text_size(px(11.)).text_color(rgb(TEXT_DIM)).child(source))
                 .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                     this.jump_to(target.clone(), event.modifiers().control, window, cx);
                 })));

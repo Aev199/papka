@@ -346,8 +346,9 @@ impl Explorer {
         panel = panel.child(self.versions_section(cx));
         if self.selected.is_some() && self.feed.editing.is_none() {
             let open = self.inspector.show_changes;
-            panel = panel.child(div().id("inspect-changes").flex().items_center().gap_1().h(px(28.)).cursor_pointer()
+            panel = panel.child(div().id("inspect-changes").flex().items_center().gap_1().h(px(28.)).px_1().rounded(px(ui::CONTROL_RADIUS)).cursor_pointer()
                 .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
+                .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
                 .child(crate::disclosure_motion::chevron("inspector-changes-turn".into(), open, small_icon("fm/chevron-right.svg", TEXT_MUTED)))
                 .child("Изменения в папке")
                 .on_click(cx.listener(|this,_,_,cx| { this.inspector.show_changes = !this.inspector.show_changes; cx.notify(); })));
@@ -365,7 +366,8 @@ impl Explorer {
             return div().into_any_element();
         }
         let mut section = div().flex().flex_col().gap_0p5().pt_2().border_t_1().border_color(rgb(BORDER))
-            .child(div().id("versions-toggle").h(px(28.)).flex().items_center().gap_1().cursor_pointer().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
+            .child(div().id("versions-toggle").h(px(28.)).px_1().rounded(px(ui::CONTROL_RADIUS)).flex().items_center().gap_1().cursor_pointer().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
+                .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
                 .child(crate::disclosure_motion::chevron("inspector-version-turn".into(), self.versions_expanded, small_icon("fm/chevron-right.svg",TEXT_MUTED)))
                 .child(format!("Версии · {}", self.inspector.versions.len()))
                 .on_click(cx.listener(|this,_,_,cx| {this.versions_expanded=!this.versions_expanded;cx.notify();})));
@@ -377,9 +379,9 @@ impl Explorer {
             let current = self.selected.as_ref() == Some(&member.path);
             let path = member.path.clone();
             body = body.child(
-                div().id(("version", index)).h(px(24.)).px_2().rounded_sm().flex().items_center().gap_2()
+                div().id(("version", index)).relative().h(px(24.)).px_2().rounded_sm().flex().items_center().gap_2()
                     .text_size(px(ui::SECONDARY_TEXT)).cursor_pointer()
-                    .when(current, |row| row.bg(rgb(TRAIL)))
+                    .when(current, |row| row.bg(rgb(ACCENT_SOFT)).child(crate::view::focus_mark()))
                     .when(!current, |row| row.hover(|style| style.bg(rgb(HOVER))))
                     .child(div().w(px(64.)).flex_none().text_color(rgb(TEXT)).child(if member.version.number.is_empty() { "Исходный".to_owned() } else { member.version.label() }))
                     .child(div().flex_1().min_w_0().truncate().text_color(rgb(TEXT_MUTED))
@@ -519,7 +521,7 @@ impl Explorer {
                 .into_any_element();
         }
         let mut day = String::new();
-        let mut list = div().id("feed-list").max_h(px(420.)).overflow_y_scrollbar().flex().flex_col();
+        let mut list = div().id("feed-list").flex().flex_col();
         for row in rows.iter().take(self.feed.shown) {
             let event = &self.feed.events[row.index];
             let repeats = row.repeats;
@@ -550,7 +552,7 @@ impl Explorer {
                     // Who changed it and why: written by hand, kept with the entry.
                     .child(div().id(("feed-comment", event_id as usize)).flex_none().size(px(20.)).rounded_sm().flex().items_center().justify_center()
                         .when(!editing && note.is_none(), |button| button.invisible().group_hover("feed-row", |style| style.visible()))
-                        .hover(|style| style.bg(rgb(HOVER)))
+                        .hover(|style| style.bg(rgb(PRESSED)))
                         .child(small_icon("fm/pencil.svg", if note.is_some() || editing { ACCENT } else { TEXT_DIM }))
                         .tooltip(|window, cx| Tooltip::new("Комментарий: кто и что изменил").build(window, cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -623,6 +625,7 @@ impl Explorer {
             row = row.child(target(index)
                 .flex().items_center().justify_center()
                 .border_2().border_color(if chosen { rgb(TEXT) } else { gpui::rgba(0) })
+                .when(!chosen, |dot| dot.hover(|s| s.bg(rgb(HOVER))))
                 .child(div().size(px(12.)).rounded_full().bg(gpui::rgb(crate::labels::color(label))))
                 .tooltip(move |window, cx| Tooltip::new(format!("{} (Alt+{})", label.name(), index + 1)).build(window, cx))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

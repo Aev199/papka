@@ -1029,9 +1029,9 @@ impl Explorer {
         let dim = |text: String| div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child(text);
         let heading = |title: String| div().flex_1().min_w_0().truncate().text_size(px(ui::SECTION_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).child(title);
         let block = |key: String| div().group(gpui::SharedString::from(key)).flex().flex_col().gap_1().pb_3().border_b_1().border_color(rgb(BORDER));
-        // A section's buttons show while the mouse is over it.
-        let tools = |key: String| div().flex_none().h(px(28.)).flex().items_center().gap_1().invisible()
-            .group_hover(gpui::SharedString::from(key), |style| style.visible());
+        // A section's buttons show subtly at rest and brighten on hover.
+        let tools = |key: String| div().flex_none().h(px(28.)).flex().items_center().gap_1().opacity(0.45)
+            .group_hover(gpui::SharedString::from(key), |style| style.opacity(1.));
         let mut page = div().w_full().max_w(px(860.)).flex().flex_col().gap_3();
 
         // The user's own sections, in their order. Editing happens in place:
@@ -1046,7 +1046,7 @@ impl Explorer {
             let mut body = block(key.clone()).child(div().h(px(28.)).flex().items_center().gap_1()
                 .child(heading(section.title.clone()))
                 .when(doomed, |row| row.child(div().flex_none().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER)).child("Удалить раздел? Нажмите ещё раз")))
-                .child(tools(key).when(doomed, |row| row.visible())
+                .child(tools(key).when(doomed, |row| row.opacity(1.))
                     .child(icon_button(("card-edit", index), "fm/pencil.svg", "Изменить (или щёлкните по тексту)", false, true)
                         .on_click(cx.listener(move |this, _, window, cx| this.edit_card_section(index, false, window, cx))))
                     .child(icon_button(("card-up", index), "fm/arrow-up.svg", "Поднять выше", false, index > 0 && !busy)
@@ -1224,8 +1224,9 @@ impl Explorer {
                         let warnings_text = Arc::new(passport.warnings.join("\n"));
                         for (index, warning) in passport.warnings.iter().take(60).enumerate() {
                             let text = warnings_text.clone();
-                            body = body.child(div().id(("card-warning", index)).flex().items_start().gap_2().px_2().py_1().rounded(px(ui::CONTROL_RADIUS)).bg(rgb(ACCENT_SOFT)).cursor_text()
-                                .child(div().mt(px(3.)).child(small_icon("fm/alert.svg", DANGER)))
+                            body = body.child(div().id(("card-warning", index)).flex().items_start().gap_2().px_2().py_1().rounded(px(ui::CONTROL_RADIUS))
+                                .bg(gpui::rgba((themed(WARNING) << 8) | 0x22)).border_1().border_color(gpui::rgba((themed(WARNING) << 8) | 0x55)).cursor_text()
+                                .child(div().mt(px(3.)).child(small_icon("fm/alert.svg", WARNING)))
                                 .child(div().flex_1().min_w_0().text_size(px(ui::SECONDARY_TEXT)).child(display_text(warning)))
                                 .on_click(cx.listener(move |this, _, window, cx| this.begin_edit(Target::PassportWarnings, false, "Предупреждения".into(), text.as_ref().clone(), window, cx))));
                         }
@@ -1248,7 +1249,7 @@ impl Explorer {
                             .child(div().h(px(24.)).mt_1().flex().items_center().gap_1()
                                 .child(div().flex_1().min_w_0().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).child(section.title.to_uppercase()))
                                 .when(doomed, |row| row.child(div().flex_none().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER)).child("Удалить блок? Нажмите ещё раз")))
-                                .child(tools(group_key).when(doomed, |row| row.visible())
+                                .child(tools(group_key).when(doomed, |row| row.opacity(1.))
                                     .child(icon_button(("card-pblock-edit", row_id), "fm/pencil.svg", "Изменить блок (или щёлкните по нему)", false, !busy)
                                         .when(!busy, |button| button.on_click(start)))
                                     .child(icon_button(("card-pblock-delete", row_id), "fm/trash.svg", "Удалить блок", doomed, !busy)
@@ -1347,7 +1348,7 @@ impl Explorer {
         }
 
         div().size_full().min_h_0().flex().flex_col().bg(rgb(SURFACE))
-            .child(div().h(px(36.)).flex_none().px_3().flex().items_center().gap_2().border_b_1().border_color(rgb(BORDER))
+            .child(div().h(px(ui::panels(self.compact_panels).nav)).flex_none().px_3().flex().items_center().gap_2().border_b_1().border_color(rgb(BORDER))
                 .child(small_icon("fm/layers.svg", ACCENT))
                 .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(format!("Проект «{}»", open.name)))
                 .child(text_button("card-add", "Добавить раздел", ButtonKind::Ghost)

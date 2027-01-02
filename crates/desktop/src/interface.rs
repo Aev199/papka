@@ -756,7 +756,7 @@ impl Explorer {
                     s.system_theme = i == 0;
                     if i != 0 { s.draft.light = i == 1; }
                 }, cx).id("theme-preference").relative().rounded(px(ui::CONTROL_RADIUS))
-                .when(settings.selected == 0, |row| row.bg(rgb(HOVER)).child(crate::view::focus_mark()))
+                .when(settings.selected == 0, |row| row.bg(rgb(ACCENT_SOFT)).child(crate::view::focus_mark()))
                 .on_prepaint(move |rect, _, _| {
                     let origin = scroll.bounds().top() + scroll.offset().y;
                     bounds[0].set((rect.top() - origin, rect.bottom() - origin));
@@ -939,7 +939,12 @@ impl Explorer {
                 .bg(theme::modal_backdrop()).opacity(phase.alpha)
                 .on_mouse_down(
                     gpui::MouseButton::Left,
-                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        if this.palette.is_some() || this.settings.as_ref().is_some_and(|s| s.help_only) {
+                            this.dismiss_interface(window, cx);
+                        }
+                    }),
                 )
                 .on_mouse_down(
                     gpui::MouseButton::Right,
@@ -956,7 +961,9 @@ impl Explorer {
                         .border_1()
                         .border_color(rgb(BORDER_STRONG))
                         .shadow(crate::theme::overlay_shadow(true))
-                        .mt(px(-6.*(1.-phase.alpha))),
+                        .mt(px(-6.*(1.-phase.alpha)))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation()),
                 )
                 .when(phase.closing,|overlay|overlay.child(crate::popup_motion::shield()))
                 .into_any_element(),

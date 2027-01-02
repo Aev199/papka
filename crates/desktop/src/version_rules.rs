@@ -135,7 +135,7 @@ impl Explorer {
         if self.version_builtin { summary.push("_v_1_6, v2, rev3, в1".to_owned()); }
         if !self.version_templates.is_empty() { summary.push(self.version_templates.clone()); }
         let summary = if summary.is_empty() { "не распознаются".to_owned() } else { summary.join("; ") };
-        div().h(px(30.)).px_2().flex().items_center().gap_2()
+        div().h(px(ui::SETTINGS_ROW_HEIGHT)).px_2p5().flex().items_center().gap_2()
             .child(div().flex_none().child("Версии файлов"))
             .child(div().flex_1().min_w_0().truncate().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).child(summary))
             .child(text_button("version-rules", "Шаблоны…", ButtonKind::Ghost)
@@ -166,10 +166,8 @@ impl Explorer {
                     Шаблон — то, что стоит после имени документа."))
             .child(div().id("version-builtin").min_h(px(28.)).px_1p5().rounded(px(ui::CONTROL_RADIUS))
                 .border_2().border_color(if focus == Focus::Builtin { focus_ring(false) } else { gpui::rgba(0) })
-                .flex().items_center().gap_2().cursor_pointer()
-                .child(div().size(px(ui::CHECKBOX_SIZE)).flex_none().rounded(px(2.)).flex().items_center().justify_center()
-                    .when(builtin, |b| b.bg(rgb(ACCENT)).child(gpui::svg().path("fm/check.svg").size(px(ui::CHECKMARK_SIZE)).text_color(rgb(SELECTION_TEXT))))
-                    .when(!builtin, |b| b.border_1().border_color(rgb(BORDER_STRONG))))
+                .flex().items_center().gap_2().cursor_pointer().hover(|s| s.bg(rgb(HOVER)))
+                .child(crate::button_motion::toggle_switch("version-builtin-switch".into(), self.settings_open_serial, builtin))
                 .child("Стандартные: _v_1_6, _v1.6, v2, ver3, rev2, _в1_2")
                 .on_click(cx.listener(|this, _, window, cx| {
                     if let Some(editing) = this.version_editing.as_mut() {

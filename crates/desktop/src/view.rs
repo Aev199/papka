@@ -249,7 +249,7 @@ pub(crate) fn small_icon(path: &'static str, color: u32) -> gpui::Svg {
     svg().path(path).flex_none().size(px(ui::SMALL_ICON_SIZE)).text_color(rgb(color))
 }
 
-fn loading_indicator(glyph: gpui::Svg, id: &'static str, period: Duration) -> AnyElement {
+pub(crate) fn loading_indicator(glyph: gpui::Svg, id: impl Into<ElementId>, period: Duration) -> AnyElement {
     if !crate::theme::animations() {
         return glyph.into_any_element();
     }
@@ -289,7 +289,9 @@ pub(crate) fn icon_button(
         .when(active, |this| this.bg(rgb(ACCENT_SOFT)))
         .when(enabled, |this| this.cursor_pointer().on_hover(|_,window,_|window.refresh())
             .active(|style| style.opacity(0.75)))
-        .when(enabled,|this|this.child(div().absolute().inset_0().child(crate::button_motion::background(id, if active {Some(themed(ACCENT_SOFT))}else{None}, themed(HOVER)))))
+        .when(enabled,|this|this.child(div().absolute().inset_0().child(crate::button_motion::background(id,
+            active.then(|| themed(ACCENT_SOFT)),
+            if active { status_hover(themed(ACCENT_SOFT), themed(ACCENT)) } else { themed(HOVER) }))))
         .child(icon(icon_path, color).relative())
         .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
 }
@@ -350,7 +352,7 @@ pub(crate) fn resize_mark(vertical: bool, dragging: bool) -> Div {
 
 /// Keep all status icons on the same grid, including the three view modes.
 pub(crate) fn bar_button(id: &'static str, path: &'static str, tip: &'static str, active: bool) -> Stateful<Div> {
-    chrome_control(id).relative().overflow_hidden().flex_none().size(px(ui::STATUS_BUTTON_SIZE)).rounded_sm().flex().items_center().justify_center()
+    chrome_control(id).relative().overflow_hidden().flex_none().size(px(ui::STATUS_BUTTON_SIZE)).rounded(px(ui::CONTROL_RADIUS)).flex().items_center().justify_center()
         .cursor_pointer()
         .on_hover(|_,window,_|window.refresh())
         .active(|style|style.opacity(0.75))
@@ -609,8 +611,10 @@ impl Explorer {
                 let resize_width = widths[index];
                 let column = div().relative().w(px(widths[index])).h_full().flex_none()
                     .child(div().relative().left(px(slide)).size_full().opacity(alpha.max(0.18)).child(column))
-                    .child(div().id(("column-resize", index)).absolute().right_0().top_0().bottom_0().w(px(6.))
-                        .cursor_col_resize().hover(|style| style.bg(rgb(BORDER_STRONG)))
+                    .child({
+                        let dragging = self.column_resize.as_ref().is_some_and(|r| r.group == side && r.tab == resize_tab && r.folder == resize_folder);
+                        div().id(("column-resize", index)).absolute().right_0().top_0().bottom_0().w(px(6.))
+                            .cursor_col_resize().group("resize-handle").child(resize_mark(true, dragging))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             if this.interface_modal() || this.browser.group(side).is_none_or(|g| g.tabs[g.active_tab].id() != resize_tab) { return; }
@@ -630,7 +634,7 @@ impl Explorer {
                             this.column_resize = Some(crate::ColumnResize { group: side, tab: resize_tab, folder: resize_folder.clone(),
                                 start_x: event.position.x, start_width: resize_width, width: resize_width });
                             cx.notify();
-                        })))
+                        }))})
                     .when(index == current_index, |column| column.on_prepaint(move |bounds, _, cx| {
                         let reveal_scroll = reveal_scroll.clone();
                         let reveal_key = reveal_key.clone();
@@ -812,10 +816,14 @@ impl Explorer {
             #[cfg(all(test, target_os = "linux"))]
             let label = div().relative().child(crate::layout_smoke::probe(id)).child(label);
             div().id(id).h_full().px_2().flex().items_center().gap_1().cursor_pointer()
+                .rounded(px(ui::CONTROL_RADIUS))
                 .text_color(rgb(if active { TEXT } else { TEXT_DIM }))
-                .hover(|style| style.text_color(rgb(TEXT)))
+                .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
                 .child(label)
-                .when(active, |this| this.child(if spec.descending { "↓" } else { "↑" }))
+                .when(active, |this| this.child(
+                    small_icon("fm/chevron-down.svg", ACCENT)
+                        .when(!spec.descending, |svg| svg.with_transformation(gpui::Transformation::rotate(gpui::radians(std::f32::consts::PI))))
+                ))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     // Each pane sorts on its own.
                     this.set_manual_order(side, false, cx);
@@ -843,10 +851,11 @@ impl Explorer {
                 + if index==0 {0.} else {modified.inset}
                 + if index>=2 {modified.kind_inset} else {0.}
                 + if index>=3 {modified.size_inset} else {0.};
-            div().id(("list-resize", index)).absolute().top_0().bottom_0().left(px(x - grip)).w(px(grip * 2.))
-                .cursor_col_resize().flex().items_center().justify_center()
+            let dragging = matches!(self.list_resize, Some((g, i, _, _)) if g == side && i == index);
+            div().id(("list-resize", index)).relative().absolute().top_0().bottom_0().left(px(x - grip)).w(px(grip * 2.))
+                .cursor_col_resize().group("resize-handle").flex().items_center().justify_center()
                 .child(div().w(px(1.)).h(px(12.)).bg(rgb(BORDER)))
-                .hover(|style| style.bg(rgb(HOVER)))
+                .child(resize_mark(true, dragging))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     if event.click_count >= 2 {
@@ -1707,22 +1716,22 @@ impl Explorer {
                     .filter(|relative| !relative.is_empty()).unwrap_or_else(|| "·".into());
                 let (icon_path, tint) = if hit.is_dir { ("fm/folder-fill.svg", FOLDER) }
                     else { file_icon(hit.path.extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref()) };
-                let text = if selected { SELECTION_TEXT } else { TEXT };
-                let dim = if selected { SELECTION_TEXT } else { TEXT_DIM };
+                let text = TEXT;
+                let dim = TEXT_DIM;
                 let reveal = hit.path.clone();
-                div().id(("search-hit", index)).group("hit").w_full().h(px(row_height())).px_2().flex().items_center().gap_2()
+                div().id(("search-hit", index)).relative().group("hit").w_full().h(px(row_height())).px_2().flex().items_center().gap_2()
                     .rounded(px(ui::CONTROL_RADIUS)).opacity(if current {1.} else {0.45}).text_color(rgb(text))
                     .when(current, |row| row.cursor_pointer())
-                    .when(selected, |row| row.bg(rgb(SELECTED)))
+                    .when(selected, |row| row.bg(rgb(ACCENT_SOFT)).child(focus_mark()))
                     .when(!selected, |row| row.hover(|style| style.bg(rgb(HOVER))))
                     .child(match this.system_icon(&hit.path).filter(|_| !hit.is_dir) {
                         Some(image) => img(image).size(px(16.)).flex_none().into_any_element(),
-                        None => icon(icon_path, if selected { SELECTION_TEXT } else { tint }).into_any_element(),
+                        None => icon(icon_path, tint).into_any_element(),
                     })
                     .child(div().w(gpui::relative(0.38)).flex_none().min_w_0().flex().items_center().gap_1()
-                        .child(div().min_w_0().truncate().child(browser::display_name(&hit.path)))
+                        .child(div().min_w_0().truncate().when(selected, |d| d.font_weight(gpui::FontWeight::MEDIUM)).child(browser::display_name(&hit.path)))
                         .when(hit.by_content, |name| name.child(div().flex_none().px_1().rounded_sm().text_size(px(10.))
-                            .bg(rgb(if selected { SELECTED_BORDER } else { ACCENT_SOFT })).child("в тексте"))))
+                            .bg(rgb(ACCENT_SOFT)).text_color(rgb(ACCENT)).child("в тексте"))))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(dim)).child(folder))
                     .child(div().w(px(84.)).flex_none().flex().justify_end().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(dim))
                         .child(if hit.is_dir { String::new() } else { format_size(hit.size) }))
@@ -1730,8 +1739,8 @@ impl Explorer {
                         .child(hit.modified.map(format_time).unwrap_or_default()))
                     .child(div().id(("search-reveal", index)).flex_none().size(px(20.)).rounded_sm().flex().items_center()
                         .justify_center().invisible().group_hover("hit", |style| style.visible())
-                        .hover(|style| style.bg(rgb(HOVER)))
-                        .child(small_icon("fm/external.svg", dim))
+                        .hover(|style| style.bg(rgb(PRESSED)))
+                        .child(small_icon("fm/external.svg", TEXT_MUTED))
                         .tooltip(|window, cx| Tooltip::new("Показать в папке").build(window, cx))
                         .on_click(cx.listener({ let reveal = reveal.clone(); move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -1903,6 +1912,7 @@ impl Render for Explorer {
             let inspector=self.inspector(desired,cx);
             panels=panels.child(chrome_control("inspector-shell").relative().w(px(inspector_width)).flex_none().h_full().overflow_hidden()
                 .child(div().w(px(desired)).h_full().opacity(opacity).child(inspector))
+                .child(div().absolute().left_0().top_0().bottom_0().w(px(1.)).bg(rgb(BORDER)))
                 .when(inspector_visible,|shell|shell.child(div().id("inspector-resize").absolute().left_0().top_0().bottom_0().w(px(6.)).cursor_col_resize()
                     .group("resize-handle").child(resize_mark(true, matches!(&self.motion.layout.drag, Some(crate::layout_motion::Drag::Inspector { .. }))))
                     .on_mouse_down(MouseButton::Left,cx.listener(move|this,event:&MouseDownEvent,_,cx|{
