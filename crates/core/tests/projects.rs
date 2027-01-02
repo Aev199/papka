@@ -162,7 +162,7 @@ fn legacy_reserved_bookmark_is_migrated_without_losing_tabs() {
     store.save("__project_return__",&workspace).unwrap();
     store.save("__other",&workspace).unwrap();
     store.save("Восстановленный проект 1",&workspace).unwrap();
-    rusqlite::Connection::open(&db).unwrap().execute_batch("DROP TABLE project_session;").unwrap();
+    rusqlite::Connection::open(&db).unwrap().execute_batch("DROP TABLE project_session; PRAGMA user_version = 0;").unwrap();
     let store=WorkspaceStore::open(&db).unwrap();
     store.save_session(&workspace,&[]).unwrap();
     assert_eq!(store.load_project("Восстановленный проект 2").unwrap().unwrap().active_pane().path,real(dir.path()));

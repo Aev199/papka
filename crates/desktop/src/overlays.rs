@@ -7,7 +7,6 @@ use gpui::{
 };
 use gpui_component::ElementExt;
 use gpui_component::input::Input;
-use gpui_component::scroll::ScrollableElement;
 use gpui_component::tooltip::Tooltip;
 
 use crate::Explorer;
@@ -429,21 +428,14 @@ impl Explorer {
 
     /// A table in the quick look: columns as wide as their text (within
     /// bounds), first row as a header, scrolled both ways.
-    fn quick_table(table: &filemanager_core::table::Table, frame: &crate::preview_selection::Frame) -> AnyElement {
-        if table.rows.is_empty() {
+    fn quick_table(prepared: &crate::quick_look::PreparedTable, frame: &crate::preview_selection::Frame) -> AnyElement {
+        if prepared.table.rows.is_empty() {
             return div().size_full().flex().items_center().justify_center()
                 .child(chrome_control("quick-empty-sheet").relative().text_color(rgb(TEXT_MUTED)).child("Лист пуст"))
                 .into_any_element();
         }
-        let columns = table.rows.iter().map(Vec::len).max().unwrap_or(0);
-        let widths: Vec<f32> = (0..columns).map(|column| {
-            let chars = table.rows.iter().take(60).filter_map(|row| row.get(column))
-                .map(|cell| cell.lines().next().unwrap_or("").chars().count()).max().unwrap_or(0);
-            (chars.clamp(4, 40) as f32) * 7.5 + 16.
-        }).collect();
-        let total: f32 = widths.iter().sum::<f32>() + 40.;
-        let mut grid = div().flex().flex_col().w(px(total)).text_size(px(ui::SECONDARY_TEXT));
-        for (index, row) in table.rows.iter().enumerate() {
+        let mut grid = div().flex().flex_col().w(px(prepared.total_width)).text_size(px(ui::SECONDARY_TEXT));
+        for (index, clean_row) in prepared.clean_rows.iter().enumerate() {
             let header = index == 0;
             let mut line = div().flex().flex_none().h(px(24.)).border_b_1().border_color(rgb(BORDER))
                 .when(header, |line| line.bg(rgb(PANEL)).font_weight(gpui::FontWeight::SEMIBOLD))
@@ -451,8 +443,8 @@ impl Explorer {
                 .child(div().w(px(40.)).flex_none().px_1().flex().items_center().justify_end()
                     .text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM)).border_r_1().border_color(rgb(BORDER))
                     .child((index + 1).to_string()));
-            for (column, width) in widths.iter().enumerate() {
-                let cell = row.get(column).map(|cell| cell.replace('\n', " ")).unwrap_or_default();
+            for (column, width) in prepared.widths.iter().enumerate() {
+                let cell = clean_row.get(column).cloned().unwrap_or_default();
                 line = line.child(div().w(px(*width)).flex_none().px_2().flex().items_center().truncate()
                     .border_r_1().border_color(rgb(BORDER)).text_color(rgb(TEXT)).child(frame.styled(cell, Vec::new(), if column == 0 { '\n' } else { '\t' })));
             }
@@ -510,9 +502,17 @@ impl Explorer {
     pub(crate) fn bulk_rename_dialog(&self, state:&crate::popup_motion::Bulk, phase:crate::popup_motion::Phase, window:&Window, cx: &mut Context<Self>) -> AnyElement {
         let (card_width,card_height)=ui::dialog_geometry(window.viewport_size().width/px(1.),window.viewport_size().height/px(1.),620.,560.);
         if !state.errors.is_empty() {
-            let mut rows = div().id("bulk-rename-errors").min_h_0().flex_1().max_h(px(320.)).overflow_y_scrollbar()
-                .flex().flex_col().gap_2().text_size(px(ui::SECONDARY_TEXT));
-            for error in state.errors.iter() { rows = rows.child(error.clone()); }
+            let errors = state.errors.clone();
+            let list = uniform_list("bulk-rename-errors", errors.len(), move |range, _, _| {
+                range.map(|index| {
+                    div().h(px(22.)).flex().items_center().truncate()
+                        .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT))
+                        .child(errors[index].clone())
+                }).collect::<Vec<_>>()
+            }).track_scroll(&self.bulk_errors_scroll).flex_1().min_h_0().pr(px(12.));
+            let rows = div().relative().min_h_0().flex_1().max_h(px(320.)).flex().flex_col().overflow_hidden()
+                .child(list)
+                .child(div().absolute().inset_0().child(gpui_component::scroll::Scrollbar::vertical(&self.bulk_errors_scroll)));
             return crate::popup_motion::backdrop("bulk-rename-result").flex().items_center().justify_center()
                 .bg(modal_backdrop()).opacity(phase.alpha)
                 .child(div().w(px(card_width)).max_h(px(card_height)).min_h_0().p_4().flex().flex_col().gap_3()
@@ -527,22 +527,33 @@ impl Explorer {
                             .on_click(cx.listener(|this, _, window, cx| this.key_dismiss(&keys::DismissOverlay, window, cx))))))
                 .when(phase.closing,|view|view.child(crate::popup_motion::shield())).into_any_element();
         }
-        let mut rows = div().id("bulk-rename-rows").min_h_0().flex_1().max_h(px(320.)).overflow_y_scrollbar()
-            .flex().flex_col().gap_2().p_2().rounded(px(ui::CONTROL_RADIUS)).bg(rgb(SURFACE));
-        if state.loading { rows = rows.child("Проверка имён…"); }
+        let mut rows = div().min_h_0().flex_1().max_h(px(320.)).flex().flex_col().gap_2().p_2()
+            .rounded(px(ui::CONTROL_RADIUS)).bg(rgb(SURFACE));
+        if state.loading { rows = rows.child(div().flex_none().child("Проверка имён…")); }
         if let Some(error) = &state.error {
-            rows = rows.child(chrome_control("bulk-template-problem").text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER))
+            rows = rows.child(chrome_control("bulk-template-problem").flex_none().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER))
                 .child(crate::messages::bulk_rename_error(error)));
         }
         if let Some(preview) = &state.preview {
-            for entry in &preview.entries {
-                let mut row = div().flex().flex_col().gap_1().text_size(px(ui::SECONDARY_TEXT))
-                    .child(format!("{} → {}", browser::display_name(&entry.source), browser::display_name(&entry.destination)));
-                if let Some(error) = &entry.error {
-                    row = row.child(div().text_color(rgb(DANGER))
-                        .child(format!("Ошибка: {}", crate::messages::bulk_rename_error(error))));
-                }
-                rows = rows.child(row);
+            if !preview.entries.is_empty() {
+                let preview = std::sync::Arc::clone(preview);
+                let has_errors = preview.entries.iter().any(|entry| entry.error.is_some());
+                let row_h = if has_errors { 40. } else { 22. };
+                let list = uniform_list("bulk-rename-rows", preview.entries.len(), move |range, _, _| {
+                    range.map(|index| {
+                        let entry = &preview.entries[index];
+                        let mut row = div().h(px(row_h)).flex().flex_col().justify_center().gap_0p5().text_size(px(ui::SECONDARY_TEXT))
+                            .child(div().truncate().child(format!("{} → {}", browser::display_name(&entry.source), browser::display_name(&entry.destination))));
+                        if let Some(error) = &entry.error {
+                            row = row.child(div().truncate().text_color(rgb(DANGER))
+                                .child(format!("Ошибка: {}", crate::messages::bulk_rename_error(error))));
+                        }
+                        row
+                    }).collect::<Vec<_>>()
+                }).track_scroll(&self.bulk_rename_scroll).flex_1().min_h_0().pr(px(12.));
+                rows = rows.child(div().relative().flex_1().min_h_0().flex().flex_col().overflow_hidden()
+                    .child(list)
+                    .child(div().absolute().inset_0().child(gpui_component::scroll::Scrollbar::vertical(&self.bulk_rename_scroll))));
             }
         }
         let reviewed = state.preview.as_ref().filter(|preview|

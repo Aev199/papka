@@ -900,7 +900,7 @@ impl Explorer {
                             let Some(listing) = self.dirs.cache.get(parent) else { return false };
                             let names = folder_names.entry(parent.to_path_buf()).or_insert_with(|| listing.entries.iter()
                                 .filter(|e| e.is_directory).map(|e| e.name.as_str()).collect());
-                            crate::keys::listing_name(p).is_some_and(|name| names.contains(name.as_str()))
+                            crate::keys::listing_name(p).is_some_and(|name| names.contains(name.as_ref()))
                         }).cloned().collect();
                         let n = folders.len();
                         let label = if n > 1 { format!("Посчитать размер ({n})") } else { "Посчитать размер".into() };

@@ -1924,8 +1924,8 @@ impl Explorer {
 pub(crate) fn is_entry(entry: &browser::Entry, name: &str) -> bool { entry.name == name }
 
 /// The name `path` has in its folder's listing.
-pub(crate) fn listing_name(path: &Path) -> Option<String> {
-    path.file_name().map(|name| name.to_string_lossy().into_owned())
+pub(crate) fn listing_name(path: &Path) -> Option<std::borrow::Cow<'_, str>> {
+    path.file_name().map(|name| name.to_string_lossy())
 }
 
 /// The entry at `path` in `listing` (the listing of its folder).

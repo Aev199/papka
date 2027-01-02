@@ -163,6 +163,17 @@ impl PreviewProcess {
                     "Обработчик миниатюры не ответил за 5 секунд",
                 ));
             }
+            #[cfg(windows)]
+            if let Some(child) = self.child.as_ref() {
+                use std::os::windows::io::AsRawHandle;
+                unsafe {
+                    windows_sys::Win32::System::Threading::WaitForSingleObject(
+                        child.as_raw_handle() as _,
+                        25,
+                    );
+                }
+            }
+            #[cfg(not(windows))]
             std::thread::sleep(Duration::from_millis(25));
         }
     }
@@ -240,7 +251,6 @@ pub fn isolated_thumbnail_while(exe: &Path, path: &Path, edge: u32, current: imp
     crate::folder_copy::reject_link(path)?;
     let target = crate::thumbnail::cache_path(&crate::thumbnail::cache_dir(), path, edge)?;
     if crate::thumbnail::validate_cached(&target, edge).is_ok() {
-        crate::thumbnail::prune_cache(&crate::thumbnail::cache_dir(), &target)?;
         return Ok(target);
     }
     if !current() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }

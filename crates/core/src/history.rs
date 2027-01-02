@@ -150,6 +150,7 @@ impl Journal {
                     author TEXT, comment TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS events_lookup ON events(path, id DESC);
+                CREATE INDEX IF NOT EXISTS events_observed ON events(observed_ms DESC, id DESC);
             ")
         })?;
         journal.recovered_from = saved;

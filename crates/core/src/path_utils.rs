@@ -18,6 +18,17 @@ pub fn normalize_extended_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+#[cfg(windows)]
+static DRIVE_TYPES: std::sync::Mutex<[(u32, Option<std::time::Instant>); 26]> =
+    std::sync::Mutex::new([(0, None); 26]);
+
+pub fn invalidate_drive_type_cache() {
+    #[cfg(windows)]
+    {
+        *crate::guard::lock(&DRIVE_TYPES) = [(0, None); 26];
+    }
+}
+
 /// A folder on another computer: `\\server\share\…` or a mapped network
 /// drive such as `Z:`. Such folders are polled instead of subscribed to:
 /// change notifications keep a handle and a request open on the server.
@@ -31,11 +42,21 @@ pub fn is_network_path(path: &Path) -> bool {
         }
         let bytes = text.as_bytes();
         if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
-            use std::os::windows::ffi::OsStrExt;
             const DRIVE_REMOTE: u32 = 4;
-            let root: Vec<u16> = std::ffi::OsStr::new(&format!("{}:\\", bytes[0] as char))
+            const TTL: std::time::Duration = std::time::Duration::from_secs(5);
+            let idx = (bytes[0].to_ascii_uppercase() - b'A') as usize;
+            let now = std::time::Instant::now();
+            if let (kind, Some(at)) = crate::guard::lock(&DRIVE_TYPES)[idx] {
+                if now.saturating_duration_since(at) < TTL {
+                    return kind == DRIVE_REMOTE;
+                }
+            }
+            use std::os::windows::ffi::OsStrExt;
+            let root: Vec<u16> = std::ffi::OsStr::new(&format!("{}:\\", bytes[0].to_ascii_uppercase() as char))
                 .encode_wide().chain(std::iter::once(0)).collect();
-            return unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) } == DRIVE_REMOTE;
+            let kind = unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) };
+            crate::guard::lock(&DRIVE_TYPES)[idx] = (kind, Some(now));
+            return kind == DRIVE_REMOTE;
         }
         false
     }

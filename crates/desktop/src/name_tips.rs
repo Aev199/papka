@@ -54,6 +54,13 @@ impl Candidate {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MouseAction {
+    Noop,
+    RefreshNow,
+    ScheduleCheck,
+}
+
 #[derive(Default)]
 struct State {
     input: Input,
@@ -62,6 +69,7 @@ struct State {
     observed: Option<Candidate>,
     candidate: Option<Candidate>,
     since: Option<Instant>,
+    last_mouse: Option<Point<Pixels>>,
 }
 #[derive(Clone, Default)]
 pub(crate) struct NameTips(Rc<RefCell<State>>);
@@ -84,11 +92,33 @@ impl NameTips {
         self.clear();
         self.0.borrow_mut().input = Input::Keyboard(Key {group,tab,path});
     }
-    /// Returns whether switching away from keyboard requires a new frame.
-    pub fn mouse(&self) -> bool {
+    pub fn mouse_moved(&self, pos: Point<Pixels>) -> MouseAction {
         let mut state = self.0.borrow_mut();
-        if matches!(state.input, Input::Mouse) { return false; }
-        state.input = Input::Mouse; state.candidate = None; state.since = None; true
+        if !state.enabled {
+            return MouseAction::Noop;
+        }
+        if matches!(state.input, Input::Keyboard(_)) {
+            state.input = Input::Mouse;
+            state.candidate = None;
+            state.since = None;
+            state.last_mouse = Some(pos);
+            return MouseAction::RefreshNow;
+        }
+        if let Some(contains) = state.candidate.as_ref().map(|c| c.rect.contains(pos)) {
+            state.last_mouse = Some(pos);
+            if contains {
+                return MouseAction::Noop;
+            }
+            state.candidate = None;
+            state.since = None;
+            return MouseAction::RefreshNow;
+        }
+        if state.last_mouse == Some(pos) {
+            return MouseAction::Noop;
+        }
+        state.input = Input::Mouse;
+        state.last_mouse = Some(pos);
+        MouseAction::ScheduleCheck
     }
     pub fn begin(&self, enabled: bool, active: GroupId, tab: u64, selected: Option<&Path>) {
         let mut state = self.0.borrow_mut();
@@ -128,7 +158,8 @@ impl NameTips {
 
     /// Runs after the file pane has laid out. Replacing a target or scrolling
     /// restarts dwell; offscreen rows cannot leave a stale tooltip behind.
-    pub fn finish(&self, window: &mut Window) {
+    /// Returns a dwell wake-up delay instead of spinning RAF during `DWELL`.
+    pub fn finish(&self, window: &mut Window) -> Option<Duration> {
         let now = Instant::now();
         let mut state = self.0.borrow_mut();
         let observed = state.observed.take();
@@ -139,8 +170,21 @@ impl NameTips {
         };
         if changed { state.since = observed.as_ref().map(|_|now); }
         state.candidate = observed;
-        let pending = state.since.is_some_and(|at| now.saturating_duration_since(at) <= DWELL + FADE + Duration::from_millis(20));
-        if changed || pending { window.request_animation_frame(); }
+        if let Some(at) = state.since {
+            let elapsed = now.saturating_duration_since(at);
+            if elapsed < DWELL {
+                return Some(DWELL - elapsed);
+            }
+            if elapsed <= DWELL + FADE + Duration::from_millis(20) {
+                window.request_animation_frame();
+            }
+            None
+        } else {
+            if changed {
+                window.request_animation_frame();
+            }
+            None
+        }
     }
 
     pub fn tip(&self, window: &Window) -> Option<Tip> {
@@ -186,5 +230,19 @@ mod tests {
         tips.keyboard(GroupId(1),11,path.clone());
         tips.begin(true,GroupId(1),11,None);
         assert!(matches!(tips.0.borrow().input,Input::Idle));
+    }
+    #[test]
+    fn mouse_moved_debounces_and_ignores_redundant_positions() {
+        let tips = NameTips::default();
+        let p1 = gpui::point(px(10.), px(20.));
+        let p2 = gpui::point(px(30.), px(20.));
+        assert_eq!(tips.mouse_moved(p1), MouseAction::Noop);
+        tips.begin(true, GroupId(1), 1, None);
+        assert_eq!(tips.mouse_moved(p1), MouseAction::ScheduleCheck);
+        assert_eq!(tips.mouse_moved(p1), MouseAction::Noop);
+        assert_eq!(tips.mouse_moved(p2), MouseAction::ScheduleCheck);
+        tips.keyboard(GroupId(1), 1, PathBuf::from("a"));
+        assert_eq!(tips.mouse_moved(p2), MouseAction::RefreshNow);
+        assert_eq!(tips.mouse_moved(p2), MouseAction::Noop);
     }
 }

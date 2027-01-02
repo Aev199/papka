@@ -8,20 +8,18 @@ pub(crate) struct Row {pub index:usize,pub top:f32,pub height:f32,pub opacity:f3
 pub(crate) struct RowMotion {
     pub listing:Arc<Listing>,pub roles:Arc<HashMap<PathBuf,Stacked>>,
     order:Vec<usize>,from:HashMap<usize,f32>,target:HashMap<usize,usize>,started:Instant,
+    family_member:HashMap<String,usize>,
 }
 impl RowMotion {
     pub fn new(listing:Arc<Listing>,roles:Arc<HashMap<PathBuf,Stacked>>,before:&[usize],after:&[usize],now:Instant)->Option<Self>{
         if before==after||before.len().max(after.len())>LIMIT{return None;}
-        let mut motion=Self{listing,roles,order:before.to_vec(),from:before.iter().map(|&i|(i,1.)).collect(),target:HashMap::new(),started:now};
+        let mut motion=Self{listing,roles,order:before.to_vec(),from:before.iter().map(|&i|(i,1.)).collect(),target:HashMap::new(),started:now,family_member:HashMap::new()};
         motion.retarget(after,now);Some(motion)
     }
     fn amount(&self,now:Instant)->f32{let t=(now.saturating_duration_since(self.started).as_secs_f32()/crate::motion_policy::diagnostic_span(SPAN).as_secs_f32()).clamp(0.,1.);crate::motion::ease_out_fraction(t)}
     fn height(&self,index:usize,now:Instant)->f32{let from=self.from.get(&index).copied().unwrap_or(0.);let to=if self.target.contains_key(&index){1.}else{0.};from+(to-from)*self.amount(now)}
     pub fn openness(&self,key:&str,now:Instant)->Option<f32>{
-        self.order.iter().find_map(|&i|{
-            let path=&self.listing.entries.get(i)?.path;
-            matches!(self.roles.get(path),Some(Stacked::Member{key:family,..}) if family==key).then(||self.height(i,now))
-        })
+        self.family_member.get(key).map(|&i|self.height(i,now))
     }
     pub fn matches(&self,order:&[usize])->bool{order.len()==self.target.len()&&order.iter().enumerate().all(|(p,i)|self.target.get(i)==Some(&p))}
     pub fn active(&self,now:Instant)->bool{now.saturating_duration_since(self.started)<crate::motion_policy::diagnostic_span(SPAN)}
@@ -33,7 +31,16 @@ impl RowMotion {
         for &index in after {if seen.contains(&index){previous=Some(index);}else{additions.entry(previous).or_default().push(index);}}
         let mut order=additions.remove(&None).unwrap_or_default();
         for &index in &self.order {order.push(index);if let Some(new)=additions.remove(&Some(index)){order.extend(new);}}
+        let mut family_member = HashMap::new();
+        for &index in &order {
+            if let Some(entry) = self.listing.entries.get(index) {
+                if let Some(Stacked::Member { key: family, .. }) = self.roles.get(&entry.path) {
+                    family_member.entry(family.clone()).or_insert(index);
+                }
+            }
+        }
         self.order=order;
+        self.family_member=family_member;
         self.from=from;self.target=after.iter().enumerate().map(|(p,&i)|(i,p)).collect();self.started=now;
     }
     /// Content coordinates in rows; only a viewport worth of elements is built by the caller.

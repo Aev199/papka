@@ -55,7 +55,7 @@ pub fn measure(path: &Path, cancel: &AtomicBool) -> FolderSize {
                 return size;
             }
             let Ok(entry) = entry else { size.complete = false; continue };
-            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            let Ok(meta) = entry.metadata() else {
                 size.complete = false;
                 continue;
             };

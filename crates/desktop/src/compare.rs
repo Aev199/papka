@@ -34,6 +34,8 @@ pub(crate) struct Comparison {
     pub(crate) right: PathBuf,
     /// `None` while comparing.
     pub(crate) rows: Option<Result<std::sync::Arc<Vec<Row>>, String>>,
+    pub(crate) to_right: usize,
+    pub(crate) to_left: usize,
 }
 
 impl Comparison {
@@ -44,6 +46,27 @@ impl Comparison {
             cancelled: std::sync::Arc::new(AtomicBool::new(false)),
             left, right, rows: None, approval: None,
             preparing: false, content: None, recycle_left: false, recycle_right: false,
+            to_right: 0, to_left: 0,
+        }
+    }
+    fn set_rows(&mut self, rows: Result<(Vec<Row>, Option<filemanager_core::folder_compare::ContentStats>), String>) {
+        match rows {
+            Ok((rows, stats)) => {
+                self.content = stats;
+                if stats.is_some() {
+                    self.to_right = 0;
+                    self.to_left = 0;
+                } else {
+                    self.to_right = rows.iter().filter(|row| moves(row, true)).count();
+                    self.to_left = rows.iter().filter(|row| moves(row, false)).count();
+                }
+                self.rows = Some(Ok(std::sync::Arc::new(rows)));
+            }
+            Err(error) => {
+                self.to_right = 0;
+                self.to_left = 0;
+                self.rows = Some(Err(error));
+            }
         }
     }
     fn permanent_replacements(&self, to_right: bool) -> usize {
@@ -58,7 +81,7 @@ impl Comparison {
     }
     pub(crate) fn count(&self, to_right: bool) -> usize {
         if self.content.is_some() { return 0; }
-        self.rows.as_ref().and_then(|r| r.as_ref().ok()).map_or(0, |rows| rows.iter().filter(|row| moves(row, to_right)).count())
+        if to_right { self.to_right } else { self.to_left }
     }
 }
 
@@ -158,10 +181,7 @@ impl Explorer {
                 if let Some(view) = this.comparison.as_mut().filter(|c| c.accepts(request_id)) {
                     view.recycle_left = recycle_left;
                     view.recycle_right = recycle_right;
-                    view.rows = Some(rows.map(|(rows, stats)| {
-                        view.content = stats;
-                        std::sync::Arc::new(rows)
-                    }));
+                    view.set_rows(rows);
                     cx.notify();
                 }
             });
@@ -277,7 +297,7 @@ mod sync_tests {
             .into_iter().map(|difference| Row {
                 difference, relative: "file".into(), is_dir:false, left:None, right:None, note: None,
             }).collect();
-        view.rows = Some(Ok(std::sync::Arc::new(rows)));
+        view.set_rows(Ok((rows, None)));
         assert_eq!((view.count(true),view.count(false)),(2,3));
         assert_eq!((view.permanent_replacements(true),view.permanent_replacements(false)),(1,2));
         view.recycle_right = true;

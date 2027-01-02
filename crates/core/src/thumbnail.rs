@@ -157,7 +157,6 @@ fn make_thumbnail(path: &Path, edge: u32) -> io::Result<PathBuf> {
     let cache = cache_dir();
     let target = cache_path(&cache, path, edge)?;
     if validate_cached(&target, edge).is_ok() {
-        prune_cache(&cache, &target)?;
         return Ok(target);
     }
     std::fs::create_dir_all(&cache)?;
@@ -167,7 +166,6 @@ fn make_thumbnail(path: &Path, edge: u32) -> io::Result<PathBuf> {
     let temporary = tempfile::NamedTempFile::new_in(&cache)?;
     image::save_buffer_with_format(temporary.path(), &rgba, width, height, image::ColorType::Rgba8, image::ImageFormat::Png)
         .map_err(io::Error::other)?;
-    validate_cached(temporary.path(), edge)?;
     temporary.persist(&target).map_err(|error| error.error)?;
     prune_cache(&cache, &target)?;
     Ok(target)

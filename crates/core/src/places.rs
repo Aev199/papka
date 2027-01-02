@@ -55,6 +55,7 @@ pub fn home_dir() -> Option<PathBuf> {
 /// contents, so a sleeping network share cannot freeze the window.
 #[cfg(windows)]
 pub fn drives() -> Vec<Place> {
+    crate::path_utils::invalidate_drive_type_cache();
     use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_REMOTE: u32 = 4;
@@ -85,6 +86,7 @@ pub fn drives() -> Vec<Place> {
 
 #[cfg(not(windows))]
 pub fn drives() -> Vec<Place> {
+    crate::path_utils::invalidate_drive_type_cache();
     vec![Place { label: "Корень системы".into(), path: PathBuf::from("/"), kind: PlaceKind::Drive }]
 }
 

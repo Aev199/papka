@@ -512,6 +512,8 @@ struct Explorer {
     /// Fixed default width for new Miller columns.
     column_width: f32,
     name_tips: name_tips::NameTips,
+    name_tip_hover_gen: u64,
+    name_tip_dwell_gen: u64,
     column_resize: Option<ColumnResize>,
 
     /// Widths of the list columns Изменён, Тип, Размер; the name takes the rest.
@@ -544,6 +546,8 @@ struct Explorer {
     bulk_rename: Option<bulk_rename::BulkRenameDialog>,
     bulk_rename_errors: Arc<Vec<String>>,
     bulk_rename_generation: u64,
+    bulk_rename_scroll: UniformListScrollHandle,
+    bulk_errors_scroll: UniformListScrollHandle,
     folder_input: Entity<InputState>,
     creating_folder: bool,
     creation_pending: bool,
@@ -585,6 +589,7 @@ struct Explorer {
     operation_review_epoch: u64,
     operation_alerts: Option<Result<Vec<InterruptedAction>,String>>,
     watcher: Option<DirectoryWatch>,
+    last_watch_key: Option<(Vec<PathBuf>, bool)>,
     live_watch_started: bool,
     live_watch_error: Option<String>,
     watched_root: Option<PathBuf>,
@@ -784,18 +789,16 @@ impl Explorer {
         let session_restore_error = restored.err().map(|e|e.to_string());
         let prefs_error = session_restore_error.as_ref().map(|e|format!("Проект не восстановлен: {e}")).or(prefs_error);
         let favorites = workspaces.as_ref().and_then(|s|s.favorites().ok()).unwrap_or_default();
-        let stack_versions = workspaces.as_ref().and_then(|store| store.value(STACK_VERSIONS).ok().flatten())
-            .is_none_or(|flag| flag != "0");
-        let favorite_stars = workspaces.as_ref().and_then(|store| store.value(FAVORITE_STARS).ok().flatten())
-            .is_none_or(|flag| flag != "0");
-        let history_recording = workspaces.as_ref().and_then(|store| store.history_recording_enabled().ok()).unwrap_or(true);
-        let system_icons = workspaces.as_ref().and_then(|store| store.value(icons::ENABLED_KEY).ok().flatten())
-            .is_none_or(|flag| flag != "0");
-        let search_depth = workspaces.as_ref().and_then(|store| store.value(search_panel::DEPTH_KEY).ok().flatten())
+        let saved_values = workspaces.as_ref().and_then(|store| store.all_values().ok()).unwrap_or_default();
+        let stack_versions = saved_values.get(STACK_VERSIONS).is_none_or(|flag| flag != "0");
+        let favorite_stars = saved_values.get(FAVORITE_STARS).is_none_or(|flag| flag != "0");
+        let history_recording = saved_values.get("history_recording").is_none_or(|flag| flag != "0");
+        let system_icons = saved_values.get(icons::ENABLED_KEY).is_none_or(|flag| flag != "0");
+        let search_depth = saved_values.get(search_panel::DEPTH_KEY)
             .and_then(|text| text.parse().ok()).filter(|depth| *depth < search_panel::DEPTHS.len()).unwrap_or(0);
         theme::set_light(prefs.light);
-        let accent = |key| workspaces.as_ref().and_then(|store| store.value(key).ok().flatten())
-            .map(|value| theme::accent_scheme(&value)).unwrap_or(0);
+        let accent = |key: &str| saved_values.get(key)
+            .map(|value| theme::accent_scheme(value)).unwrap_or(0);
         theme::set_accents(accent(theme::ACCENT_DARK_KEY), accent(theme::ACCENT_LIGHT_KEY));
         Theme::change(if prefs.light { ThemeMode::Light } else { ThemeMode::Dark },Some(window),cx);
         view::apply_component_theme(cx);
@@ -806,6 +809,8 @@ impl Explorer {
         let labels_recovered = labels.recovered_from().map(|saved| {
             format!("База меток создана заново. Прежняя база: {}", saved.display())
         });
+        let all_places = places::user_places();
+        let places = projects::arrange_places(&all_places, saved_values.get(projects::PLACES).map(String::as_str));
         Self {
             interface_focus_pending:false,marquee:None,palette:None,settings:None,
             browser,
@@ -821,22 +826,21 @@ impl Explorer {
             cards: project_card::ProjectCards::new(window, cx),
             registry: inbox::Registry { due: true, ..Default::default() },
             hwnd: None,
-            right_drag: None, file_drag: false, drag_paths: Default::default(), spring: None, spring_generation: 0, drag_target: Default::default(), edge_scroll: Default::default(), smooth: Default::default(), motion: Default::default(), dragging_out: false, about_open: false, updates: updates::Updates::load(workspaces.as_ref()), icons: icons::Icons::new(system_icons), feed: feed::Feed::new(), labels,
+            right_drag: None, file_drag: false, drag_paths: Default::default(), spring: None, spring_generation: 0, drag_target: Default::default(), edge_scroll: Default::default(), smooth: Default::default(), motion: Default::default(), dragging_out: false, about_open: false, updates: updates::Updates::load_from_values(&saved_values), icons: icons::Icons::new(system_icons), feed: feed::Feed::new(), labels,
             menu_serial: 0,
             focus_handle,
-            places: projects::arrange_places(&places::user_places(),
-                workspaces.as_ref().and_then(|store| store.value(projects::PLACES).ok().flatten()).as_deref()),
-            all_places: places::user_places(),
+            places,
+            all_places,
             sizes: Default::default(),
-            collapsed: workspaces.as_ref().and_then(|store| store.value(projects::COLLAPSED).ok().flatten())
+            collapsed: saved_values.get(projects::COLLAPSED)
                 .map(|text| text.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()).unwrap_or_default(),
             quick_look: None,
             comparison: None,
-            recent: workspaces.as_ref().and_then(|store| store.value(projects::RECENT).ok().flatten())
+            recent: saved_values.get(projects::RECENT)
                 .map(|text| projects::recent_folders(text.lines().map(std::path::Path::new))).unwrap_or_default(),
-            stays: jump::Stays::new(workspaces.as_ref().and_then(|store| store.value(projects::VISITS).ok().flatten())
-                .map(|text| filemanager_core::jump::Visits::parse(&text)).unwrap_or_default()),
-            kinds: kind_filter::KindFilters::load(workspaces.as_ref().and_then(|store| store.value(kind_filter::CUSTOM_KEY).ok().flatten()).as_deref()),
+            stays: jump::Stays::new(saved_values.get(projects::VISITS)
+                .map(|text| filemanager_core::jump::Visits::parse(text)).unwrap_or_default()),
+            kinds: kind_filter::KindFilters::load(saved_values.get(kind_filter::CUSTOM_KEY).map(String::as_str)),
             drives: places::drives(),
             network: Default::default(),
             drive_names: HashMap::new(),
@@ -867,13 +871,15 @@ impl Explorer {
             list_scroll_handles: Default::default(),
             column_reveal_keys: HashMap::new(),
             history_column_offset: HashMap::new(),
-            column_width: workspaces.as_ref().and_then(|store| store.value(COLUMN_WIDTH).ok().flatten())
+            column_width: saved_values.get(COLUMN_WIDTH)
                 .and_then(|text| text.parse::<f32>().ok()).filter(|width| width.is_finite())
                 .map_or(crate::layout::COLUMN_DEFAULT, |width| width.clamp(crate::layout::COLUMN_MIN, crate::layout::COLUMN_MAX)),
             column_resize: None,
             name_tips: Default::default(),
-            list_widths: workspaces.as_ref().and_then(|store| store.value(LIST_WIDTHS).ok().flatten())
-                .and_then(|text| layout::parse_list_widths(&text)).unwrap_or(layout::LIST_DEFAULT),
+            name_tip_hover_gen: 0,
+            name_tip_dwell_gen: 0,
+            list_widths: saved_values.get(LIST_WIDTHS)
+                .and_then(|text| layout::parse_list_widths(text)).unwrap_or(layout::LIST_DEFAULT),
             pane_list_widths: HashMap::new(),
             last_click: None,
             blank_click: None,
@@ -888,6 +894,8 @@ impl Explorer {
             select_first_when_loaded: false,
             rename_input, folder_input,
             bulk_template_input, bulk_rename: None, bulk_rename_errors: Arc::default(), bulk_rename_generation: 0,
+            bulk_rename_scroll: Default::default(),
+            bulk_errors_scroll: Default::default(),
             renaming: None,
             creating_folder: false,
             creation_pending: false,
@@ -917,7 +925,7 @@ impl Explorer {
             operation_review: false,
             operation_review_epoch: 0,
             operation_alerts: None,
-            watcher: None, live_watch_started: false, live_watch_error: None,
+            watcher: None, last_watch_key: None, live_watch_started: false, live_watch_error: None,
             watched_root: None, history_paused: !history_recording, history_recording: Arc::new(std::sync::Mutex::new(history_recording)), unwatched_folders: Default::default(), confirm_recycle: None,
             cut: Default::default(),
             paste_preparing: Default::default(),
@@ -1235,19 +1243,27 @@ impl Explorer {
         cx.notify();
     }
 
-    fn configure_live_watch(&self) {
+    fn configure_live_watch(&mut self, visible: &[PathBuf]) {
         if let Some(watcher) = &self.watcher {
-            let mut folders = if self.search.active { Vec::new() } else { self.visible_directories() };
-            // Archives are not folders on disk: nothing to watch there.
-            folders.retain(|folder| filemanager_core::archive::split(folder).is_none());
+            let mut folders = if self.search.active {
+                Vec::new()
+            } else {
+                visible.iter().filter(|folder| filemanager_core::archive::split(folder).is_none()).cloned().collect()
+            };
+            let has_journal = self.watched_root.is_some() && self.journal.is_some();
+            if self.last_watch_key.as_ref().is_some_and(|(old, old_journal)| *old_journal == has_journal && *old == folders) {
+                return;
+            }
             let journal = self.watched_root.as_ref().and(self.journal.clone());
-            watcher.configure(folders, journal);
+            watcher.configure(folders.clone(), journal);
+            folders.shrink_to_fit();
+            self.last_watch_key = Some((folders, has_journal));
         }
     }
 
-    fn ensure_live_watch(&mut self, cx: &mut Context<Self>) {
+    fn ensure_live_watch(&mut self, visible: &[PathBuf], cx: &mut Context<Self>) {
         if self.live_watch_started {
-            self.configure_live_watch();
+            self.configure_live_watch(visible);
             return;
         }
         self.live_watch_started = true;
@@ -1268,7 +1284,9 @@ impl Explorer {
                         if !this.history_paused && this.watched_root.is_none() {
                             this.watched_root = Some(this.browser.active().active().path.clone());
                         }
-                        this.configure_live_watch();
+                        this.last_watch_key = None;
+                        let visible = if this.search.active { Vec::new() } else { this.visible_directories() };
+                        this.configure_live_watch(&visible);
                     }
                     Err(error) => {
                         let reason = format!("История недоступна: {error}");
@@ -1279,8 +1297,11 @@ impl Explorer {
                 cx.notify();
             });
         }).detach();
-        match DirectoryWatch::start(self.visible_directories(), None) {
-            Ok(watch) => self.watcher = Some(watch),
+        match DirectoryWatch::start(visible.to_vec(), None) {
+            Ok(watch) => {
+                self.watcher = Some(watch);
+                self.last_watch_key = None;
+            }
             Err(error) => {
                 let reason = format!("Автообновление папок недоступно: {error}");
                 self.status = reason.clone();
@@ -1503,8 +1524,13 @@ impl Explorer {
     }
 
     fn load_visible_directories(&mut self, cx: &mut Context<Self>) {
+        let folders = self.visible_directories();
+        self.load_visible_directories_for(&folders, cx);
+    }
+
+    fn load_visible_directories_for(&mut self, visible_dirs: &[PathBuf], cx: &mut Context<Self>) {
         let active = self.pane_path(self.active_side());
-        let mut folders = self.visible_directories();
+        let mut folders = visible_dirs.to_vec();
         folders.sort_by_key(|folder| folder != &active);
         // Forced invalidation on a hidden folder must not grow an unbounded
         // backlog. Reuse this frame's paths only if there is work to retire.

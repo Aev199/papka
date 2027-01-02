@@ -593,7 +593,9 @@ impl Explorer {
                     this.set_favorite_stars(favorite_stars);
                     this.history_paused = !history_recording;
                     this.watched_root = history_recording.then(|| this.browser.active().active().path.clone());
-                    this.configure_live_watch();
+                    this.last_watch_key = None;
+                    let visible = if this.search.active { Vec::new() } else { this.visible_directories() };
+                    this.configure_live_watch(&visible);
                     if this.show_hidden != prefs.show_hidden {
                         this.show_hidden = prefs.show_hidden;
                         if !this.show_hidden { this.reconcile_filter_selection(); }

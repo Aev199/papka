@@ -142,17 +142,39 @@ impl Explorer {
     pub(crate) fn start_project_autosave(&mut self,cx: &mut Context<Self>) {
         cx.spawn(async move |weak,cx| {loop {
             cx.background_executor().timer(Duration::from_secs(2)).await;
-            if weak.update(cx,|this,cx| {
+            let pending = weak.update(cx,|this,cx| {
                 this.remember_recent(cx);
-                if this.session_restore_error.is_some() {return;}
+                if this.session_restore_error.is_some() {return None;}
                 let state=format!("{:?}",this.browser);
                 this.publish_active_project(cx);
                 if this.registry.due {this.publish_projects(cx);}
-                if state!=this.saved_layout { match this.persist_workspace() {
-                    Ok(())=>this.saved_layout=state,
-                    Err(error)=>{this.status=format!("Сеанс не сохранён: {error}");cx.notify();}
-                }}
-            }).is_err() {break;}
+                if state!=this.saved_layout {
+                    match this.writable_store() {
+                        Ok(store) => Some((store.clone(), this.browser.clone(), state)),
+                        Err(error) => {
+                            this.status=format!("Сеанс не сохранён: {error}");
+                            cx.notify();
+                            None
+                        }
+                    }
+                } else { None }
+            });
+            let Ok(pending) = pending else { break; };
+            if let Some((store, browser, state)) = pending {
+                let result = cx.background_spawn(async move {
+                    store.save_session(&browser, &[])
+                }).await;
+                if weak.update(cx, |this, cx| {
+                    if this.session_restore_error.is_some() { return; }
+                    match result {
+                        Ok(()) => this.saved_layout = state,
+                        Err(error) => {
+                            this.status = format!("Сеанс не сохранён: {error}");
+                            cx.notify();
+                        }
+                    }
+                }).is_err() { break; }
+            }
         }}).detach();
     }
     /// A project replaces one pane. In particular, closing a project in the

@@ -684,7 +684,7 @@ impl Explorer {
                             .child(icon("fm/folder-fill.svg",FOLDER))
                             .child(div().min_w_0().truncate().text_size(px(ui::SECONDARY_TEXT)).child(browser::display_name(&gone.path))))
                         .child(div().absolute().left_0().right_0().top(px(row_height())).bottom_0().overflow_hidden()
-                        .children(gone.rows.into_iter().map(|row|{
+                        .children(gone.rows.iter().map(|row|{
                             let (glyph,tint)=if row.directory {("fm/folder-fill.svg",FOLDER)}
                                 else{file_icon(row.path.extension().and_then(|v|v.to_str()))};
                             div().absolute().left_0().right_0().top(px(row.top)).h(px(row.height))
@@ -692,7 +692,7 @@ impl Explorer {
                                 .when(row.selected,|item|item.bg(rgb(if side == self.active_side() { ACCENT_SOFT } else { PRESSED })))
                                 .text_color(rgb(TEXT))
                                 .child(icon(glyph,tint))
-                                .child(div().min_w_0().truncate().text_size(px(ui::BODY_TEXT)).child(row.name))
+                                .child(div().min_w_0().truncate().text_size(px(ui::BODY_TEXT)).child(row.name.clone()))
                         })))
                 }))
                 .child(div().absolute().inset_0().child(gpui_component::scroll::Scrollbar::horizontal(&scroll).viewport_from_layout()))
@@ -1104,7 +1104,7 @@ impl Explorer {
                     uniform_list(list_id, rows, cx.processor({ let listing = listing.clone(); move |this, range: Range<usize>, _, cx| {
                         range.map(|row| {
                             let tiles = (row * per_row..((row + 1) * per_row).min(indices.len()))
-                                .map(|position| { let entry = listing.entries[indices[position]].clone(); let (x,y)=this.motion.grids.get(&side).map_or((0.,0.),|grid|grid.offset(&entry.path,std::time::Instant::now()));
+                                .map(|position| { let entry = &listing.entries[indices[position]]; let (x,y)=this.motion.grids.get(&side).map_or((0.,0.),|grid|grid.offset(&entry.path,std::time::Instant::now()));
                                     // The dragged item is represented by the ghost, not an invisible interactive tile.
                                     let tile=if manual_hidden.contains(&entry.path) {
                                         manual_gap(crate::thumbs::tile_height()).w(px(crate::thumbs::tile_width())).into_any_element()
@@ -1827,11 +1827,12 @@ impl Render for Explorer {
             self.search.query.clear();
             self.search_input.update(cx, |input, cx| input.set_value("", window, cx));
         }
-        self.ensure_live_watch(cx);
-        self.reconcile_folder_sizes(cx);
+        let visible_dirs = if self.search.active { Vec::new() } else { self.visible_directories() };
+        self.ensure_live_watch(&visible_dirs, cx);
+        self.reconcile_folder_sizes_for(&visible_dirs, cx);
         // Do not compete with the search walk for I/O while showing results.
         if !self.search.active {
-            self.load_visible_directories(cx);
+            self.load_visible_directories_for(&visible_dirs, cx);
             self.request_icons(window.scale_factor(), cx);
         }
         self.restore_navigation_view();
@@ -2087,8 +2088,26 @@ impl Render for Explorer {
             .on_mouse_move(cx.listener(|this,event: &gpui::MouseMoveEvent,window,cx| {
                 if !event.dragging() && !this.interface_modal() && this.context_menu.is_none()
                     && this.browser.leaves().iter().any(|&id|this.miller(id)) {
-                    this.name_tips.mouse();
-                    window.refresh();
+                    match this.name_tips.mouse_moved(event.position) {
+                        crate::name_tips::MouseAction::Noop => {}
+                        crate::name_tips::MouseAction::RefreshNow => {
+                            this.name_tip_hover_gen = this.name_tip_hover_gen.wrapping_add(1);
+                            this.name_tip_dwell_gen = this.name_tip_dwell_gen.wrapping_add(1);
+                            window.refresh();
+                        }
+                        crate::name_tips::MouseAction::ScheduleCheck => {
+                            this.name_tip_hover_gen = this.name_tip_hover_gen.wrapping_add(1);
+                            let generation = this.name_tip_hover_gen;
+                            cx.spawn(async move |weak, cx| {
+                                cx.background_executor().timer(Duration::from_millis(75)).await;
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this.name_tip_hover_gen == generation {
+                                        cx.notify();
+                                    }
+                                });
+                            }).detach();
+                        }
+                    }
                 }
                 // Root runs after rows and columns: they have claimed the target.
                 this.spring_settle();
@@ -2322,7 +2341,26 @@ impl Render for Explorer {
                         .child(tip.name))).with_priority(1));
         }
         let tips = self.name_tips.clone();
-        root = root.child(gpui::canvas(move |_, window, _| tips.finish(window), |_, _, _, _| {}).absolute().size_0());
+        let tips_weak = cx.weak_entity();
+        root = root.child(gpui::canvas(move |_, window, cx| {
+            if let Some(wait) = tips.finish(window) {
+                let weak = tips_weak.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.name_tip_dwell_gen = this.name_tip_dwell_gen.wrapping_add(1);
+                        let generation = this.name_tip_dwell_gen;
+                        cx.spawn(async move |weak, cx| {
+                            cx.background_executor().timer(wait).await;
+                            let _ = weak.update(cx, |this, cx| {
+                                if this.name_tip_dwell_gen == generation {
+                                    cx.notify();
+                                }
+                            });
+                        }).detach();
+                    });
+                });
+            }
+        }, |_, _, _, _| {}).absolute().size_0());
         let now=std::time::Instant::now();let animate=crate::theme::animations();
         // Background jobs remain visible below every modal and context menu.
         let transfer=self.transfer_panel_presentation(self.motion.surfaces.transfer.last());

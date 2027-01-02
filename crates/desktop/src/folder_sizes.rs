@@ -26,6 +26,7 @@ pub(crate) struct FolderSizes {
     scheduled: HashMap<PathBuf, (Weak<filemanager_core::browser::Listing>, bool)>,
     visible: Option<HashSet<PathBuf>>,
     pub(crate) revision: u64,
+    notify_pending: bool,
 }
 
 // Keep the running sum independent of redraws and unrelated folder completions.
@@ -205,7 +206,12 @@ impl FolderSizes {
 
     /// Release the occupied slot even when canceled. The token is the job's
     /// identity; invalidation or navigation can never publish an old result.
+    #[cfg(test)]
     fn finish(&mut self, path: &Path, token: &Arc<AtomicBool>, size: FolderSize) -> Option<bool> {
+        self.finish_with(path, token, size, true)
+    }
+
+    fn finish_with(&mut self, path: &Path, token: &Arc<AtomicBool>, size: FolderSize, bump_revision: bool) -> Option<bool> {
         if !self.running.get(path).is_some_and(|current| Arc::ptr_eq(current, token)) { return None; }
         self.running.remove(path);
         if token.load(Ordering::Relaxed) { return None; }
@@ -221,7 +227,9 @@ impl FolderSizes {
                     || visible.is_some_and(|set| p.parent().is_some_and(|parent| set.contains(parent)))
             });
         }
-        self.revision = self.revision.wrapping_add(1);
+        if bump_revision {
+            self.revision = self.revision.wrapping_add(1);
+        }
         Some(self.requested.remove(path))
     }
 }
@@ -371,6 +379,16 @@ impl Explorer {
         self.run_size_queue(cx);
     }
 
+    pub(crate) fn reconcile_folder_sizes_for(&mut self, visible_dirs: &[PathBuf], cx: &mut Context<Self>) {
+        let visible: HashSet<PathBuf> = if self.search.active {
+            HashSet::new()
+        } else {
+            visible_dirs.iter().cloned().collect()
+        };
+        self.sizes.reconcile(&visible);
+        self.run_size_queue(cx);
+    }
+
     fn run_size_queue(&mut self, cx: &mut Context<Self>) {
         while let Some((path, token)) = self.sizes.next() {
             let target = path.clone();
@@ -382,12 +400,38 @@ impl Explorer {
             cx.spawn(async move |this, cx| {
                 let size = task.await;
                 let _ = this.update(cx, |this, cx| {
-                    if this.sizes.finish(&path, &token, size) == Some(true) {
+                    let was_explicit = this.sizes.requested.contains(&path);
+                    let result = this.sizes.finish_with(&path, &token, size, was_explicit);
+                    if result == Some(true) {
                         this.status = format!("Размер «{}»: {}{}, файлов: {}", filemanager_core::browser::display_name(&path),
                             if size.complete { "" } else { "не меньше " }, filemanager_core::format::format_size(size.bytes), size.files);
                     }
                     this.reconcile_folder_sizes(cx);
-                    cx.notify();
+                    if result.is_none() {
+                        return;
+                    }
+                    let flush_now = was_explicit
+                        || this.sizes.running.is_empty()
+                        || this.sizes.selection.as_ref().is_some_and(|s| s.pending.is_empty());
+                    if flush_now {
+                        this.sizes.notify_pending = false;
+                        if !was_explicit {
+                            this.sizes.revision = this.sizes.revision.wrapping_add(1);
+                        }
+                        cx.notify();
+                    } else if !this.sizes.notify_pending {
+                        this.sizes.notify_pending = true;
+                        cx.spawn(async move |weak, cx| {
+                            cx.background_executor().timer(std::time::Duration::from_millis(180)).await;
+                            let _ = weak.update(cx, |this, cx| {
+                                if this.sizes.notify_pending {
+                                    this.sizes.notify_pending = false;
+                                    this.sizes.revision = this.sizes.revision.wrapping_add(1);
+                                    cx.notify();
+                                }
+                            });
+                        }).detach();
+                    }
                 });
             }).detach();
         }

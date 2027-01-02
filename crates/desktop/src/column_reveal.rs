@@ -44,7 +44,7 @@ impl Reveal {
     }
 }
 
-use std::{collections::HashMap,path::{Path,PathBuf}};
+use std::{collections::HashMap,path::{Path,PathBuf},sync::Arc};
 
 const PRESENCE_SPAN: Duration = Duration::from_millis(160);
 const DEPARTURE_LIMIT: usize = 8;
@@ -58,7 +58,7 @@ pub(crate) struct RowSnapshot {
 
 #[derive(Clone)]
 struct Column {
-    path:PathBuf, x:f32, width:f32, rows:Vec<RowSnapshot>,
+    path:PathBuf, x:f32, width:f32, rows:Arc<Vec<RowSnapshot>>,
 }
 
 struct Exit { column:Column, at:Instant, alpha:f32 }
@@ -68,7 +68,7 @@ impl Enter {
 }
 
 pub(crate) struct Departure {
-    pub path:PathBuf, pub x:f32, pub width:f32, pub alpha:f32, pub rows:Vec<RowSnapshot>,
+    pub path:PathBuf, pub x:f32, pub width:f32, pub alpha:f32, pub rows:Arc<Vec<RowSnapshot>>,
 }
 
 /// Column presence is separate from auto-scroll. Only actual path additions
@@ -88,7 +88,7 @@ impl Presence {
         let reset = !animate || self.tab!=Some(tab) || (viewport-self.viewport).abs()>1.;
         let mut x=offset;
         let next:Vec<_>=folders.iter().zip(widths).map(|(path,&width)| {
-            let rows=self.columns.iter().find(|old|old.path==*path).map_or_else(Vec::new,|old|old.rows.clone());
+            let rows=self.columns.iter().find(|old|old.path==*path).map_or_else(Arc::default,|old|Arc::clone(&old.rows));
             let column=Column{path:path.clone(),x,width,rows}; x+=width;column
         }).collect();
         if reset {
@@ -127,8 +127,8 @@ impl Presence {
 
     pub(crate) fn snapshot(&mut self,path:&Path,rows:Vec<RowSnapshot>) {
         if let Some(column)=self.columns.iter_mut().find(|column|column.path==path) {
-            column.rows=rows.into_iter().filter(|row|row.top.is_finite()&&row.height.is_finite()&&row.height>0.)
-                .take(ROW_LIMIT).collect();
+            column.rows=Arc::new(rows.into_iter().filter(|row|row.top.is_finite()&&row.height.is_finite()&&row.height>0.)
+                .take(ROW_LIMIT).collect());
         }
     }
 
@@ -141,7 +141,7 @@ impl Presence {
         self.exiting.iter().filter_map(|exit| {
             let t=presence_alpha(now,exit.at);
             (t<1.).then(||Departure{path:exit.column.path.clone(),x:exit.column.x+8.*t,
-                width:exit.column.width,alpha:exit.alpha*(1.-t),rows:exit.column.rows.clone()})
+                width:exit.column.width,alpha:exit.alpha*(1.-t),rows:Arc::clone(&exit.column.rows)})
         }).collect()
     }
 

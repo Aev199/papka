@@ -66,7 +66,7 @@ pub(super) fn check_sheets(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,
     assert_eq!(&tail.rows[0][2..],["4,75e-13","-3,125e-14"]);
     let previous = entity.update(cx,|ui,_| {
         let old = ui.selected.replace(path.clone());
-        ui.quick_look = Some(QuickLook::new(path.clone(),QuickContent::Table(Arc::new(data))));
+        ui.quick_look = Some(QuickLook::new(path.clone(),QuickContent::Table(Arc::new(crate::quick_look::PreparedTable::new(data)))));
         old
     });
     draw(win,cx);
@@ -100,7 +100,7 @@ pub(super) fn check_sheets(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,
         assert!(look.sample(std::time::Instant::now(),false).2,"click did not request a sheet");
         // Deliver independently decoded data at the real worker boundary.
         // Switching sheets keeps this preview's existing scroll handle.
-        look.stage(QuickContent::Table(Arc::new(tail)));
+        look.stage(QuickContent::Table(Arc::new(crate::quick_look::PreparedTable::new(tail))));
     });
     draw(win,cx);
     let shown = tabs()[11];
@@ -109,7 +109,7 @@ pub(super) fn check_sheets(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,
     let standard = commands.map(rect);
     let has_warning = || RECTS.with_borrow(|r|r.contains_key("quick-look-cut"));
     assert!(!has_warning());
-    entity.update(cx,|ui,_|ui.quick_look.as_mut().unwrap().stage(QuickContent::Table(Arc::new(partial))));
+    entity.update(cx,|ui,_|ui.quick_look.as_mut().unwrap().stage(QuickContent::Table(Arc::new(crate::quick_look::PreparedTable::new(partial)))));
     draw(win,cx);
     assert!(has_warning(),"multi-sheet workbook hides the partial data notice");
     let warning = rect("quick-look-cut");
@@ -134,7 +134,7 @@ pub(super) fn check_sheets(win:&mut Window,cx:&mut App,entity:&Entity<Explorer>,
     assert!(progress.right()+px(12.)<=rect("quick-look-cut").left());
     let back = filemanager_core::table::read(&path,10,100,10).unwrap();
     assert_eq!(back.rows[0][1],"11");
-    entity.update(cx,|ui,_|ui.quick_look.as_mut().unwrap().stage(QuickContent::Table(Arc::new(back))));
+    entity.update(cx,|ui,_|ui.quick_look.as_mut().unwrap().stage(QuickContent::Table(Arc::new(crate::quick_look::PreparedTable::new(back)))));
     draw(win,cx);
     assert!(!has_warning(),"previous sheet inherited a stale partial data notice");
     assert_eq!(commands.map(rect),standard);

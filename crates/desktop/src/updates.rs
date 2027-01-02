@@ -110,8 +110,8 @@ pub(crate) fn can_self_update() -> bool {
 }
 
 impl Updates {
-    pub(crate) fn load(store: Option<&filemanager_core::workspace::WorkspaceStore>) -> Updates {
-        let value = |key| store.and_then(|store| store.value(key).ok().flatten());
+    pub(crate) fn load_from_values(values: &std::collections::HashMap<String, String>) -> Updates {
+        let value = |key: &str| values.get(key).cloned();
         Updates {
             channel: value(CHANNEL_KEY).map_or(Channel::Stable, |key| Channel::from_key(&key)),
             auto: !filemanager_core::path_utils::TEST_PROFILE && value(AUTO_KEY).is_none_or(|flag| flag != "0"),

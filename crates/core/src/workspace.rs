@@ -11,9 +11,11 @@ pub const SESSION: &str = "Default";
 /// Return point of the earlier window-wide project model.
 const LEGACY_RETURN: &str = "__project_return__";
 
+const SCHEMA_VERSION: i64 = 1;
+
 #[derive(Clone)]
 pub struct WorkspaceStore {
-    path: PathBuf,
+    conn: std::sync::Arc<std::sync::Mutex<Connection>>,
     secondary: bool,
     recovered_from: Option<PathBuf>,
 }
@@ -47,145 +49,149 @@ impl WorkspaceStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let (_, recovered_from) = crate::sqlite_util::open_with_notice(&path, || {
+        let (conn, recovered_from) = crate::sqlite_util::open_with_notice(&path, || {
             let conn = Connection::open(&path)?;
             conn.busy_timeout(std::time::Duration::from_secs(5))?;
             crate::sqlite_util::set_synchronous(&conn, false)?;
             conn.execute_batch("PRAGMA foreign_keys = ON;")?;
             crate::sqlite_util::enable_wal(&conn)?;
-            conn.execute_batch("
-                CREATE TABLE IF NOT EXISTS workspaces (
-                    name TEXT PRIMARY KEY,
-                    active_tab INTEGER NOT NULL,
-                    miller_mode INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS workspace_tabs (
-                    workspace_name TEXT NOT NULL,
-                    position INTEGER NOT NULL,
-                    left_path TEXT NOT NULL,
-                    right_path TEXT,
-                    focus_right INTEGER NOT NULL,
-                    pinned INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (workspace_name, position),
-                    FOREIGN KEY (workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE
-                );
-            ")?;
-            // BEGIN IMMEDIATE serializes migration across simultaneous app starts.
-            conn.execute_batch("BEGIN IMMEDIATE;")?;
-            let has_pin = {
-                let mut stmt = conn.prepare("PRAGMA table_info(workspace_tabs)")?;
-                let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
-                cols.collect::<Result<Vec<_>, _>>()?.iter().any(|name| name == "pinned")
-            };
-            if !has_pin { conn.execute_batch("ALTER TABLE workspace_tabs ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;")?; }
-            let has_group = {
-                let mut stmt = conn.prepare("PRAGMA table_info(workspace_tabs)")?;
-                let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
-                cols.collect::<Result<Vec<_>, _>>()?.iter().any(|name| name == "group_id")
-            };
-            if !has_group {
-                // Rebuild the old global-position primary key for per-group positions.
-                conn.execute_batch("ALTER TABLE workspace_tabs RENAME TO workspace_tabs_legacy;
-                    CREATE TABLE workspace_tabs (
-                        workspace_name TEXT NOT NULL, group_id INTEGER NOT NULL DEFAULT 0,
-                        position INTEGER NOT NULL, left_path TEXT NOT NULL, right_path TEXT,
-                        focus_right INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
-                        PRIMARY KEY(workspace_name,group_id,position),
-                        FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);
-                    INSERT INTO workspace_tabs SELECT workspace_name,0,position,left_path,right_path,focus_right,pinned FROM workspace_tabs_legacy;
-                    DROP TABLE workspace_tabs_legacy;")?;
-            }
-            conn.execute_batch("CREATE TABLE IF NOT EXISTS workspace_groups (
-                workspace_name TEXT NOT NULL, group_id INTEGER NOT NULL, active_tab INTEGER NOT NULL,
-                PRIMARY KEY(workspace_name,group_id), FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);
-                CREATE TABLE IF NOT EXISTS workspace_layout (
-                workspace_name TEXT PRIMARY KEY, tree TEXT NOT NULL, active_group INTEGER NOT NULL,
-                FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);")?;
-            let has_view = {
-                let mut stmt = conn.prepare("PRAGMA table_info(workspace_groups)")?;
-                let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
-                cols.collect::<Result<Vec<_>, _>>()?.iter().any(|name| name == "miller_mode")
-            };
-            // NULL for panes saved before each pane had its own view.
-            if !has_view { conn.execute_batch("ALTER TABLE workspace_groups ADD COLUMN miller_mode INTEGER;")?; }
-            let has_anchor = {
-                let mut stmt = conn.prepare("PRAGMA table_info(workspace_tabs)")?;
-                let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
-                cols.collect::<Result<Vec<_>, _>>()?.iter().any(|name| name == "pin_path")
-            };
-            if !has_anchor { conn.execute_batch("ALTER TABLE workspace_tabs ADD COLUMN pin_path TEXT;
-                UPDATE workspace_tabs SET pin_path=left_path WHERE pinned=1;")?; }
-            // Earlier releases allowed this name. Move a legacy bookmark before
-            // reserving it for the session return point, in the same migration.
-            let has_sessions: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_session')",
-                [], |row| row.get(0))?;
-            if !has_sessions {
-                let collision: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM workspaces WHERE name='__project_return__')",
-                    [], |row| row.get(0))?;
-                if collision {
-                    let mut index=1;
-                    let replacement=loop {
-                        let candidate=format!("Восстановленный проект {index}");
-                        let exists: bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM workspaces WHERE name=?1)",
-                            params![candidate], |row|row.get(0))?;
-                        if !exists {break candidate;} index+=1;
-                    };
-                    conn.execute("INSERT INTO workspaces SELECT ?1,active_tab,miller_mode FROM workspaces WHERE name='__project_return__'",
-                        params![replacement])?;
-                    for table in ["workspace_tabs","workspace_groups","workspace_layout"] {
-                        conn.execute(&format!("UPDATE {table} SET workspace_name=?1 WHERE workspace_name='__project_return__'"),
-                            params![replacement])?;
-                    }
-                    conn.execute("DELETE FROM workspaces WHERE name='__project_return__'", [])?;
+            let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if user_version < SCHEMA_VERSION {
+                // BEGIN IMMEDIATE serializes migration across simultaneous app starts.
+                conn.execute_batch("BEGIN IMMEDIATE;
+                    CREATE TABLE IF NOT EXISTS workspaces (
+                        name TEXT PRIMARY KEY,
+                        active_tab INTEGER NOT NULL,
+                        miller_mode INTEGER NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS workspace_tabs (
+                        workspace_name TEXT NOT NULL,
+                        position INTEGER NOT NULL,
+                        left_path TEXT NOT NULL,
+                        right_path TEXT,
+                        focus_right INTEGER NOT NULL,
+                        pinned INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (workspace_name, position),
+                        FOREIGN KEY (workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE
+                    );
+                ")?;
+                let has_pin = {
+                    let mut stmt = conn.prepare("PRAGMA table_info(workspace_tabs)")?;
+                    let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                    cols.collect::<Result<Vec<_>, _>>()?.iter().any(|name| name == "pinned")
+                };
+                if !has_pin { conn.execute_batch("ALTER TABLE workspace_tabs ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;")?; }
+                let has_group = {
+                    let mut stmt = conn.prepare("PRAGMA table_info(workspace_tabs)")?;
+                    let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                    cols.collect::<Result<Vec<_>, _>>()?.iter().any(|name| name == "group_id")
+                };
+                if !has_group {
+                    // Rebuild the old global-position primary key for per-group positions.
+                    conn.execute_batch("ALTER TABLE workspace_tabs RENAME TO workspace_tabs_legacy;
+                        CREATE TABLE workspace_tabs (
+                            workspace_name TEXT NOT NULL, group_id INTEGER NOT NULL DEFAULT 0,
+                            position INTEGER NOT NULL, left_path TEXT NOT NULL, right_path TEXT,
+                            focus_right INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+                            PRIMARY KEY(workspace_name,group_id,position),
+                            FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);
+                        INSERT INTO workspace_tabs SELECT workspace_name,0,position,left_path,right_path,focus_right,pinned FROM workspace_tabs_legacy;
+                        DROP TABLE workspace_tabs_legacy;")?;
                 }
-            }
-            conn.execute_batch("CREATE TABLE IF NOT EXISTS favorites (position INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE);
-                CREATE TABLE IF NOT EXISTS project_session (id INTEGER PRIMARY KEY CHECK(id=1),name TEXT);
-                CREATE TABLE IF NOT EXISTS app_flags (name TEXT PRIMARY KEY);
-                CREATE TABLE IF NOT EXISTS app_values (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS project_info (name TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, root TEXT);
-                CREATE TABLE IF NOT EXISTS pane_projects (
-                    workspace_name TEXT NOT NULL, group_id INTEGER NOT NULL, project TEXT NOT NULL,
-                    previous_active INTEGER NOT NULL, previous_miller INTEGER NOT NULL,
-                    PRIMARY KEY(workspace_name,group_id),
-                    FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);
-                CREATE TABLE IF NOT EXISTS pane_previous_tabs (
-                    workspace_name TEXT NOT NULL, group_id INTEGER NOT NULL, position INTEGER NOT NULL,
-                    path TEXT NOT NULL, pinned INTEGER NOT NULL, pin_path TEXT,
-                    PRIMARY KEY(workspace_name,group_id,position),
+                conn.execute_batch("CREATE TABLE IF NOT EXISTS workspace_groups (
+                    workspace_name TEXT NOT NULL, group_id INTEGER NOT NULL, active_tab INTEGER NOT NULL,
+                    PRIMARY KEY(workspace_name,group_id), FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);
+                    CREATE TABLE IF NOT EXISTS workspace_layout (
+                    workspace_name TEXT PRIMARY KEY, tree TEXT NOT NULL, active_group INTEGER NOT NULL,
                     FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);")?;
-            // Nullable columns distinguish legacy pane-wide modes from a saved
-            // explicit List/Columns/Thumbnails choice.
-            for table in ["workspace_tabs", "pane_previous_tabs"] {
-                let has_mode = {
-                    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-                    let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
-                    cols.collect::<Result<Vec<_>, _>>()?.iter().any(|col| col == "view_mode")
+                let has_view = {
+                    let mut stmt = conn.prepare("PRAGMA table_info(workspace_groups)")?;
+                    let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                    cols.collect::<Result<Vec<_>, _>>()?.iter().any(|name| name == "miller_mode")
                 };
-                if !has_mode { conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN view_mode INTEGER;"))?; }
-                let has_widths = {
-                    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-                    let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
-                    cols.collect::<Result<Vec<_>, _>>()?.iter().any(|col| col == "column_widths")
+                // NULL for panes saved before each pane had its own view.
+                if !has_view { conn.execute_batch("ALTER TABLE workspace_groups ADD COLUMN miller_mode INTEGER;")?; }
+                let has_anchor = {
+                    let mut stmt = conn.prepare("PRAGMA table_info(workspace_tabs)")?;
+                    let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                    cols.collect::<Result<Vec<_>, _>>()?.iter().any(|name| name == "pin_path")
                 };
-                if !has_widths { conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN column_widths TEXT;"))?; }
+                if !has_anchor { conn.execute_batch("ALTER TABLE workspace_tabs ADD COLUMN pin_path TEXT;
+                    UPDATE workspace_tabs SET pin_path=left_path WHERE pinned=1;")?; }
+                // Earlier releases allowed this name. Move a legacy bookmark before
+                // reserving it for the session return point, in the same migration.
+                let has_sessions: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_session')",
+                    [], |row| row.get(0))?;
+                if !has_sessions {
+                    let collision: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM workspaces WHERE name='__project_return__')",
+                        [], |row| row.get(0))?;
+                    if collision {
+                        let mut index=1;
+                        let replacement=loop {
+                            let candidate=format!("Восстановленный проект {index}");
+                            let exists: bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM workspaces WHERE name=?1)",
+                                params![candidate], |row|row.get(0))?;
+                            if !exists {break candidate;} index+=1;
+                        };
+                        conn.execute("INSERT INTO workspaces SELECT ?1,active_tab,miller_mode FROM workspaces WHERE name='__project_return__'",
+                            params![replacement])?;
+                        for table in ["workspace_tabs","workspace_groups","workspace_layout"] {
+                            conn.execute(&format!("UPDATE {table} SET workspace_name=?1 WHERE workspace_name='__project_return__'"),
+                                params![replacement])?;
+                        }
+                        conn.execute("DELETE FROM workspaces WHERE name='__project_return__'", [])?;
+                    }
+                }
+                conn.execute_batch("CREATE TABLE IF NOT EXISTS favorites (position INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE);
+                    CREATE TABLE IF NOT EXISTS project_session (id INTEGER PRIMARY KEY CHECK(id=1),name TEXT);
+                    CREATE TABLE IF NOT EXISTS app_flags (name TEXT PRIMARY KEY);
+                    CREATE TABLE IF NOT EXISTS app_values (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS project_info (name TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, root TEXT);
+                    CREATE TABLE IF NOT EXISTS pane_projects (
+                        workspace_name TEXT NOT NULL, group_id INTEGER NOT NULL, project TEXT NOT NULL,
+                        previous_active INTEGER NOT NULL, previous_miller INTEGER NOT NULL,
+                        PRIMARY KEY(workspace_name,group_id),
+                        FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);
+                    CREATE TABLE IF NOT EXISTS pane_previous_tabs (
+                        workspace_name TEXT NOT NULL, group_id INTEGER NOT NULL, position INTEGER NOT NULL,
+                        path TEXT NOT NULL, pinned INTEGER NOT NULL, pin_path TEXT,
+                        PRIMARY KEY(workspace_name,group_id,position),
+                        FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);")?;
+                // Nullable columns distinguish legacy pane-wide modes from a saved
+                // explicit List/Columns/Thumbnails choice.
+                for table in ["workspace_tabs", "pane_previous_tabs"] {
+                    let has_mode = {
+                        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                        cols.collect::<Result<Vec<_>, _>>()?.iter().any(|col| col == "view_mode")
+                    };
+                    if !has_mode { conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN view_mode INTEGER;"))?; }
+                    let has_widths = {
+                        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                        cols.collect::<Result<Vec<_>, _>>()?.iter().any(|col| col == "column_widths")
+                    };
+                    if !has_widths { conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN column_widths TEXT;"))?; }
+                }
+                conn.execute_batch("CREATE TABLE IF NOT EXISTS closed_windows (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    snapshot TEXT NOT NULL UNIQUE REFERENCES workspaces(name) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS restarting_windows (
+                    snapshot TEXT PRIMARY KEY REFERENCES workspaces(name) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS interface_preferences (
+                    id INTEGER PRIMARY KEY CHECK(id=1),light INTEGER NOT NULL,
+                    show_hidden INTEGER NOT NULL,show_sidebar INTEGER NOT NULL,show_inspector INTEGER NOT NULL
+                );
+                PRAGMA user_version = 1;
+                COMMIT;")?;
             }
-            conn.execute_batch("CREATE TABLE IF NOT EXISTS closed_windows (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                snapshot TEXT NOT NULL UNIQUE REFERENCES workspaces(name) ON DELETE CASCADE
-            );
-            CREATE TABLE IF NOT EXISTS restarting_windows (
-                snapshot TEXT PRIMARY KEY REFERENCES workspaces(name) ON DELETE CASCADE
-            );
-            CREATE TABLE IF NOT EXISTS interface_preferences (
-                id INTEGER PRIMARY KEY CHECK(id=1),light INTEGER NOT NULL,
-                show_hidden INTEGER NOT NULL,show_sidebar INTEGER NOT NULL,show_inspector INTEGER NOT NULL
-            ); COMMIT;")?;
-            Ok(())
+            Ok(conn)
         })?;
-        Ok(Self { path, secondary: false, recovered_from })
+        Ok(Self { conn: std::sync::Arc::new(std::sync::Mutex::new(conn)), secondary: false, recovered_from })
     }
 
     /// Startup fallback retains diagnostics for both database-open and row errors.
@@ -199,12 +205,8 @@ impl WorkspaceStore {
         }
     }
 
-    fn connection(&self) -> io::Result<Connection> {
-        let conn = Connection::open(&self.path).map_err(db_error)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(db_error)?;
-        crate::sqlite_util::set_synchronous(&conn, false).map_err(db_error)?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(db_error)?;
-        Ok(conn)
+    fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        crate::guard::lock(&self.conn)
     }
 
     fn valid_name(name: &str) -> io::Result<()> {
@@ -216,7 +218,7 @@ impl WorkspaceStore {
 
     /// Replaces exactly one named workspace in a single SQLite transaction.
     pub fn save(&self, name: &str, browser: &Workspace) -> io::Result<()> {
-        let mut conn = self.connection()?;
+        let mut conn = self.lock_conn();
         let tx = conn.transaction().map_err(db_error)?;
         Self::save_in(&tx, name, browser)?;
         tx.commit().map_err(db_error)
@@ -252,7 +254,7 @@ impl WorkspaceStore {
     }
 
     pub fn favorites(&self) -> io::Result<Vec<PathBuf>> {
-        Self::read_favorites(&self.connection()?)
+        Self::read_favorites(&self.lock_conn())
     }
     fn read_favorites(conn: &Connection) -> io::Result<Vec<PathBuf>> {
         let mut stmt = conn.prepare("SELECT path FROM favorites ORDER BY position").map_err(db_error)?;
@@ -262,14 +264,14 @@ impl WorkspaceStore {
     /// Replace a complete list. Interactive edits use save_favorites_from
     /// so that an older sidebar cannot overwrite a newer list.
     pub fn save_favorites(&self, paths: &[PathBuf]) -> io::Result<()> {
-        let mut conn = self.connection()?; let tx = conn.transaction().map_err(db_error)?;
+        let mut conn = self.lock_conn(); let tx = conn.transaction().map_err(db_error)?;
         Self::write_favorites(&tx,paths)?;
         tx.commit().map_err(db_error)
     }
     /// Apply an edit only to the exact ordered list the user saw. Return
     /// what is really stored, including a concurrent edit or deduplication.
     pub fn save_favorites_from(&self, shown: &[PathBuf], paths: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
-        let mut conn = self.connection()?;
+        let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
         let current = Self::read_favorites(&tx)?;
         if current != shown { return Ok(current); }
@@ -288,7 +290,7 @@ impl WorkspaceStore {
     /// Saves the window and every project open in its panes, plus projects
     /// just closed or replaced (`outgoing`), in one transaction.
     pub fn save_session(&self, current: &Workspace, outgoing: &[(String, Workspace)]) -> io::Result<()> {
-        let mut conn = self.connection()?; let tx = conn.transaction().map_err(db_error)?;
+        let mut conn = self.lock_conn(); let tx = conn.transaction().map_err(db_error)?;
         Self::save_session_in(&tx,current,outgoing,!self.secondary)?;
         tx.commit().map_err(db_error)
     }
@@ -299,7 +301,7 @@ impl WorkspaceStore {
         let name = current.active_group().project.as_ref().map(|p| p.name.as_str())
             .filter(|name| crate::projects::valid_name(name))
             .ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"Введите имя проекта"))?;
-        let mut conn = self.connection()?;
+        let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
         let exists = tx.query_row("SELECT EXISTS(SELECT 1 FROM workspaces WHERE name=?1)",
             [name], |row| row.get::<_,bool>(0)).map_err(db_error)?;
@@ -323,7 +325,7 @@ impl WorkspaceStore {
     /// Only explicit closes enter the history. Autosaves must never evict
     /// a previously closed window, even when several instances are running.
     pub fn close_window(&self, current: &Workspace) -> io::Result<()> {
-        let mut conn = self.connection()?;
+        let mut conn = self.lock_conn();
         let tx = conn.transaction().map_err(db_error)?;
         Self::save_session_in(&tx, current, &[], !self.secondary)?;
         let key: String = tx.query_row("SELECT 'window-' || hex(randomblob(16))", [], |r| r.get(0)).map_err(db_error)?;
@@ -339,7 +341,7 @@ impl WorkspaceStore {
     // window nor let Ctrl+Alt+W claim the layout intended for the new EXE.
     pub fn prepare_restart(&self, current: &Workspace) -> io::Result<Option<String>> {
         if !self.secondary { return Ok(None); }
-        let mut conn = self.connection()?;
+        let mut conn = self.lock_conn();
         let tx = conn.transaction().map_err(db_error)?;
         let key: String = tx.query_row("SELECT 'restart-' || hex(randomblob(16))", [], |r| r.get(0)).map_err(db_error)?;
         tx.execute("INSERT INTO workspaces(name,active_tab,miller_mode) VALUES(?1,0,0)", [&key]).map_err(db_error)?;
@@ -350,13 +352,13 @@ impl WorkspaceStore {
     }
 
     pub fn cancel_restart(&self, key: &str) -> io::Result<()> {
-        self.connection()?.execute("DELETE FROM workspaces WHERE name=?1 AND name IN
+        self.lock_conn().execute("DELETE FROM workspaces WHERE name=?1 AND name IN
             (SELECT snapshot FROM restarting_windows)", [key]).map_err(db_error)?;
         Ok(())
     }
 
     pub fn take_restart(&mut self, key: &str) -> io::Result<Option<Workspace>> {
-        let mut conn = self.connection()?;
+        let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
         if tx.execute("DELETE FROM restarting_windows WHERE snapshot=?1", [key]).map_err(db_error)? == 0 {
             return Ok(None);
@@ -365,18 +367,19 @@ impl WorkspaceStore {
             .ok_or_else(|| io::Error::other("Не удалось восстановить окно после обновления"))?;
         tx.execute("DELETE FROM workspaces WHERE name=?1", [key]).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
+        drop(conn);
         self.secondary = true;
         Ok(Some(window))
     }
 
     pub fn last_closed_window(&self) -> io::Result<Option<i64>> {
-        self.connection()?.query_row("SELECT MAX(id) FROM closed_windows", [], |r| r.get(0)).map_err(db_error)
+        self.lock_conn().query_row("SELECT MAX(id) FROM closed_windows", [], |r| r.get(0)).map_err(db_error)
     }
 
     /// Claim only the requested snapshot, never a newer one. A saved layout
     /// must not overwrite edits to named projects made since it was closed.
     pub fn take_closed_window(&mut self, id: i64) -> io::Result<Option<Workspace>> {
-        let mut conn = self.connection()?;
+        let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
         let key: Option<String> = tx.query_row("SELECT snapshot FROM closed_windows WHERE id=?1",
             [id], |r| r.get(0)).optional().map_err(db_error)?;
@@ -386,6 +389,7 @@ impl WorkspaceStore {
         for group in &mut window.groups { group.project = None; }
         tx.execute("DELETE FROM workspaces WHERE name=?1", [&key]).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
+        drop(conn);
         self.secondary = true;
         Ok(Some(window))
     }
@@ -394,20 +398,21 @@ impl WorkspaceStore {
     /// comes back as the window it would have returned to; the project
     /// itself stays saved under its name.
     pub fn load_session(&self) -> io::Result<Option<Workspace>> {
-        let legacy: Option<String> = self.connection()?.query_row("SELECT name FROM project_session WHERE id=1",[],|r|r.get(0))
+        let conn = self.lock_conn();
+        let legacy: Option<String> = conn.query_row("SELECT name FROM project_session WHERE id=1",[],|r|r.get(0))
             .optional().map_err(db_error)?.flatten();
         if legacy.is_some() {
-            if let Some(window) = self.load_inner(LEGACY_RETURN, true)? { return Ok(Some(window)); }
+            if let Some(window) = Self::read_layout(&conn, LEGACY_RETURN, true)? { return Ok(Some(window)); }
         }
-        self.load_inner(SESSION, true)
+        Self::read_layout(&conn, SESSION, true)
     }
 
     /// One-time marks such as "the tour was shown".
     pub fn flag(&self, name: &str) -> io::Result<bool> {
-        self.connection()?.query_row("SELECT EXISTS(SELECT 1 FROM app_flags WHERE name=?1)",params![name],|r|r.get(0)).map_err(db_error)
+        self.lock_conn().query_row("SELECT EXISTS(SELECT 1 FROM app_flags WHERE name=?1)",params![name],|r|r.get(0)).map_err(db_error)
     }
     pub fn set_flag(&self, name: &str) -> io::Result<()> {
-        self.connection()?.execute("INSERT OR IGNORE INTO app_flags VALUES(?1)",params![name]).map_err(db_error)?;
+        self.lock_conn().execute("INSERT OR IGNORE INTO app_flags VALUES(?1)",params![name]).map_err(db_error)?;
         Ok(())
     }
     /// Small interface values kept between sessions (column widths, hidden places).
@@ -421,10 +426,16 @@ impl WorkspaceStore {
     }
 
     pub fn value(&self, name: &str) -> io::Result<Option<String>> {
-        self.connection()?.query_row("SELECT value FROM app_values WHERE name=?1",params![name],|r|r.get(0)).optional().map_err(db_error)
+        self.lock_conn().query_row("SELECT value FROM app_values WHERE name=?1",params![name],|r|r.get(0)).optional().map_err(db_error)
+    }
+    pub fn all_values(&self) -> io::Result<std::collections::HashMap<String, String>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare("SELECT name, value FROM app_values").map_err(db_error)?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(db_error)?;
+        rows.collect::<Result<std::collections::HashMap<_, _>, _>>().map_err(db_error)
     }
     pub fn set_value(&self, name: &str, value: &str) -> io::Result<()> {
-        self.connection()?.execute("INSERT INTO app_values VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+        self.lock_conn().execute("INSERT INTO app_values VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
             params![name,value]).map_err(db_error)?;
         Ok(())
     }
@@ -435,7 +446,7 @@ impl WorkspaceStore {
 
     /// Commit the settings draft and its associated values together.
     pub fn save_preferences_with_values(&self, prefs: &crate::interface::Preferences, values: &[(&str, &str)]) -> io::Result<()> {
-        let mut conn = self.connection()?;
+        let mut conn = self.lock_conn();
         let tx = conn.transaction().map_err(db_error)?;
         tx.execute("INSERT INTO interface_preferences VALUES(1,?1,?2,?3,?4)
             ON CONFLICT(id) DO UPDATE SET light=excluded.light,show_hidden=excluded.show_hidden,
@@ -450,13 +461,13 @@ impl WorkspaceStore {
     /// Persist the quick hidden-items switch without overwriting other preferences.
     pub fn save_show_hidden(&self,show_hidden:bool)->io::Result<()> {
         let defaults=crate::interface::Preferences::default();
-        self.connection()?.execute("INSERT INTO interface_preferences(id,light,show_hidden,show_sidebar,show_inspector)
+        self.lock_conn().execute("INSERT INTO interface_preferences(id,light,show_hidden,show_sidebar,show_inspector)
             VALUES(1,?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET show_hidden=excluded.show_hidden",
             params![defaults.light,show_hidden,defaults.show_sidebar,defaults.show_inspector]).map_err(db_error)?;
         Ok(())
     }
     pub fn load_preferences(&self) -> io::Result<crate::interface::Preferences> {
-        let result = self.connection()?.query_row("SELECT light,show_hidden,show_sidebar,show_inspector
+        let result = self.lock_conn().query_row("SELECT light,show_hidden,show_sidebar,show_inspector
             FROM interface_preferences WHERE id=1", [], |row| {
                 let mut flags = [false;4];
                 for (index, flag) in flags.iter_mut().enumerate() {
@@ -476,7 +487,7 @@ impl WorkspaceStore {
 
     /// Saved workspace names, alphabetically.
     pub fn list(&self) -> io::Result<Vec<String>> {
-        let conn = self.connection()?;
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare("SELECT name FROM workspaces WHERE name NOT IN (SELECT snapshot FROM closed_windows UNION ALL SELECT snapshot FROM restarting_windows)").map_err(db_error)?;
         let mut names = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(db_error)?
             .collect::<Result<Vec<_>, _>>().map_err(db_error)?;
@@ -488,7 +499,7 @@ impl WorkspaceStore {
     /// Removes a workspace and its tabs. Returns false if it did not exist.
     pub fn delete(&self, name: &str) -> io::Result<bool> {
         Self::valid_name(name)?;
-        let mut conn = self.connection()?;
+        let mut conn = self.lock_conn();
         let tx = conn.transaction().map_err(db_error)?;
         let removed = Self::delete_in(&tx,name)?;
         tx.commit().map_err(db_error)?;
@@ -501,7 +512,7 @@ impl WorkspaceStore {
         if !crate::projects::valid_name(name) || returned.is_some_and(|w| w.project_group(name).is_some()) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput,"Невозможно удалить этот проект"));
         }
-        let mut conn = self.connection()?;
+        let mut conn = self.lock_conn();
         let tx = conn.transaction().map_err(db_error)?;
         let matches = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM project_info WHERE name=?1 AND id=?2)",
@@ -526,9 +537,8 @@ impl WorkspaceStore {
     /// A project's lasting number and the object's folder set by hand. The
     /// number is made the first time it is asked for and never changes:
     /// other programs refer to the project by it, not by its name.
-    pub fn project_identity(&self, name: &str) -> io::Result<(String, Option<PathBuf>)> {
+    fn project_identity_in(conn: &Connection, name: &str) -> io::Result<(String, Option<PathBuf>)> {
         Self::valid_name(name)?;
-        let conn = self.connection()?;
         let find = || conn.query_row(
             "SELECT id,root FROM project_info JOIN workspaces USING(name) WHERE name=?1", [name],
             |row| Ok((row.get::<_,String>(0)?, row.get::<_,Option<String>>(1)?.map(PathBuf::from))))
@@ -542,10 +552,15 @@ impl WorkspaceStore {
         find()?.ok_or_else(||io::Error::new(io::ErrorKind::NotFound,"Проект не найден"))
     }
 
+    pub fn project_identity(&self, name: &str) -> io::Result<(String, Option<PathBuf>)> {
+        Self::project_identity_in(&self.lock_conn(), name)
+    }
+
     /// Sets (or with `None` clears) the object's folder of a project.
     pub fn set_project_root(&self, name: &str, root: Option<&Path>) -> io::Result<()> {
-        self.project_identity(name)?;
-        self.connection()?.execute("UPDATE project_info SET root=?2 WHERE name=?1",
+        let conn = self.lock_conn();
+        Self::project_identity_in(&conn, name)?;
+        conn.execute("UPDATE project_info SET root=?2 WHERE name=?1",
             params![name, root.map(|root| root.to_string_lossy().into_owned())]).map_err(db_error)?;
         Ok(())
     }
@@ -587,7 +602,7 @@ impl WorkspaceStore {
 
     pub(crate) fn load_inner(&self, name: &str, keep_missing: bool) -> io::Result<Option<Workspace>> {
         Self::valid_name(name)?;
-        let conn = self.connection()?;
+        let conn = self.lock_conn();
         Self::read_layout(&conn, name, keep_missing)
     }
 
@@ -686,7 +701,7 @@ mod tests {
         store.set_value(&card,"notes").unwrap();
         store.set_project_root(project,Some(dir.path())).unwrap();
         let identity = store.project_identity(project).unwrap();
-        store.connection().unwrap().execute_batch("
+        store.lock_conn().execute_batch("
             CREATE TRIGGER blocked BEFORE DELETE ON project_info
             BEGIN SELECT RAISE(ABORT, 'fixture: identity protected'); END;
         ").unwrap();
@@ -722,8 +737,7 @@ mod tests {
         assert!(store.delete_project(name,&id.0,Some(&window)).is_err());
         window.close_project(group).unwrap();
 
-        let conn = store.connection().unwrap();
-        conn.execute_batch("CREATE TRIGGER blocked BEFORE DELETE ON project_info
+        store.lock_conn().execute_batch("CREATE TRIGGER blocked BEFORE DELETE ON project_info
             BEGIN SELECT RAISE(ABORT, 'failure at last step'); END;").unwrap();
         let error = store.delete_project(name,&id.0,Some(&window)).unwrap_err();
         assert!(error.to_string().contains("failure at last step"));
@@ -734,7 +748,7 @@ mod tests {
         assert_eq!(store.value(&card).unwrap().as_deref(),Some("notes"));
         assert_eq!(store.project_identity(name).unwrap(),id);
 
-        conn.execute_batch("DROP TRIGGER blocked").unwrap();
+        store.lock_conn().execute_batch("DROP TRIGGER blocked").unwrap();
         store.delete_project(name,&id.0,Some(&window)).unwrap();
         let saved = store.load_session().unwrap().unwrap();
         assert_eq!(saved.active_pane().path,expected_workspace_path(dir.path()));
@@ -742,7 +756,7 @@ mod tests {
         assert!(store.load_project(name).unwrap().is_none());
         assert!(store.value(&card).unwrap().is_none());
         assert_eq!(store.project_identity(name).unwrap_err().kind(),io::ErrorKind::NotFound);
-        assert_eq!(conn.query_row("SELECT count(*) FROM project_info WHERE name=?1",[name],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(store.lock_conn().query_row("SELECT count(*) FROM project_info WHERE name=?1",[name],|r|r.get::<_,i64>(0)).unwrap(),0);
         assert_eq!(fs::read_to_string(file).unwrap(),"untouched");
     }
 
@@ -876,11 +890,12 @@ mod tests {
         store.set_history_recording_enabled(false).unwrap();
         // Exactly the two columns added to each Beta 109 table by this
         // branch. Recreate the old database layout with real saved rows.
-        let conn = store.connection().unwrap();
+        let conn = store.lock_conn();
         for table in ["workspace_tabs", "pane_previous_tabs"] {
             conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN column_widths;
                 ALTER TABLE {table} DROP COLUMN view_mode;")).unwrap();
         }
+        conn.execute_batch("PRAGMA user_version = 0;").unwrap();
         drop(conn); drop(store);
         let store = WorkspaceStore::open(&db).unwrap();
         let mut loaded = store.load_session().unwrap().unwrap();
@@ -1047,7 +1062,7 @@ mod tests {
         let store = WorkspaceStore::open(tmp.path().join("ws.sqlite3")).unwrap();
         let browser = Workspace::new(tmp.path()).unwrap();
         store.save("default", &browser).unwrap();
-        store.connection().unwrap().execute_batch("UPDATE workspace_groups SET miller_mode=NULL;
+        store.lock_conn().execute_batch("UPDATE workspace_groups SET miller_mode=NULL;
             UPDATE workspaces SET miller_mode=0;").unwrap();
         assert!(!store.load("default").unwrap().unwrap().active_group().miller);
     }

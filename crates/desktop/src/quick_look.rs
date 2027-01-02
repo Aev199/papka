@@ -10,6 +10,54 @@ use gpui::{AppContext, Context};
 
 use crate::Explorer;
 
+pub(crate) struct PreparedTable {
+    pub table: filemanager_core::table::Table,
+    pub widths: Vec<f32>,
+    pub total_width: f32,
+    pub clean_rows: Vec<Vec<String>>,
+}
+
+impl std::ops::Deref for PreparedTable {
+    type Target = filemanager_core::table::Table;
+    fn deref(&self) -> &Self::Target {
+        &self.table
+    }
+}
+
+impl PreparedTable {
+    pub(crate) fn new(table: filemanager_core::table::Table) -> Self {
+        let columns = table.rows.iter().map(Vec::len).max().unwrap_or(0);
+        let widths: Vec<f32> = (0..columns)
+            .map(|column| {
+                let chars = table
+                    .rows
+                    .iter()
+                    .take(60)
+                    .filter_map(|row| row.get(column))
+                    .map(|cell| cell.lines().next().unwrap_or("").chars().count())
+                    .max()
+                    .unwrap_or(0);
+                (chars.clamp(4, 40) as f32) * 7.5 + 16.
+            })
+            .collect();
+        let total_width: f32 = widths.iter().sum::<f32>() + 40.;
+        let clean_rows: Vec<Vec<String>> = table
+            .rows
+            .iter()
+            .map(|row| {
+                (0..columns)
+                    .map(|col| {
+                        row.get(col)
+                            .map(|cell| cell.replace('\n', " "))
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            })
+            .collect();
+        Self { table, widths, total_width, clean_rows }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum QuickContent {
     Loading,
@@ -19,7 +67,7 @@ pub(crate) enum QuickContent {
     Word(Arc<filemanager_core::word_text::Preview>),
     Message(String),
     /// A CSV file or a sheet of a workbook.
-    Table(Arc<filemanager_core::table::Table>),
+    Table(Arc<PreparedTable>),
     /// A page of a PDF, drawn by Windows.
     Pdf { image: PathBuf, page: u32, pages: u32 },
 }
@@ -209,7 +257,7 @@ pub(super) fn table(path: &Path, sheet: usize) -> QuickContent {
     match filemanager_core::table::read(path, sheet, TABLE_ROWS, TABLE_COLUMNS) {
         // Only a standalone empty table can dispense with the sheet rail.
         Ok(table) if table.rows.is_empty() && table.sheets.len() < 2 => QuickContent::Message("Лист пуст".into()),
-        Ok(table) => QuickContent::Table(Arc::new(table)),
+        Ok(table) => QuickContent::Table(Arc::new(PreparedTable::new(table))),
         Err(error) => QuickContent::Message(format!("Таблицу прочитать не удалось: {error}")),
     }
 }

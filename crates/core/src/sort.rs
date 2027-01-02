@@ -69,7 +69,44 @@ pub fn sorted_indices(entries: &[Entry], spec: SortSpec) -> Vec<usize> {
 
 pub fn sorted_indices_with(entries: &[Entry], spec: SortSpec, size: &dyn Fn(&Entry) -> Option<u64>) -> Vec<usize> {
     let mut indices: Vec<usize> = (0..entries.len()).collect();
-    indices.sort_by(|&a, &b| compare_with_sizes(&entries[a], &entries[b], spec, size));
+    if spec.key == SortKey::Name && !spec.descending
+        && entries.windows(2).all(|w| compare_with_sizes(&w[0], &w[1], spec, size) != Ordering::Greater)
+    {
+        return indices;
+    }
+    match spec.key {
+        SortKey::Kind => {
+            let exts: Vec<Option<String>> = entries.iter().map(Entry::extension).collect();
+            indices.sort_unstable_by(|&a, &b| {
+                let ea = &entries[a];
+                let eb = &entries[b];
+                eb.is_directory.cmp(&ea.is_directory).then_with(|| {
+                    let o = exts[a].cmp(&exts[b]);
+                    let o = if spec.descending { o.reverse() } else { o };
+                    o.then_with(|| natural_cmp(&ea.name, &eb.name)).then_with(|| ea.path.cmp(&eb.path))
+                })
+            });
+        }
+        SortKey::Size => {
+            let sizes: Vec<Option<u64>> = entries.iter().map(size).collect();
+            indices.sort_unstable_by(|&a, &b| {
+                let ea = &entries[a];
+                let eb = &entries[b];
+                eb.is_directory.cmp(&ea.is_directory).then_with(|| {
+                    let o = match (sizes[a], sizes[b]) {
+                        (Some(x), Some(y)) => if spec.descending { y.cmp(&x) } else { x.cmp(&y) },
+                        (Some(_), None) => Ordering::Less,
+                        (None, Some(_)) => Ordering::Greater,
+                        (None, None) => Ordering::Equal,
+                    };
+                    o.then_with(|| natural_cmp(&ea.name, &eb.name)).then_with(|| ea.path.cmp(&eb.path))
+                })
+            });
+        }
+        SortKey::Name | SortKey::Modified => {
+            indices.sort_unstable_by(|&a, &b| compare_with_sizes(&entries[a], &entries[b], spec, size));
+        }
+    }
     indices
 }
 
@@ -89,6 +126,11 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                 .then_with(|| ta.cmp(tb))
                 .then_with(|| da.len().cmp(&db.len()));
             if ordering != Ordering::Equal { return ordering; }
+        } else if ca < 0x80 && cb < 0x80 {
+            let ordering = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+            if ordering != Ordering::Equal { return ordering; }
+            left = &left[1..];
+            right = &right[1..];
         } else {
             let ca = left.chars().next().unwrap();
             let cb = right.chars().next().unwrap();
@@ -199,5 +241,36 @@ mod tests {
         let spec = SortSpec::default();
         assert_eq!(spec.toggled(SortKey::Name), SortSpec { key: SortKey::Name, descending: true });
         assert_eq!(spec.toggled(SortKey::Size), SortSpec { key: SortKey::Size, descending: false });
+    }
+
+    #[test]
+    fn optimized_sorting_matches_reference_comparator_and_natural_cmp() {
+        let entries = vec![
+            entry("file10.txt", false, 50, 2),
+            entry("file2.PDF", false, 10, 5),
+            entry("Файл2.docx", false, 50, 1),
+            entry("файл10.docx", false, 100, 4),
+            entry("Alpha", true, 0, 3),
+            entry("beta2", true, 0, 1),
+            entry("Beta10", true, 0, 2),
+            entry("noext", false, 5, 6),
+        ];
+        let sizes = |e: &Entry| match e.name.as_str() {
+            "Alpha" => Some(40),
+            "beta2" => None,
+            "Beta10" => Some(10),
+            _ => Some(e.size),
+        };
+        for key in [SortKey::Name, SortKey::Modified, SortKey::Kind, SortKey::Size] {
+            for descending in [false, true] {
+                let spec = SortSpec { key, descending };
+                let got = sorted_indices_with(&entries, spec, &sizes);
+                let mut expected: Vec<usize> = (0..entries.len()).collect();
+                expected.sort_by(|&a, &b| compare_with_sizes(&entries[a], &entries[b], spec, &sizes));
+                assert_eq!(got, expected, "mismatch for {spec:?}");
+            }
+        }
+        assert_eq!(natural_cmp("abc2", "ABC10"), Ordering::Less);
+        assert_eq!(natural_cmp("Отчёт2", "отчёт10"), Ordering::Less);
     }
 }

@@ -11,17 +11,19 @@ use std::time::SystemTime;
 
 use crate::browser::{Entry, Listing};
 
-const EXTENSIONS: [&str; 2] = ["zip", "7z"];
 
 /// Whether the name says zip or 7z (the file itself is not read).
 pub fn is_archive_name(path: &Path) -> bool {
     path.extension().and_then(|ext| ext.to_str())
-        .is_some_and(|ext| EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("7z"))
 }
 
 /// The archive file a path is in, and the path inside it ("" for its top),
 /// with `/` between names. None for ordinary paths.
 pub fn split(path: &Path) -> Option<(PathBuf, String)> {
+    if !path.ancestors().any(is_archive_name) {
+        return None;
+    }
     let mut archive = PathBuf::new();
     let mut components = path.components();
     while let Some(component) = components.next() {
@@ -36,6 +38,9 @@ pub fn split(path: &Path) -> Option<(PathBuf, String)> {
 
 /// Whether `path` lies inside an archive (the archive file itself does not).
 pub fn is_inside(path: &Path) -> bool {
+    if !path.parent().is_some_and(|parent| parent.ancestors().any(is_archive_name)) {
+        return false;
+    }
     split(path).is_some_and(|(archive, _)| archive != path)
 }
 

@@ -44,6 +44,9 @@ fn is_separator(c: char) -> bool {
 /// `в`, `rev`, any case), an optional separator, then numbers joined by
 /// `_`, `.` or `-`: `_v_1_6`, ` v1.6`, `-ver2`, `_в1_2`.
 fn split_stem(stem: &str) -> Option<(String, Vec<u32>)> {
+    if !stem.as_bytes().last().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
     let chars: Vec<char> = stem.chars().collect();
     let mut end = chars.len();
     let mut number = Vec::new();
@@ -368,10 +371,15 @@ pub enum Stacked {
     Member { key: String, label: String },
 }
 
+/// The family a parsed version belongs to, for `stack`'s `expanded` lookups.
+fn family_key_from(version: &Version) -> String {
+    let (base, extension) = version.key();
+    format!("{base}\u{0}{extension}")
+}
+
 /// The family a file name belongs to, for `stack`'s `expanded` lookups.
 pub fn family_key(name: &str) -> String {
-    let (base, extension) = parse(name).key();
-    format!("{base}\u{0}{extension}")
+    family_key_from(&parse(name))
 }
 
 /// "v1.6", or "исходный" for the unversioned original.
@@ -404,12 +412,20 @@ pub fn stack_preserving(
     mut retain: impl FnMut(&str, usize) -> bool,
 ) -> (Vec<usize>, std::collections::HashMap<usize, Stacked>) {
     use std::collections::HashMap;
+    let rules = RULES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut families: HashMap<String, Vec<(usize, Version)>> = HashMap::new();
+    let mut row_keys: Vec<Option<String>> = Vec::with_capacity(rows.len());
     for &row in rows {
         if let Some(name) = name_of(row) {
-            families.entry(family_key(&name)).or_default().push((row, parse(&name)));
+            let version = parse_with(&rules, &name);
+            let key = family_key_from(&version);
+            families.entry(key.clone()).or_default().push((row, version));
+            row_keys.push(Some(key));
+        } else {
+            row_keys.push(None);
         }
     }
+    drop(rules);
     // Only real version families: two files or more, at least one numbered.
     families.retain(|_, members| members.len() >= 2 && members.iter().any(|(_, version)| !version.number.is_empty()));
     for members in families.values_mut() {
@@ -417,8 +433,8 @@ pub fn stack_preserving(
     }
     let mut order = Vec::with_capacity(rows.len());
     let mut roles = HashMap::new();
-    for &row in rows {
-        let Some(key) = name_of(row).map(|name| family_key(&name)) else { order.push(row); continue };
+    for (&row, key) in rows.iter().zip(row_keys.into_iter()) {
+        let Some(key) = key else { order.push(row); continue };
         let Some(members) = families.get(&key) else { order.push(row); continue };
         if members[0].0 != row { continue; }
         let open = expanded(&key) || members[1..].iter().any(|(row,_)| retain(&key,*row));
