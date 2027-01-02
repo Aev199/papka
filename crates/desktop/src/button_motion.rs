@@ -16,9 +16,9 @@ pub(crate) fn background(id: ElementId, normal: Option<u32>, hover: u32) -> impl
 }
 
 /// Animated settings toggle switch: slides the knob and blends track/knob
-/// colours over `TRANSIENT_MS` without animating on initial mount.
-pub(crate) fn toggle_switch(id: ElementId, on: bool) -> impl IntoElement {
-    ToggleSwitch { id, on }
+/// colours over `TRANSIENT_MS` without animating on initial mount or reopened session.
+pub(crate) fn toggle_switch(id: ElementId, session: u64, on: bool) -> impl IntoElement {
+    ToggleSwitch { id, session, on }
 }
 
 #[derive(IntoElement)]
@@ -31,17 +31,23 @@ struct ButtonBackground {
 #[derive(IntoElement)]
 struct ToggleSwitch {
     id: ElementId,
+    session: u64,
     on: bool,
 }
 
 #[derive(Default)]
 struct SwitchMotion {
+    session: u64,
     initialized: bool,
     tween: crate::motion_policy::Tween,
 }
 
 impl SwitchMotion {
-    fn sample(&mut self, on: bool, now: Instant, animate: bool) -> (f32, bool) {
+    fn sample(&mut self, session: u64, on: bool, now: Instant, animate: bool) -> (f32, bool) {
+        if self.session != session {
+            self.session = session;
+            self.initialized = false;
+        }
         let target = if on { 1. } else { 0. };
         let instant = !self.initialized || !animate;
         self.initialized = true;
@@ -130,10 +136,11 @@ impl RenderOnce for ButtonBackground {
 
 impl RenderOnce for ToggleSwitch {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let session = self.session;
         let state = window.use_keyed_state(self.id, cx, |_, _| SwitchMotion::default());
         let now = Instant::now();
         let (t, moving) = state.update(cx, |motion, _| {
-            motion.sample(self.on, now, crate::theme::animations())
+            motion.sample(session, self.on, now, crate::theme::animations())
         });
         if moving { window.request_animation_frame(); }
         let track_fill = crate::palette::mix(
@@ -207,16 +214,18 @@ mod tests {
     fn switch_mounts_settled_and_reverses_mid_toggle() {
         let start = Instant::now();
         let mut motion = SwitchMotion::default();
-        assert_eq!(motion.sample(true, start, true), (1., false));
-        let (begin, moving) = motion.sample(false, start, true);
+        assert_eq!(motion.sample(1, true, start, true), (1., false));
+        let (begin, moving) = motion.sample(1, false, start, true);
         assert_eq!(begin, 1.);
         assert!(moving);
         let mid = start + Duration::from_millis(crate::motion::TRANSIENT_MS / 2);
-        let (half, moving) = motion.sample(false, mid, true);
+        let (half, moving) = motion.sample(1, false, mid, true);
         assert!(moving && half > 0. && half < 1.);
-        let (reversed, moving) = motion.sample(true, mid, true);
+        let (reversed, moving) = motion.sample(1, true, mid, true);
         assert!((reversed - half).abs() < 0.001 && moving);
-        assert_eq!(motion.sample(true, mid + Duration::from_millis(crate::motion::TRANSIENT_MS), true), (1., false));
-        assert_eq!(motion.sample(false, mid + Duration::from_millis(crate::motion::TRANSIENT_MS), false), (0., false));
+        assert_eq!(motion.sample(1, true, mid + Duration::from_millis(crate::motion::TRANSIENT_MS), true), (1., false));
+        assert_eq!(motion.sample(1, false, mid + Duration::from_millis(crate::motion::TRANSIENT_MS), false), (0., false));
+        // Reopening Settings (new session) snaps without animating from stale state.
+        assert_eq!(motion.sample(2, true, mid + Duration::from_millis(crate::motion::TRANSIENT_MS), true), (1., false));
     }
 }

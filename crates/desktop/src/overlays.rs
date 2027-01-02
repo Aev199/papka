@@ -66,9 +66,10 @@ impl Explorer {
             .into_any_element()
     }
 
-    pub(crate) fn comparison_view(&self, comparison:&crate::compare::Comparison, phase:crate::popup_motion::Phase, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn comparison_view(&self, comparison:&crate::compare::Comparison, phase:crate::popup_motion::Phase, window_width: f32, cx: &mut Context<Self>) -> AnyElement {
         use filemanager_core::folder_compare::Difference::*;
         let content = comparison.content;
+        let side_w = if window_width < 880. { 128. } else { 170. };
         let (to_right, to_left) = (comparison.count(true), comparison.count(false));
         let body: AnyElement = match &comparison.rows {
             None if content.is_some() => div().p_4().child("Сверяем файлы побайтово… Esc — остановить").into_any_element(),
@@ -112,8 +113,8 @@ impl Explorer {
                                 .when_some(reason, |cell, why| cell.tooltip(move |window,cx| Tooltip::new(why.clone()).build(window,cx))))
                             .child(div().id(("comparison-path",index)).flex_1().min_w_0().truncate().text_color(rgb(TEXT))
                                 .child(path).tooltip(move |window,cx| Tooltip::new(path_tip.clone()).build(window,cx)))
-                            .child(div().w(px(170.)).flex_none().truncate().text_color(rgb(TEXT_MUTED)).child(left))
-                            .child(div().w(px(170.)).flex_none().truncate().text_color(rgb(TEXT_MUTED)).child(right))
+                            .child(div().w(px(side_w)).flex_none().truncate().text_color(rgb(TEXT_MUTED)).child(left))
+                            .child(div().w(px(side_w)).flex_none().truncate().text_color(rgb(TEXT_MUTED)).child(right))
                     }).collect::<Vec<_>>()
                 }).track_scroll(&comparison.scroll).flex_1().min_h_0().pr(px(12.));
                 div().relative().flex_1().min_h_0().flex().flex_col().overflow_hidden()
@@ -173,10 +174,10 @@ impl Explorer {
                 .child(div().text_size(px(ui::DIALOG_TITLE_TEXT)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(if content.is_some() { "Проверка содержимого · только чтение" } else { "Сравнение папок" }))
                 .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).truncate().child(format!("Слева: {}", comparison.left.display())))
                 .child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED)).truncate().child(format!("Справа: {}", comparison.right.display()))))
-            .child(div().h(px(24.)).flex().items_center().gap_2().px_2().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
+            .child(div().h(px(24.)).flex().items_center().gap_2().pl_2().pr(px(12. + 8.)).text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
                 .border_b_1().border_color(rgb(BORDER))
-                .child(div().w(px(136.)).flex_none()).child(div().flex_1().child("Путь"))
-                .child(div().w(px(170.)).flex_none().child("Слева")).child(div().w(px(170.)).flex_none().child("Справа")))
+                .child(div().w(px(136.)).flex_none()).child(div().flex_1().min_w_0().child("Путь"))
+                .child(div().w(px(side_w)).flex_none().child("Слева")).child(div().w(px(side_w)).flex_none().child("Справа")))
             .child(body)
             .child(footer);
         crate::popup_motion::backdrop("comparison-backdrop").flex().items_center().justify_center()
@@ -462,11 +463,14 @@ impl Explorer {
 
     /// «О программе» under its titlebar button, as in SoilStiffness:
     /// a click elsewhere or Esc closes it.
-    pub(crate) fn about_panel(&self, phase:crate::popup_motion::Phase, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn about_panel(&self, phase:crate::popup_motion::Phase, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let data = filemanager_core::path_utils::app_data_dir().display().to_string();
+        let max_w = (window.viewport_size().width / px(1.) - 24.).max(200.);
+        let max_h = (window.viewport_size().height / px(1.) - 48.).max(160.);
+        let updating = matches!(self.updates.phase, crate::updates::Phase::Downloading { .. } | crate::updates::Phase::Checking);
         crate::popup_motion::backdrop("about-backdrop")
             .on_mouse_down(MouseButton::Left, cx.listener(|this,_,_,cx| {this.about_open=false;cx.notify();}))
-            .child(div().id("about-panel").absolute().top(px(36.)).right(px(12.)).w(px(340.)).p_4()
+            .child(div().id("about-panel").absolute().top(px(36.)).right(px(12.)).w(px(340.0_f32.min(max_w))).max_h(px(max_h)).overflow_y_scroll().p_4()
                 .flex().flex_col().gap_2().rounded(px(ui::OVERLAY_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG))
                 .shadow(overlay_shadow(false))
                 .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
@@ -493,7 +497,7 @@ impl Explorer {
                         .on_click(cx.listener(|this,_,_,cx| {this.about_open=false;this.open_tour(cx);})))
                     .child(text_button("about-update", if matches!(self.updates.phase, crate::updates::Phase::Checking) {"Проверяем…"} else {"Проверить обновления"}, ButtonKind::Ghost)
                         .on_click(cx.listener(|this,_,_,cx| this.check_updates(true,cx))))
-                    .when(crate::updates::Updates::previous_exists(), |row| row.child(text_button("about-rollback", "Вернуть предыдущую версию", ButtonKind::Ghost)
+                    .when(crate::updates::Updates::previous_exists() && !updating, |row| row.child(text_button("about-rollback", "Вернуть предыдущую версию", ButtonKind::Ghost)
                         .on_click(cx.listener(|this,_,_,cx| {this.about_open=false;this.rollback_update(cx);})))))
                 .when_some(self.updates.note.clone(), |panel, note| panel.child(div().text_color(rgb(TEXT)).child(note))))
             .mt(px(-6.*(1.-phase.alpha)))

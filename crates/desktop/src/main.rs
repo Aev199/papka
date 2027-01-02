@@ -613,6 +613,12 @@ struct Explorer {
     retry_preparing: transfers::Preparation<u64>,
     drop_preparing: Vec<transfers::Preparation<()>>,
     clipboard_notice: u64,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    shell_menu_open: bool,
+    archive_clipboard_gen: u64,
+    filter_open_serial: u64,
+    settings_open_serial: u64,
+    settings_page_serial: u64,
     status: String,
     search_input: Entity<InputState>,
     address_input: Entity<InputState>,
@@ -793,6 +799,13 @@ impl Explorer {
         theme::set_accents(accent(theme::ACCENT_DARK_KEY), accent(theme::ACCENT_LIGHT_KEY));
         Theme::change(if prefs.light { ThemeMode::Light } else { ThemeMode::Dark },Some(window),cx);
         view::apply_component_theme(cx);
+        let workspaces_recovered = workspaces.as_ref().and_then(|s| s.recovered_from()).map(|saved| {
+            format!("База настроек создана заново. Прежняя база: {}", saved.display())
+        });
+        let labels = labels::LabelState::open();
+        let labels_recovered = labels.recovered_from().map(|saved| {
+            format!("База меток создана заново. Прежняя база: {}", saved.display())
+        });
         Self {
             interface_focus_pending:false,marquee:None,palette:None,settings:None,
             browser,
@@ -808,7 +821,7 @@ impl Explorer {
             cards: project_card::ProjectCards::new(window, cx),
             registry: inbox::Registry { due: true, ..Default::default() },
             hwnd: None,
-            right_drag: None, file_drag: false, drag_paths: Default::default(), spring: None, spring_generation: 0, drag_target: Default::default(), edge_scroll: Default::default(), smooth: Default::default(), motion: Default::default(), dragging_out: false, about_open: false, updates: updates::Updates::load(workspaces.as_ref()), icons: icons::Icons::new(system_icons), feed: feed::Feed::new(), labels: labels::LabelState::open(),
+            right_drag: None, file_drag: false, drag_paths: Default::default(), spring: None, spring_generation: 0, drag_target: Default::default(), edge_scroll: Default::default(), smooth: Default::default(), motion: Default::default(), dragging_out: false, about_open: false, updates: updates::Updates::load(workspaces.as_ref()), icons: icons::Icons::new(system_icons), feed: feed::Feed::new(), labels,
             menu_serial: 0,
             focus_handle,
             places: projects::arrange_places(&places::user_places(),
@@ -912,14 +925,22 @@ impl Explorer {
             retry_preparing: Default::default(),
             drop_preparing: Vec::new(),
             clipboard_notice: 0,
-            status: prefs_error.unwrap_or_else(|| {
-                // The last run ended on an error: said once, with where the log is.
-                match filemanager_core::guard::take_pending(&filemanager_core::path_utils::app_data_dir()) {
-                    Some(crash) => format!("Прошлый сеанс закрылся из-за ошибки ({}). Подробности: crash.log в папке профиля",
-                        crash.split(" · ").nth(2).unwrap_or("без описания")),
-                    None => operation_status,
-                }
-            }),
+            shell_menu_open: false,
+            archive_clipboard_gen: 0,
+            filter_open_serial: 0,
+            settings_open_serial: 0,
+            settings_page_serial: 0,
+            status: prefs_error
+                .or(workspaces_recovered)
+                .or(labels_recovered)
+                .unwrap_or_else(|| {
+                    // The last run ended on an error: said once, with where the log is.
+                    match filemanager_core::guard::take_pending(&filemanager_core::path_utils::app_data_dir()) {
+                        Some(crash) => format!("Прошлый сеанс закрылся из-за ошибки ({}). Подробности: crash.log в папке профиля",
+                            crash.split(" · ").nth(2).unwrap_or("без описания")),
+                        None => operation_status,
+                    }
+                }),
             search_input, address_input, comment_input, author_input,
             search: search_panel::SearchState {
                 depth: search_depth,

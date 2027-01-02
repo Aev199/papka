@@ -142,13 +142,20 @@ impl Explorer {
                 .on_click(cx.listener(|this, _, window, cx| this.open_version_rules(window, cx))))
     }
 
-    pub(crate) fn version_rules_dialog(&self, editing:&Editing, phase:crate::popup_motion::Phase, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn version_rules_dialog(&self, editing:&Editing, phase:crate::popup_motion::Phase, window: &gpui::Window, cx: &mut Context<Self>) -> AnyElement {
+        let (card_width, card_height) = ui::dialog_geometry(
+            window.viewport_size().width / px(1.),
+            window.viewport_size().height / px(1.),
+            520.,
+            520.,
+        );
         let builtin = editing.builtin;
         let focus = editing.focus;
         let example = |pattern: &'static str, name: &'static str| div().flex().gap_3().text_size(px(ui::SECONDARY_TEXT))
             .child(div().w(px(110.)).flex_none().text_color(rgb(TEXT)).child(pattern))
-            .child(div().text_color(rgb(TEXT_MUTED)).child(name));
-        let card = div().id("version-rules-dialog").key_context("VersionRules").track_focus(&editing.focus_handle).w(px(520.)).max_w_full().p_4()
+            .child(div().flex_1().min_w_0().text_color(rgb(TEXT_MUTED)).child(name));
+        let card = div().id("version-rules-dialog").key_context("VersionRules").track_focus(&editing.focus_handle)
+            .w(px(card_width)).max_h(px(card_height)).min_h_0().overflow_y_scroll().p_4()
             .flex().flex_col().gap_3().rounded(px(ui::OVERLAY_RADIUS)).bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG))
             .shadow(crate::theme::overlay_shadow(true))
             .text_size(px(ui::BODY_TEXT)).text_color(rgb(TEXT))
@@ -189,7 +196,7 @@ impl Explorer {
                 .child(div().text_size(px(ui::CAPTION_TEXT)).text_color(rgb(TEXT_DIM))
                     .child("{N} — число (2, 1.6, 1_6), {A} — буква, {дата} — дата. Знаки _ - . и пробел взаимозаменяемы, регистр не важен.")))
             .when_some(editing.error.clone(), |card, error| card.child(div().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(DANGER)).child(error)))
-            .child(div().pt_2p5().border_t_1().border_color(rgb(BORDER)).flex().justify_end().gap_2()
+            .child(div().pt_2p5().border_t_1().border_color(rgb(BORDER)).flex().flex_wrap().justify_end().gap_2()
                 .child(text_button("version-cancel", "Отмена", ButtonKind::Ghost)
                     .when(focus == Focus::Cancel, |b| b.border_2().border_color(focus_ring(false)))
                     .on_click(cx.listener(|this, _, window, cx| this.close_version_rules(window, cx))))
@@ -197,6 +204,7 @@ impl Explorer {
                     .when(focus == Focus::Save, |b| b.border_2().border_color(focus_ring(true)))
                     .on_click(cx.listener(|this, _, window, cx| this.save_version_rules(window, cx)))));
         crate::popup_motion::backdrop("version-rules-backdrop").flex().items_center().justify_center()
+            .p(px(ui::POPUP_MARGIN))
             .bg(crate::theme::modal_backdrop()).opacity(phase.alpha)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(card.mt(px(6.*(1.-phase.alpha))))

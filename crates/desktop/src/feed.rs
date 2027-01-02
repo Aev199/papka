@@ -71,6 +71,7 @@ pub(crate) struct Feed {
     pub(crate) events: Vec<Event>,
     shown_period: usize,
     loading: bool,
+    request_id: u64,
     /// Files changed since the feed was read.
     pub(crate) dirty: bool,
     /// The entry whose comment is being written.
@@ -103,6 +104,8 @@ impl Explorer {
         let folder = self.pane_path(self.active_side());
         let period = self.feed.period;
         if self.feed.folder.as_ref() == Some(&folder) && self.feed.shown_period == period && !self.feed.dirty { return; }
+        self.feed.request_id = self.feed.request_id.wrapping_add(1);
+        let request_id = self.feed.request_id;
         self.feed.loading = true;
         self.feed.dirty = false;
         let since = PERIODS[period].1.map(history::days_ago_ms);
@@ -111,7 +114,13 @@ impl Explorer {
         cx.spawn(async move |this, cx| {
             let events = task.await;
             let _ = this.update(cx, |this, cx| {
+                if this.feed.request_id != request_id { return; }
                 this.feed.loading = false;
+                if this.pane_path(this.active_side()) != folder || this.feed.period != period {
+                    this.feed.dirty = true;
+                    this.load_feed(cx);
+                    return;
+                }
                 if this.feed.folder.as_ref() != Some(&folder) || this.feed.shown_period != period {
                     this.feed.events.clear();
                     this.feed.shown = PAGE;

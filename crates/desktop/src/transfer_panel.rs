@@ -90,8 +90,10 @@ impl Explorer {
         Some(TransferPanelPresentation { live, report })
     }
 
-    pub(crate) fn transfer_panel(&self, presentation: &TransferPanelPresentation, popup: crate::popup_motion::Phase, cx: &mut Context<Self>) -> AnyElement {
-        let mut card = div().id("transfer-panel").occlude().absolute().right(px(12.)).bottom(px(44.)).w(px(380.))
+    pub(crate) fn transfer_panel(&self, presentation: &TransferPanelPresentation, popup: crate::popup_motion::Phase, window: &gpui::Window, cx: &mut Context<Self>) -> AnyElement {
+        let max_w = (window.viewport_size().width / px(1.) - 24.).max(200.);
+        let bottom = ui::panels(self.compact_panels).status + 12.;
+        let mut card = div().id("transfer-panel").occlude().absolute().right(px(12.)).bottom(px(bottom)).w(px(380.0_f32.min(max_w)))
             .p_3().flex().flex_col().gap_2().max_h(gpui::relative(0.8)).overflow_y_scroll().rounded(px(ui::OVERLAY_RADIUS))
             .bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG)).shadow(crate::theme::overlay_shadow(false))
             .text_size(px(ui::BODY_TEXT)).text_color(rgb(TEXT))
@@ -206,7 +208,7 @@ impl Explorer {
         // Only the retiring card blocks input; the file panes remain usable.
         let layer = div().id("transfer-panel-layer").absolute().inset_0()
             .opacity(popup.alpha)
-            .child(card.bottom(px(44. + 8. * (1. - popup.alpha)))
+            .child(card.bottom(px(bottom + 8. * (1. - popup.alpha)))
                 .when(popup.closing, |card| card.child(crate::popup_motion::shield())));
         layer.into_any_element()
     }

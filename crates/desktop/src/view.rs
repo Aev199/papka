@@ -1426,9 +1426,7 @@ impl Explorer {
         let base = if striped { STRIPE } else { SURFACE };
         let right_target = is_dir && self.right_drag.as_ref().filter(|drag| drag.active).and_then(|drag| drag.target.as_ref()) == Some(&path);
         let bg = if right_target && !selected { Some(ACCENT_SOFT) } else { bg };
-        let text = themed(if entry.hidden { TEXT_MUTED } else { TEXT });
-        let metadata_text = themed(TEXT_MUTED);
-        let tint = themed(tint);
+        let text = if entry.hidden { TEXT_MUTED } else { TEXT };
         let mut row = div().id(SharedString::from(format!("row-{}", path.display())))
             .w_full().h(px(morph.as_ref().map_or(row_height(),|m|m.size.y))).pl(px(8.)).pr_2().flex().items_center().gap_2()
             .text_size(px(ui::BODY_TEXT)).text_color(rgb(text)).cursor_pointer()
@@ -1455,7 +1453,7 @@ impl Explorer {
             .when(matches!(stack, Some(Stacked::Member { .. })), |row| row.child(div().w(px(16.)).flex_none()))
             .group("file-row");
         if let Some(pose)=&morph {
-            row=row.child(shared_visual(entry,cut,pose,text,tint,self.motion.spatial.get(&side).cloned()));
+            row=row.child(shared_visual(entry,cut,pose,themed(text),themed(tint),self.motion.spatial.get(&side).cloned()));
         } else {
         row=row.child(div().size(px(16.)).flex_none().when(cut, |frame| frame.opacity(CUT_OPACITY)).child(match if is_dir { None } else { self.row_icon(&path, cx) } {
                 // The program's own icon, as in Explorer.
@@ -1498,7 +1496,7 @@ impl Explorer {
             row.child(self.rename_field(name_cell().h(px(row_height())).ml(px(-5.)).mr(px(5.)),20.,ui::BODY_TEXT))
         } else {
             let badge = |text: String| div().flex_none().px_1p5().rounded_sm().text_size(px(ui::CAPTION_TEXT))
-                .bg(rgb(crate::palette::mix(themed(ACCENT_SOFT), themed(BORDER), ink))).text_color(rgb(themed(TEXT_MUTED)))
+                .bg(gpui::rgb(crate::palette::mix(themed(ACCENT_SOFT), themed(BORDER), ink))).text_color(rgb(TEXT_MUTED))
                 .child(text);
             let mut label = div().min_w_0().truncate()
                 .on_prepaint(track_shared_label(self.motion.spatial.get(&side).filter(|_|folder==self.pane_path(side)).cloned(),path.clone()))
@@ -1563,17 +1561,17 @@ impl Explorer {
                 .when_some(entry.modified.filter(|_|date.hidden),|row,time| row.tooltip(hint(time)))
                 .child(div().id("modified").w(px(widths[1])).flex_none().ml(px(date.inset))
                     .flex().items_center().px_2().when(date.compact, |cell|cell.px_1())
-                    .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(metadata_text))
+                    .text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
                     .when_some(entry.modified.filter(|_|date.compact),|cell,time|cell.tooltip(hint(time)))
                     .child(text))
-                .child(div().w(px(widths[2])).flex_none().ml(px(date.kind_inset)).px_2().truncate().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(metadata_text))
+                .child(div().w(px(widths[2])).flex_none().ml(px(date.kind_inset)).px_2().truncate().text_size(px(ui::SECONDARY_TEXT)).text_color(rgb(TEXT_MUTED))
                     .child(kind_label(entry)))
                 .child(div().w(px(widths[3])).flex_none().ml(px(date.size_inset)).px_2().flex().justify_end().text_size(px(ui::SECONDARY_TEXT))
-                    .text_color(rgb(metadata_text))
+                    .text_color(rgb(TEXT_MUTED))
                     .child(div().min_w_0().truncate()
                         .child(if is_dir { self.folder_size_label(&entry.path) } else { format_size(entry.size) })));
         } else if is_dir {
-            row = row.child(small_icon("fm/chevron-right.svg", themed(TEXT_DIM)));
+            row = row.child(small_icon("fm/chevron-right.svg", TEXT_DIM));
         }
         }
         if is_dir {
@@ -2329,7 +2327,7 @@ impl Render for Explorer {
         // Background jobs remain visible below every modal and context menu.
         let transfer=self.transfer_panel_presentation(self.motion.surfaces.transfer.last());
         if let Some((state,phase))=self.motion.surfaces.transfer.sample(transfer,now,animate) {
-            if phase.active {window.request_animation_frame();}root=root.child(self.transfer_panel(&state,phase,cx));
+            if phase.active {window.request_animation_frame();}root=root.child(self.transfer_panel(&state,phase,window,cx));
         }
         if self.context_menu.is_none() && (self.palette.is_some() || self.settings.is_some() || self.dialog_content().is_some() || self.tour.is_some() || self.comparison.is_some() || self.about_open || self.bulk_rename.is_some() || !self.bulk_rename_errors.is_empty() || self.transfers.pending.is_some() || self.updates.dialog || self.version_editing.is_some()) {
             self.motion.surfaces.menu=Default::default();
@@ -2362,11 +2360,11 @@ impl Render for Explorer {
             root = root.child(self.quick_look_view(shell,content,loading,window_width,cx));
         }
         if let Some((state,phase))=self.motion.surfaces.comparison.sample(self.comparison.clone(),now,animate) {
-            if phase.active {window.request_animation_frame();}root=root.child(self.comparison_view(&state,phase,cx));
+            if phase.active {window.request_animation_frame();}root=root.child(self.comparison_view(&state,phase,window_width,cx));
         }
         if let Some((_,phase))=self.motion.surfaces.about.sample(self.about_open.then_some(()),now,animate) {
             if phase.active {window.request_animation_frame();}
-            root=root.child(self.about_panel(phase,cx));
+            root=root.child(self.about_panel(phase,window,cx));
         }
         let update=(self.updates.dialog && !matches!(self.updates.phase,crate::updates::Phase::Idle|crate::updates::Phase::Checking))
             .then(||crate::updates::UpdateDialogState{
@@ -2375,13 +2373,13 @@ impl Render for Explorer {
                 has_page:self.updates.has_offered_page(),
             });
         if let Some((state,phase))=self.motion.surfaces.update.sample(update,now,animate) {
-            if phase.active {window.request_animation_frame();}root=root.child(self.update_dialog(&state,phase,cx));
+            if phase.active {window.request_animation_frame();}root=root.child(self.update_dialog(&state,phase,window,cx));
         }
         if let Some((step,phase))=self.motion.surfaces.tour.sample(self.tour,now,animate) {
             if phase.active {window.request_animation_frame();}root=root.child(self.tour_view(step,phase,window,cx));
         }
         let live_interface=self.palette.is_some() || self.settings.is_some();
-        let replaced=self.about_open || self.tour.is_some() || self.comparison.is_some() || self.creating_folder || self.saving_workspace || self.project_to_delete.is_some() || self.confirm_recycle.is_some() || self.bulk_rename.is_some() || !self.bulk_rename_errors.is_empty() || self.transfers.pending.is_some() || self.updates.dialog;
+        let replaced=self.about_open || self.tour.is_some() || self.comparison.is_some() || self.creating_folder || self.saving_workspace || self.project_to_delete.is_some() || self.close_error.is_some() || self.version_editing.is_some() || self.confirm_recycle.is_some() || self.bulk_rename.is_some() || !self.bulk_rename_errors.is_empty() || self.transfers.pending.is_some() || self.updates.dialog;
         if live_interface || replaced {self.motion.surfaces.palette=None;self.motion.surfaces.settings=None;}
         if replaced && !live_interface {self.motion.surfaces.interface=Default::default();}
         if let Some(phase)=self.motion.surfaces.interface.sample(live_interface,now,animate) {
@@ -2391,7 +2389,7 @@ impl Render for Explorer {
             if let Some(overlay)=self.interface_overlay(palette,settings,phase,window,cx) {root=root.child(overlay);}
         } else {self.motion.surfaces.palette=None;self.motion.surfaces.settings=None;}
         if let Some((state,phase))=self.motion.surfaces.versions.sample(self.version_editing.clone(),now,animate) {
-            if phase.active {window.request_animation_frame();}root=root.child(self.version_rules_dialog(&state,phase,cx));
+            if phase.active {window.request_animation_frame();}root=root.child(self.version_rules_dialog(&state,phase,window,cx));
         }
         // manual_display may create a return effect while building this frame.
         // Schedule after that creation, including a no-op drag with no reflow.

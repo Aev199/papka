@@ -108,6 +108,7 @@ pub(crate) struct OpenCard {
     // Separate from periodic passport and inbox reads. Only the last
     // explicit link visit on this open card can change the pane.
     visit: Option<u64>,
+    open_id: u64,
 }
 
 pub(crate) struct ProjectCards {
@@ -117,6 +118,7 @@ pub(crate) struct ProjectCards {
     folder_input: Entity<InputState>,
     journal_input: Entity<InputState>,
     requests: u64,
+    next_open_id: u64,
     previews: crate::inbox_previews::InboxPreviews,
     inbox_reading: Option<(String, PathBuf, u64)>,
     /// Enter in the title or the path field acts like its button.
@@ -185,6 +187,7 @@ impl ProjectCards {
             folder_input,
             journal_input,
             requests: 0,
+            next_open_id: 0,
             previews: Default::default(),
             inbox_reading: None,
             _subscriptions: subscriptions,
@@ -252,9 +255,11 @@ impl Explorer {
         // The first opening keeps the project's tabs as its folders.
         let tabs: Vec<PathBuf> = self.project_tabs(group).into_iter().map(|(_, path)| path).collect();
         let started = card.start_folders(tabs.iter().map(PathBuf::as_path));
+        self.cards.next_open_id = self.cards.next_open_id.wrapping_add(1);
+        let open_id = self.cards.next_open_id;
         self.cards.open = Some(OpenCard { group, name, card, editing: None, doomed: None,
             doomed_block: None, passport: PassportState::Loading, changes: None, kinds: HashMap::new(), inbox: None, doomed_entry: None,
-            folder_request: None, request: self.cards.requests, inbox_request: 0, visit: None });
+            folder_request: None, request: self.cards.requests, inbox_request: 0, visit: None, open_id });
         self.cards.inbox_reading = None;
         if started { self.store_card(); }
         self.context_menu = None;
@@ -341,14 +346,14 @@ impl Explorer {
     /// passport and the changes a little less often. Nothing is redrawn
     /// unless something changed.
     fn watch_project_card(&mut self, cx: &mut Context<Self>) {
-        let Some(name) = self.cards.open.as_ref().map(|open| open.name.clone()) else { return };
+        let Some((name, open_id)) = self.cards.open.as_ref().map(|open| (open.name.clone(), open.open_id)) else { return };
         cx.spawn(async move |this, cx| {
             let mut ticks = 0u32;
             loop {
                 cx.background_executor().timer(INBOX_EVERY).await;
                 ticks = ticks.wrapping_add(1);
                 let alive = this.update(cx, |this, cx| {
-                    if !this.cards.open.as_ref().is_some_and(|open| open.name == name) { return false; }
+                    if !this.cards.open.as_ref().is_some_and(|open| open.name == name && open.open_id == open_id) { return false; }
                     this.read_project_inbox(cx);
                     // Not under the user's hands: a passport being edited stays as read.
                     let editing = this.cards.open.as_ref().is_some_and(|open| open.editing.is_some());
@@ -399,23 +404,32 @@ impl Explorer {
             return;
         }
         open.doomed_entry = None;
-        let mut plans = Vec::new();
-        for path in entry.image.iter().chain(std::iter::once(&entry.sidecar_path)) {
-            let action = if filemanager_core::path_utils::has_recycle_bin(path) {
-                filemanager_core::operations::Action::Recycle
-            } else {
-                filemanager_core::operations::Action::Delete
-            };
-            match filemanager_core::operations::Plan::prepare(action, path, None) {
-                Ok(plan) => plans.push((path.clone(), plan)),
-                Err(error) => {
-                    self.status = format!("Запись не удалена: {error}");
-                    cx.notify();
-                    return;
-                }
+        let paths: Vec<PathBuf> = entry.image.iter().chain(std::iter::once(&entry.sidecar_path)).cloned().collect();
+        self.status = "Подготовка удаления записи…".into();
+        let task = cx.background_spawn(async move {
+            let mut plans = Vec::with_capacity(paths.len());
+            for path in paths {
+                let action = if filemanager_core::path_utils::has_recycle_bin(&path) {
+                    filemanager_core::operations::Action::Recycle
+                } else {
+                    filemanager_core::operations::Action::Delete
+                };
+                let plan = filemanager_core::operations::Plan::prepare(action, &path, None)?;
+                plans.push((path, plan));
             }
-        }
-        self.run_recycle(plans, cx);
+            Ok::<_, std::io::Error>(plans)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(plans) => this.run_recycle(plans, cx),
+                Err(error) => {
+                    this.status = format!("Запись не удалена: {error}");
+                    cx.notify();
+                }
+            });
+        }).detach();
+        cx.notify();
     }
 
     /// Adds a folder to project `name`'s card, open or not. From the

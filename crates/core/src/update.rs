@@ -333,7 +333,14 @@ pub fn exe_version(path: &Path) -> Option<String> {
         let mut info: *mut core::ffi::c_void = std::ptr::null_mut();
         let mut length = 0u32;
         if VerQueryValueW(data.as_ptr().cast(), root.as_ptr(), &mut info, &mut length) == 0 || info.is_null() { return None; }
-        let info = &*(info as *const VS_FIXEDFILEINFO);
+        let start = data.as_ptr() as usize;
+        let end = start.checked_add(data.len())?;
+        let ptr = info as usize;
+        let needed = std::mem::size_of::<VS_FIXEDFILEINFO>();
+        if (length as usize) < needed || ptr < start || ptr.checked_add(needed)? > end {
+            return None;
+        }
+        let info = std::ptr::read_unaligned(info as *const VS_FIXEDFILEINFO);
         let (ms, ls) = (info.dwFileVersionMS, info.dwFileVersionLS);
         Some(format!("{}.{}.{}", ms >> 16, ms & 0xFFFF, ls >> 16))
     }

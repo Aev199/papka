@@ -219,11 +219,11 @@ fn replace_in_place(
     checkpoint: &dyn Fn(&str) -> io::Result<()>,
 ) -> io::Result<Receipt> {
     let name = target.file_name().ok_or_else(|| io::Error::other("Missing replacement name"))?;
-    let backup_name = format!(".papka-replacing-{}-{}", std::process::id(), name.to_string_lossy());
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let backup_name = format!(".papka-replacing-{}-{n}-{}", std::process::id(), name.to_string_lossy());
     // A valid leaf may already use the entire filesystem component limit.
     let backup = if backup_name.len() > 255 {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         target.with_file_name(format!(".papka-replacing-{}-{n}.tmp", std::process::id()))
     } else {
         target.with_file_name(backup_name)
@@ -526,7 +526,12 @@ mod tests {
             let plan = Plan::prepare_replace(action, &source, &target).unwrap();
             let guard = super::Guard::prepare(&source, &target).unwrap();
             let control = CopyControl::default();
+            let backup_path = std::cell::RefCell::new(None);
             let error = super::replace_in_place(&plan, &guard, &target, &control, &|phase| {
+                if let Some(json) = phase.strip_prefix(super::BACKUP_CHECKPOINT) {
+                    let record: super::BackupRecord = serde_json::from_str(json).unwrap();
+                    *backup_path.borrow_mut() = Some(record.path());
+                }
                 if phase == stage {
                     fs::write(&target, b"another writer")?;
                     control.cancel();
@@ -535,7 +540,7 @@ mod tests {
             }).unwrap_err();
             assert_eq!(fs::read(&target).unwrap(), b"another writer", "{action:?} at {stage}");
             assert_eq!(fs::read(&source).unwrap(), b"incoming");
-            let backup = tmp.path().join(format!(".papka-replacing-{}-target", std::process::id()));
+            let backup = backup_path.into_inner().expect("backup checkpoint");
             assert_eq!(fs::read(&backup).unwrap(), b"old");
             assert!(crate::path_utils::mentions(&error.to_string(), &backup));
             // An ordinary cancellation is hidden by the transfer panel.
@@ -548,19 +553,59 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("source");
         let target = tmp.path().join("target");
-        let backup = tmp.path().join(format!(".papka-replacing-{}-target", std::process::id()));
         fs::write(&source, b"incoming").unwrap();
         fs::write(&target, b"old").unwrap();
         let plan = Plan::prepare_replace(Action::Copy, &source, &target).unwrap();
         let guard = super::Guard::prepare(&source, &target).unwrap();
+        let backup_path = std::cell::RefCell::new(None);
         let result = super::replace_in_place(&plan, &guard, &target, &CopyControl::default(), &|phase| {
-            if phase == "replace_setting_old_aside" { fs::write(&backup, b"another writer")?; }
+            if let Some(json) = phase.strip_prefix(super::BACKUP_CHECKPOINT) {
+                let record: super::BackupRecord = serde_json::from_str(json).unwrap();
+                *backup_path.borrow_mut() = Some(record.path());
+            }
+            if phase == "replace_setting_old_aside" {
+                fs::write(backup_path.borrow().as_ref().unwrap(), b"another writer")?;
+            }
             Ok(())
         });
         assert!(result.is_err());
+        let backup = backup_path.into_inner().expect("backup checkpoint");
         assert_eq!(fs::read(&backup).unwrap(), b"another writer");
         assert_eq!(fs::read(&target).unwrap(), b"old");
         assert_eq!(fs::read(&source).unwrap(), b"incoming");
+    }
+
+    #[test]
+    fn repeated_in_place_replacement_ignores_orphaned_backup_from_earlier_attempt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("target");
+        fs::write(&source, b"incoming-1").unwrap();
+        fs::write(&target, b"old").unwrap();
+        let plan1 = Plan::prepare_replace(Action::Copy, &source, &target).unwrap();
+        let guard1 = super::Guard::prepare(&source, &target).unwrap();
+        let control = CopyControl::default();
+        let orphaned = std::cell::RefCell::new(None);
+        let err = super::replace_in_place(&plan1, &guard1, &target, &control, &|phase| {
+            if let Some(json) = phase.strip_prefix(super::BACKUP_CHECKPOINT) {
+                let record: super::BackupRecord = serde_json::from_str(json).unwrap();
+                *orphaned.borrow_mut() = Some(record.path());
+            }
+            if phase == "replace_incoming" {
+                fs::write(&target, b"late-writer")?;
+                control.cancel();
+            }
+            Ok(())
+        }).unwrap_err();
+        let orphaned = orphaned.into_inner().expect("backup checkpoint");
+        assert!(orphaned.exists(), "expected orphaned backup after error: {err}");
+
+        fs::write(&source, b"incoming-2").unwrap();
+        let plan2 = Plan::prepare_replace(Action::Copy, &source, &target).unwrap();
+        let guard2 = super::Guard::prepare(&source, &target).unwrap();
+        super::replace_in_place(&plan2, &guard2, &target, &CopyControl::default(), &|_| Ok(())).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"incoming-2");
+        assert_eq!(fs::read(&orphaned).unwrap(), b"old");
     }
 
     #[test]

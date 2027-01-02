@@ -15,6 +15,7 @@ const LEGACY_RETURN: &str = "__project_return__";
 pub struct WorkspaceStore {
     path: PathBuf,
     secondary: bool,
+    recovered_from: Option<PathBuf>,
 }
 
 /// "p-" and 16 hex digits, unlike any other project's: the name, the
@@ -37,145 +38,154 @@ impl WorkspaceStore {
         crate::path_utils::app_data_dir().join("workspaces.sqlite3")
     }
 
+    pub fn recovered_from(&self) -> Option<&Path> {
+        self.recovered_from.as_deref()
+    }
+
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let store = Self { path, secondary: false };
-        let conn = store.connection()?;
-        crate::sqlite_util::enable_wal(&conn).map_err(db_error)?;
-        conn.execute_batch("
-            CREATE TABLE IF NOT EXISTS workspaces (
-                name TEXT PRIMARY KEY,
-                active_tab INTEGER NOT NULL,
-                miller_mode INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS workspace_tabs (
-                workspace_name TEXT NOT NULL,
-                position INTEGER NOT NULL,
-                left_path TEXT NOT NULL,
-                right_path TEXT,
-                focus_right INTEGER NOT NULL,
-                pinned INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (workspace_name, position),
-                FOREIGN KEY (workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE
-            );
-        ").map_err(db_error)?;
-        // BEGIN IMMEDIATE serializes migration across simultaneous app starts.
-        conn.execute_batch("BEGIN IMMEDIATE;").map_err(db_error)?;
-        let has_pin = {
-            let mut stmt = conn.prepare("PRAGMA table_info(workspace_tabs)").map_err(db_error)?;
-            let cols = stmt.query_map([], |row| row.get::<_, String>(1)).map_err(db_error)?;
-            cols.collect::<Result<Vec<_>, _>>().map_err(db_error)?.iter().any(|name| name == "pinned")
-        };
-        if !has_pin { conn.execute_batch("ALTER TABLE workspace_tabs ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;").map_err(db_error)?; }
-        let has_group = {
-            let mut stmt = conn.prepare("PRAGMA table_info(workspace_tabs)").map_err(db_error)?;
-            let cols = stmt.query_map([], |row| row.get::<_, String>(1)).map_err(db_error)?;
-            cols.collect::<Result<Vec<_>, _>>().map_err(db_error)?.iter().any(|name| name == "group_id")
-        };
-        if !has_group {
-            // Rebuild the old global-position primary key for per-group positions.
-            conn.execute_batch("ALTER TABLE workspace_tabs RENAME TO workspace_tabs_legacy;
-                CREATE TABLE workspace_tabs (
-                    workspace_name TEXT NOT NULL, group_id INTEGER NOT NULL DEFAULT 0,
-                    position INTEGER NOT NULL, left_path TEXT NOT NULL, right_path TEXT,
-                    focus_right INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY(workspace_name,group_id,position),
-                    FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);
-                INSERT INTO workspace_tabs SELECT workspace_name,0,position,left_path,right_path,focus_right,pinned FROM workspace_tabs_legacy;
-                DROP TABLE workspace_tabs_legacy;").map_err(db_error)?;
-        }
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS workspace_groups (
-            workspace_name TEXT NOT NULL, group_id INTEGER NOT NULL, active_tab INTEGER NOT NULL,
-            PRIMARY KEY(workspace_name,group_id), FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);
-            CREATE TABLE IF NOT EXISTS workspace_layout (
-            workspace_name TEXT PRIMARY KEY, tree TEXT NOT NULL, active_group INTEGER NOT NULL,
-            FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);").map_err(db_error)?;
-        let has_view = {
-            let mut stmt = conn.prepare("PRAGMA table_info(workspace_groups)").map_err(db_error)?;
-            let cols = stmt.query_map([], |row| row.get::<_, String>(1)).map_err(db_error)?;
-            cols.collect::<Result<Vec<_>, _>>().map_err(db_error)?.iter().any(|name| name == "miller_mode")
-        };
-        // NULL for panes saved before each pane had its own view.
-        if !has_view { conn.execute_batch("ALTER TABLE workspace_groups ADD COLUMN miller_mode INTEGER;").map_err(db_error)?; }
-        let has_anchor = {
-            let mut stmt = conn.prepare("PRAGMA table_info(workspace_tabs)").map_err(db_error)?;
-            let cols = stmt.query_map([], |row| row.get::<_, String>(1)).map_err(db_error)?;
-            cols.collect::<Result<Vec<_>, _>>().map_err(db_error)?.iter().any(|name| name == "pin_path")
-        };
-        if !has_anchor { conn.execute_batch("ALTER TABLE workspace_tabs ADD COLUMN pin_path TEXT;
-            UPDATE workspace_tabs SET pin_path=left_path WHERE pinned=1;").map_err(db_error)?; }
-        // Earlier releases allowed this name. Move a legacy bookmark before
-        // reserving it for the session return point, in the same migration.
-        let has_sessions: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_session')",
-            [], |row| row.get(0)).map_err(db_error)?;
-        if !has_sessions {
-            let collision: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM workspaces WHERE name='__project_return__')",
-                [], |row| row.get(0)).map_err(db_error)?;
-            if collision {
-                let mut index=1;
-                let replacement=loop {
-                    let candidate=format!("Восстановленный проект {index}");
-                    let exists: bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM workspaces WHERE name=?1)",
-                        params![candidate], |row|row.get(0)).map_err(db_error)?;
-                    if !exists {break candidate;} index+=1;
-                };
-                conn.execute("INSERT INTO workspaces SELECT ?1,active_tab,miller_mode FROM workspaces WHERE name='__project_return__'",
-                    params![replacement]).map_err(db_error)?;
-                for table in ["workspace_tabs","workspace_groups","workspace_layout"] {
-                    conn.execute(&format!("UPDATE {table} SET workspace_name=?1 WHERE workspace_name='__project_return__'"),
-                        params![replacement]).map_err(db_error)?;
-                }
-                conn.execute("DELETE FROM workspaces WHERE name='__project_return__'", []).map_err(db_error)?;
+        let (_, recovered_from) = crate::sqlite_util::open_with_notice(&path, || {
+            let conn = Connection::open(&path)?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            crate::sqlite_util::set_synchronous(&conn, false)?;
+            conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            crate::sqlite_util::enable_wal(&conn)?;
+            conn.execute_batch("
+                CREATE TABLE IF NOT EXISTS workspaces (
+                    name TEXT PRIMARY KEY,
+                    active_tab INTEGER NOT NULL,
+                    miller_mode INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS workspace_tabs (
+                    workspace_name TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    left_path TEXT NOT NULL,
+                    right_path TEXT,
+                    focus_right INTEGER NOT NULL,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (workspace_name, position),
+                    FOREIGN KEY (workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE
+                );
+            ")?;
+            // BEGIN IMMEDIATE serializes migration across simultaneous app starts.
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            let has_pin = {
+                let mut stmt = conn.prepare("PRAGMA table_info(workspace_tabs)")?;
+                let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                cols.collect::<Result<Vec<_>, _>>()?.iter().any(|name| name == "pinned")
+            };
+            if !has_pin { conn.execute_batch("ALTER TABLE workspace_tabs ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;")?; }
+            let has_group = {
+                let mut stmt = conn.prepare("PRAGMA table_info(workspace_tabs)")?;
+                let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                cols.collect::<Result<Vec<_>, _>>()?.iter().any(|name| name == "group_id")
+            };
+            if !has_group {
+                // Rebuild the old global-position primary key for per-group positions.
+                conn.execute_batch("ALTER TABLE workspace_tabs RENAME TO workspace_tabs_legacy;
+                    CREATE TABLE workspace_tabs (
+                        workspace_name TEXT NOT NULL, group_id INTEGER NOT NULL DEFAULT 0,
+                        position INTEGER NOT NULL, left_path TEXT NOT NULL, right_path TEXT,
+                        focus_right INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(workspace_name,group_id,position),
+                        FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);
+                    INSERT INTO workspace_tabs SELECT workspace_name,0,position,left_path,right_path,focus_right,pinned FROM workspace_tabs_legacy;
+                    DROP TABLE workspace_tabs_legacy;")?;
             }
-        }
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS favorites (position INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE);
-            CREATE TABLE IF NOT EXISTS project_session (id INTEGER PRIMARY KEY CHECK(id=1),name TEXT);
-            CREATE TABLE IF NOT EXISTS app_flags (name TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS app_values (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS project_info (name TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, root TEXT);
-            CREATE TABLE IF NOT EXISTS pane_projects (
-                workspace_name TEXT NOT NULL, group_id INTEGER NOT NULL, project TEXT NOT NULL,
-                previous_active INTEGER NOT NULL, previous_miller INTEGER NOT NULL,
-                PRIMARY KEY(workspace_name,group_id),
-                FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);
-            CREATE TABLE IF NOT EXISTS pane_previous_tabs (
-                workspace_name TEXT NOT NULL, group_id INTEGER NOT NULL, position INTEGER NOT NULL,
-                path TEXT NOT NULL, pinned INTEGER NOT NULL, pin_path TEXT,
-                PRIMARY KEY(workspace_name,group_id,position),
-                FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);").map_err(db_error)?;
-        // Nullable columns distinguish legacy pane-wide modes from a saved
-        // explicit List/Columns/Thumbnails choice.
-        for table in ["workspace_tabs", "pane_previous_tabs"] {
-            let has_mode = {
-                let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})")).map_err(db_error)?;
-                let cols = stmt.query_map([], |r| r.get::<_, String>(1)).map_err(db_error)?;
-                cols.collect::<Result<Vec<_>, _>>().map_err(db_error)?.iter().any(|col| col == "view_mode")
+            conn.execute_batch("CREATE TABLE IF NOT EXISTS workspace_groups (
+                workspace_name TEXT NOT NULL, group_id INTEGER NOT NULL, active_tab INTEGER NOT NULL,
+                PRIMARY KEY(workspace_name,group_id), FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);
+                CREATE TABLE IF NOT EXISTS workspace_layout (
+                workspace_name TEXT PRIMARY KEY, tree TEXT NOT NULL, active_group INTEGER NOT NULL,
+                FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);")?;
+            let has_view = {
+                let mut stmt = conn.prepare("PRAGMA table_info(workspace_groups)")?;
+                let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                cols.collect::<Result<Vec<_>, _>>()?.iter().any(|name| name == "miller_mode")
             };
-            if !has_mode { conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN view_mode INTEGER;")).map_err(db_error)?; }
-            let has_widths = {
-                let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})")).map_err(db_error)?;
-                let cols = stmt.query_map([], |r| r.get::<_, String>(1)).map_err(db_error)?;
-                cols.collect::<Result<Vec<_>, _>>().map_err(db_error)?.iter().any(|col| col == "column_widths")
+            // NULL for panes saved before each pane had its own view.
+            if !has_view { conn.execute_batch("ALTER TABLE workspace_groups ADD COLUMN miller_mode INTEGER;")?; }
+            let has_anchor = {
+                let mut stmt = conn.prepare("PRAGMA table_info(workspace_tabs)")?;
+                let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                cols.collect::<Result<Vec<_>, _>>()?.iter().any(|name| name == "pin_path")
             };
-            if !has_widths { conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN column_widths TEXT;")).map_err(db_error)?; }
-        }
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS closed_windows (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            snapshot TEXT NOT NULL UNIQUE REFERENCES workspaces(name) ON DELETE CASCADE
-        );
-        CREATE TABLE IF NOT EXISTS restarting_windows (
-            snapshot TEXT PRIMARY KEY REFERENCES workspaces(name) ON DELETE CASCADE
-        );
-        CREATE TABLE IF NOT EXISTS interface_preferences (
-            id INTEGER PRIMARY KEY CHECK(id=1),light INTEGER NOT NULL,
-            show_hidden INTEGER NOT NULL,show_sidebar INTEGER NOT NULL,show_inspector INTEGER NOT NULL
-        ); COMMIT;").map_err(db_error)?;
-        Ok(store)
+            if !has_anchor { conn.execute_batch("ALTER TABLE workspace_tabs ADD COLUMN pin_path TEXT;
+                UPDATE workspace_tabs SET pin_path=left_path WHERE pinned=1;")?; }
+            // Earlier releases allowed this name. Move a legacy bookmark before
+            // reserving it for the session return point, in the same migration.
+            let has_sessions: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_session')",
+                [], |row| row.get(0))?;
+            if !has_sessions {
+                let collision: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workspaces WHERE name='__project_return__')",
+                    [], |row| row.get(0))?;
+                if collision {
+                    let mut index=1;
+                    let replacement=loop {
+                        let candidate=format!("Восстановленный проект {index}");
+                        let exists: bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM workspaces WHERE name=?1)",
+                            params![candidate], |row|row.get(0))?;
+                        if !exists {break candidate;} index+=1;
+                    };
+                    conn.execute("INSERT INTO workspaces SELECT ?1,active_tab,miller_mode FROM workspaces WHERE name='__project_return__'",
+                        params![replacement])?;
+                    for table in ["workspace_tabs","workspace_groups","workspace_layout"] {
+                        conn.execute(&format!("UPDATE {table} SET workspace_name=?1 WHERE workspace_name='__project_return__'"),
+                            params![replacement])?;
+                    }
+                    conn.execute("DELETE FROM workspaces WHERE name='__project_return__'", [])?;
+                }
+            }
+            conn.execute_batch("CREATE TABLE IF NOT EXISTS favorites (position INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE);
+                CREATE TABLE IF NOT EXISTS project_session (id INTEGER PRIMARY KEY CHECK(id=1),name TEXT);
+                CREATE TABLE IF NOT EXISTS app_flags (name TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS app_values (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS project_info (name TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, root TEXT);
+                CREATE TABLE IF NOT EXISTS pane_projects (
+                    workspace_name TEXT NOT NULL, group_id INTEGER NOT NULL, project TEXT NOT NULL,
+                    previous_active INTEGER NOT NULL, previous_miller INTEGER NOT NULL,
+                    PRIMARY KEY(workspace_name,group_id),
+                    FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);
+                CREATE TABLE IF NOT EXISTS pane_previous_tabs (
+                    workspace_name TEXT NOT NULL, group_id INTEGER NOT NULL, position INTEGER NOT NULL,
+                    path TEXT NOT NULL, pinned INTEGER NOT NULL, pin_path TEXT,
+                    PRIMARY KEY(workspace_name,group_id,position),
+                    FOREIGN KEY(workspace_name) REFERENCES workspaces(name) ON DELETE CASCADE);")?;
+            // Nullable columns distinguish legacy pane-wide modes from a saved
+            // explicit List/Columns/Thumbnails choice.
+            for table in ["workspace_tabs", "pane_previous_tabs"] {
+                let has_mode = {
+                    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                    let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                    cols.collect::<Result<Vec<_>, _>>()?.iter().any(|col| col == "view_mode")
+                };
+                if !has_mode { conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN view_mode INTEGER;"))?; }
+                let has_widths = {
+                    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                    let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                    cols.collect::<Result<Vec<_>, _>>()?.iter().any(|col| col == "column_widths")
+                };
+                if !has_widths { conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN column_widths TEXT;"))?; }
+            }
+            conn.execute_batch("CREATE TABLE IF NOT EXISTS closed_windows (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                snapshot TEXT NOT NULL UNIQUE REFERENCES workspaces(name) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS restarting_windows (
+                snapshot TEXT PRIMARY KEY REFERENCES workspaces(name) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS interface_preferences (
+                id INTEGER PRIMARY KEY CHECK(id=1),light INTEGER NOT NULL,
+                show_hidden INTEGER NOT NULL,show_sidebar INTEGER NOT NULL,show_inspector INTEGER NOT NULL
+            ); COMMIT;")?;
+            Ok(())
+        })?;
+        Ok(Self { path, secondary: false, recovered_from })
     }
 
     /// Startup fallback retains diagnostics for both database-open and row errors.

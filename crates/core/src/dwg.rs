@@ -65,8 +65,9 @@ fn with_file_header(dib: &[u8]) -> io::Result<Vec<u8>> {
     let header = u32::from_le_bytes(dib[0..4].try_into().unwrap());
     let bits = u16::from_le_bytes(dib[14..16].try_into().unwrap());
     let used = u32::from_le_bytes(dib[32..36].try_into().unwrap());
-    let colours = if bits <= 8 { if used > 0 { used } else { 1 << bits } } else { used };
-    let offset = 14 + header + colours * 4;
+    let colours = if bits <= 8 { if used > 0 { used } else { 1u32.checked_shl(bits as u32).ok_or_else(|| invalid("Повреждённая картинка DWG"))? } } else { used };
+    let palette_bytes = colours.checked_mul(4).ok_or_else(|| invalid("Повреждённая картинка DWG"))?;
+    let offset = 14u32.checked_add(header).and_then(|v| v.checked_add(palette_bytes)).ok_or_else(|| invalid("Повреждённая картинка DWG"))?;
     let mut bmp = Vec::with_capacity(dib.len() + 14);
     bmp.extend_from_slice(b"BM");
     bmp.extend_from_slice(&((dib.len() + 14) as u32).to_le_bytes());

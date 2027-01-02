@@ -1,7 +1,7 @@
 //! Network operations only on explicit user request. A cancelled system
 //! call may drain in the background; only the current visit can be changed.
 use std::{path::PathBuf, sync::{Arc,atomic::{AtomicBool,Ordering}}};
-use gpui::{AppContext,Context,Focusable,Window};
+use gpui::{Context,Focusable,Window};
 use filemanager_core::{browser::DirectoryTarget,network::Share};
 use crate::Explorer;
 
@@ -81,9 +81,9 @@ impl Explorer {
         let cancel=Arc::new(AtomicBool::new(false));
         self.network.scanning=Some(cancel.clone());
         let flag=cancel.clone();
-        let task=cx.background_spawn(async move {filemanager_core::network::discover(&flag)});
-        cx.spawn(async move |weak,cx| {
-            let result=task.await;
+        let task=cx.spawn(async move |weak,cx| {
+            let result=scan(true, move || Ok(filemanager_core::network::discover(&flag))).await;
+            let result=result.unwrap_or_default();
             let _=weak.update(cx, |this,cx| {
                 this.network.scanning=None;
                 if !cancel.load(Ordering::Acquire) {
@@ -97,7 +97,8 @@ impl Explorer {
                 } else {this.status="Поиск сети остановлен".into();}
                 cx.notify();
             });
-        }).detach();
+        });
+        task.detach();
         self.status="Поиск ресурсов Windows…".into();
         cx.notify();
     }
@@ -140,12 +141,11 @@ impl Explorer {
         let tab=self.browser.active_tab().id();
         let from=self.pane_path(group);
         self.status=format!("Esc — отменить подключение к {}",path.display());
-        let task=cx.background_spawn(async move {
-            if allow_file { DirectoryTarget::resolve_address(&path) }
-            else { DirectoryTarget::resolve(&path).map(|t| (t,None)) }
-        });
         cx.spawn(async move |weak,cx| {
-            let result=task.await;
+            let result=scan(true, move || {
+                if allow_file { DirectoryTarget::resolve_address(&path) }
+                else { DirectoryTarget::resolve(&path).map(|t| (t,None)) }
+            }).await;
             let _=weak.update(cx, |this,cx| {
                 if !this.network.finish_open(generation) { return; }
                 if this.active_side()!=group

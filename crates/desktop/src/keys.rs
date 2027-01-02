@@ -711,6 +711,7 @@ impl Explorer {
         // must not throw away what was typed.
         let query = if (self.filter_open || !self.filter.is_empty()) && !self.search_mode { format!("{}{text}", self.search.query) } else { text.to_owned() };
         self.search_mode = false;
+        if !self.filter_open { self.filter_open_serial = self.filter_open_serial.wrapping_add(1); }
         self.filter_open = true;
         self.search_input.update(cx, |input, cx| {
             input.set_placeholder("Фильтр · Shift+Enter — во вложенных", window, cx);
@@ -1289,6 +1290,7 @@ impl Explorer {
     /// (Typing in the list is the name filter of this folder.)
     pub(crate) fn key_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
         self.search_mode = true;
+        if !self.filter_open { self.filter_open_serial = self.filter_open_serial.wrapping_add(1); }
         self.filter_open = true;
         // The filter narrows the folder behind; a search does not.
         self.filter.clear();

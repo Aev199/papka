@@ -109,23 +109,81 @@ fn app_data_dir_in(base: &Path) -> PathBuf {
     dir
 }
 
-/// Deletes a file or folder for good, read-only ones too (as Explorer does
-/// after asking). Used only where there is no Recycle Bin.
-pub fn remove_permanently(path: &Path) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.is_dir() {
-        return std::fs::remove_dir_all(path);
-    }
+fn clear_readonly(path: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
+    let mut permissions = meta.permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(path, permissions)
+}
+
+fn remove_file_permanently(path: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && meta.permissions().readonly() => {
-            let mut permissions = meta.permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            permissions.set_readonly(false);
-            std::fs::set_permissions(path, permissions)?;
+            clear_readonly(path, meta)?;
             std::fs::remove_file(path)
         }
         other => other,
     }
+}
+
+fn remove_dir_permanently(dir: &Path, depth: usize) -> std::io::Result<()> {
+    const MAX_DEPTH: usize = 128;
+    if depth > MAX_DEPTH {
+        return Err(std::io::Error::other("Слишком глубокая вложенность папок"));
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() {
+        return std::fs::remove_dir(dir).or_else(|_| std::fs::remove_file(dir));
+    }
+    if meta.permissions().readonly() {
+        let _ = clear_readonly(dir, &meta);
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            clear_readonly(dir, &meta)?;
+            std::fs::read_dir(dir)?
+        }
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let child = entry.path();
+        let child_meta = std::fs::symlink_metadata(&child)?;
+        if child_meta.file_type().is_symlink() {
+            if let Err(error) = std::fs::remove_file(&child) {
+                if child_meta.is_dir() {
+                    std::fs::remove_dir(&child)?;
+                } else {
+                    return Err(error);
+                }
+            }
+        } else if child_meta.is_dir() {
+            remove_dir_permanently(&child, depth + 1)?;
+        } else {
+            remove_file_permanently(&child, &child_meta)?;
+        }
+    }
+    match std::fs::remove_dir(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && meta.permissions().readonly() => {
+            clear_readonly(dir, &meta)?;
+            std::fs::remove_dir(dir)
+        }
+        other => other,
+    }
+}
+
+/// Deletes a file or folder for good, read-only ones too (as Explorer does
+/// after asking). Used only where there is no Recycle Bin.
+pub fn remove_permanently(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path));
+    }
+    if meta.is_dir() {
+        return remove_dir_permanently(path, 0);
+    }
+    remove_file_permanently(path, &meta)
 }
 
 /// Whether two paths name the same place: `\\?\` prefixes aside, and
@@ -497,5 +555,23 @@ mod free_name_tests {
         std::fs::write(temp.path().join("a.txt"), b"").unwrap();
         std::fs::write(temp.path().join("a (2).txt"), b"").unwrap();
         assert_eq!(super::free_name(temp.path(), "a.txt"), "a (3).txt");
+    }
+
+    #[test]
+    fn remove_permanently_deletes_nested_readonly_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("tree");
+        let nested = root.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("locked.txt");
+        std::fs::write(&file, b"data").unwrap();
+        let mut file_perms = std::fs::metadata(&file).unwrap().permissions();
+        file_perms.set_readonly(true);
+        std::fs::set_permissions(&file, file_perms).unwrap();
+        let mut dir_perms = std::fs::metadata(&nested).unwrap().permissions();
+        dir_perms.set_readonly(true);
+        std::fs::set_permissions(&nested, dir_perms).unwrap();
+        super::remove_permanently(&root).unwrap();
+        assert!(!root.exists());
     }
 }

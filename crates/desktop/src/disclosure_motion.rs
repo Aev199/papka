@@ -27,10 +27,10 @@ pub(crate) fn chevron(id: ElementId, open: bool, content: Svg) -> impl IntoEleme
     Chevron { id, open, content }
 }
 
-/// Gentle opacity entrance when a keyed surface mounts (Quick Filter, Settings tabs).
+/// Gentle opacity entrance when a keyed surface mounts or its `generation` advances.
 /// Keeps layout geometry unchanged and stops requesting frames once settled.
-pub(crate) fn fade_in(id: ElementId, content: AnyElement) -> impl IntoElement {
-    FadeIn { id, content }
+pub(crate) fn fade_in(id: ElementId, generation: u64, content: AnyElement) -> impl IntoElement {
+    FadeIn { id, generation, content }
 }
 
 #[derive(IntoElement)]
@@ -51,14 +51,23 @@ struct Chevron {
 #[derive(IntoElement)]
 struct FadeIn {
     id: ElementId,
+    generation: u64,
     content: AnyElement,
 }
 
 struct FadeState {
+    generation: u64,
     started: Instant,
 }
 
 impl FadeState {
+    fn sync(&mut self, generation: u64, now: Instant) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.started = now;
+        }
+    }
+
     fn sample(&self, now: Instant, animate: bool) -> (f32, bool) {
         if !animate {
             return (1., false);
@@ -154,8 +163,13 @@ impl RenderOnce for Chevron {
 
 impl RenderOnce for FadeIn {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_keyed_state(self.id, cx, |_, _| FadeState { started: Instant::now() });
-        let (alpha, active) = state.read(cx).sample(Instant::now(), crate::theme::animations());
+        let generation = self.generation;
+        let now = Instant::now();
+        let state = window.use_keyed_state(self.id, cx, |_, _| FadeState { generation, started: now });
+        let (alpha, active) = state.update(cx, |fade, _| {
+            fade.sync(generation, now);
+            fade.sample(now, crate::theme::animations())
+        });
         if active {
             window.request_animation_frame();
         }
@@ -214,14 +228,18 @@ mod tests {
     }
 
     #[test]
-    fn fade_in_starts_soft_settles_and_skips_when_disabled() {
+    fn fade_in_replays_when_generation_advances_and_skips_when_disabled() {
         let start = Instant::now();
-        let fade = FadeState { started: start };
+        let mut fade = FadeState { generation: 1, started: start };
         let (initial, active) = fade.sample(start, true);
         assert!((initial - 0.55).abs() < 0.001 && active);
-        let (mid, active) = fade.sample(start + Duration::from_millis(crate::motion::TRANSIENT_MS / 2), true);
-        assert!(active && mid > initial && mid < 1.);
-        assert_eq!(fade.sample(start + Duration::from_millis(crate::motion::TRANSIENT_MS), true), (1., false));
-        assert_eq!(fade.sample(start, false), (1., false));
+        let settled = start + Duration::from_millis(crate::motion::TRANSIENT_MS);
+        assert_eq!(fade.sample(settled, true), (1., false));
+        fade.sync(2, settled);
+        let (replayed, active) = fade.sample(settled, true);
+        assert!((replayed - 0.55).abs() < 0.001 && active);
+        let (mid, active) = fade.sample(settled + Duration::from_millis(crate::motion::TRANSIENT_MS / 2), true);
+        assert!(active && mid > replayed && mid < 1.);
+        assert_eq!(fade.sample(settled, false), (1., false));
     }
 }

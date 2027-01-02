@@ -44,8 +44,10 @@ pub(super) fn one_archive(paths: &[PathBuf]) -> Option<(PathBuf, Vec<String>)> {
 }
 
 fn temp_folder() -> std::io::Result<PathBuf> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_millis());
-    let folder = std::env::temp_dir().join(format!("{TEMP_PREFIX}{}-{stamp}", std::process::id()));
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let folder = std::env::temp_dir().join(format!("{TEMP_PREFIX}{}-{stamp}-{seq}", std::process::id()));
     std::fs::create_dir_all(&folder)?;
     Ok(folder)
 }
@@ -284,16 +286,26 @@ impl Explorer {
             cx.notify();
             return;
         };
+        self.archive_clipboard_gen = self.archive_clipboard_gen.wrapping_add(1);
+        let generation = self.archive_clipboard_gen;
+        let sequence = filemanager_core::clipboard::sequence();
         self.status = "Извлечение для буфера обмена…".into();
         let task = cx.background_spawn(async move {
             let folder = temp_folder()?;
-            archive::extract(&archive_path, &items, &folder)
+            let files = archive::extract(&archive_path, &items, &folder)?;
+            if filemanager_core::clipboard::sequence() != sequence {
+                return Ok::<_, std::io::Error>(None);
+            }
+            filemanager_core::clipboard::write_files(&files, false)?;
+            Ok(Some(files.len()))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.status = match result.and_then(|files| filemanager_core::clipboard::write_files(&files, false).map(|_| files.len())) {
-                    Ok(count) => format!("Скопировано из архива: {count} — вставьте в папку (Ctrl+V)"),
+                if this.archive_clipboard_gen != generation { return; }
+                this.status = match result {
+                    Ok(Some(count)) => format!("Скопировано из архива: {count} — вставьте в папку (Ctrl+V)"),
+                    Ok(None) => "Буфер обмена изменился во время извлечения — копирование из архива пропущено".into(),
                     Err(error) => format!("Не удалось скопировать из архива: {error}"),
                 };
                 cx.notify();

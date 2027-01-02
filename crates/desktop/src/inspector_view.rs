@@ -25,8 +25,9 @@ impl Explorer {
         // Keep the metadata aligned and reserve the clear target even before
         // a label is chosen. Do not shrink any of the hit targets.
         let rail = Label::ALL.len() as f32 * (LABEL_TARGET + 4.) + LABEL_TARGET;
-        let field = (width - 2. * 12. - 8. - rail).clamp(0., ui::INSPECTOR_LABEL_WIDTH);
-        let caption = |name: &'static str| div().w(px(field)).flex_none().text_color(rgb(TEXT_MUTED)).child(name);
+        let card_chrome = 22.;
+        let field = (width - 2. * 12. - card_chrome - 8. - rail).clamp(0., ui::INSPECTOR_LABEL_WIDTH);
+        let caption = |name: &'static str| div().w(px(field)).flex_none().min_w_0().truncate().text_color(rgb(TEXT_MUTED)).child(name);
         let property = |name: &'static str, value: String| div().flex().gap_2().text_size(px(ui::SECONDARY_TEXT))
             .child(caption(name))
             .child(div().flex_1().min_w_0().text_color(rgb(TEXT)).child(value));

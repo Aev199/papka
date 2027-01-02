@@ -170,13 +170,17 @@ mod palette_cursor_tests {
 impl Explorer {
     pub(crate) fn interface_modal(&self) -> bool {
         self.palette.is_some() || self.settings.is_some() || self.close_error.is_some() || self.confirm_recycle.is_some() || self.transfers.pending.is_some() || self.creating_folder || self.saving_workspace || self.project_to_delete.is_some() || self.tour.is_some() || self.comparison.is_some()
-            || self.about_open || self.updates.dialog || self.bulk_rename.is_some() || !self.bulk_rename_errors.is_empty()
+            || self.about_open || self.updates.dialog || self.bulk_rename.is_some() || !self.bulk_rename_errors.is_empty() || self.version_editing.is_some()
     }
     fn can_open_interface(&self) -> bool {
         self.renaming.is_none()
             && !self.creating_folder
             && !self.saving_workspace
             && self.project_to_delete.is_none()
+            && self.close_error.is_none()
+            && self.tour.is_none()
+            && self.comparison.is_none()
+            && self.version_editing.is_none()
             && self.confirm_recycle.is_none()
             && self.transfers.pending.is_none()
             && !self.updates.dialog
@@ -422,6 +426,8 @@ impl Explorer {
             values.update(cx, |input, cx| input.set_value(group.extensions.join(", "), window, cx));
             (name, values)
         }).collect();
+        self.settings_open_serial = self.settings_open_serial.wrapping_add(1);
+        self.settings_page_serial = self.settings_page_serial.wrapping_add(1);
         self.settings = Some(Settings {
             help_only: false,
             filters,
@@ -479,6 +485,7 @@ impl Explorer {
     pub(crate) fn change_settings_page(&mut self, delta: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(settings) = self.settings.as_mut().filter(|s| !s.saving && !s.help_only) {
             settings.page = (settings.page + delta) % 3;
+            self.settings_page_serial = self.settings_page_serial.wrapping_add(1);
             window.focus(&settings.focus, cx);
             cx.notify();
         }
@@ -710,7 +717,7 @@ impl Explorer {
                     .when(index != settings.selected, |row| row.hover(|row| row.bg(rgb(HOVER))))
                     .child(div().flex_1().min_w_0().truncate().child(SETTING_FLAGS[index]))
                     .when(index==3,|row|row.child(kbd("Ctrl+H")))
-                    .child(crate::button_motion::toggle_switch(("setting-switch", index).into(), on))
+                    .child(crate::button_motion::toggle_switch(("setting-switch", index).into(), self.settings_open_serial, on))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(s) = this.settings.as_mut().filter(|s| !s.saving && !s.help_only) {
                             s.selected = index;
@@ -868,7 +875,10 @@ impl Explorer {
                     .child(title)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(s) = this.settings.as_mut().filter(|s| !s.saving && !s.help_only) {
-                            s.page = page;
+                            if s.page != page {
+                                s.page = page;
+                                this.settings_page_serial = this.settings_page_serial.wrapping_add(1);
+                            }
                             window.focus(&s.focus, cx);
                             cx.notify();
                         }
@@ -885,6 +895,7 @@ impl Explorer {
                         .overflow_y_scroll().track_scroll(scroll).lock_scroll_axis()
                         .pr(px(12.)).child(crate::disclosure_motion::fade_in(
                             ("settings-page-fade", settings.page).into(),
+                            self.settings_page_serial,
                             body.flex_none().into_any_element(),
                         )))
                     .vertical_scrollbar(scroll))

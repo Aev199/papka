@@ -278,8 +278,13 @@ impl Explorer {
         }
         #[cfg(windows)]
         {
+            if self.shell_menu_open {
+                self.status = "Системное меню Проводника уже открыто".into();
+                return;
+            }
             let Some(hwnd) = window_hwnd(window) else { return };
             if paths.is_empty() { return; }
+            self.shell_menu_open = true;
             // The menu runs its own message loop: start it from the executor.
             cx.spawn(async move |this, cx| {
                 let result = match &background {
@@ -287,6 +292,7 @@ impl Explorer {
                     None => filemanager_core::shell_menu::show(hwnd, &paths, extended),
                 };
                 let _ = this.update(cx, |this, cx| {
+                    this.shell_menu_open = false;
                     match result {
                         Ok(true) => for path in &paths { this.refresh_parent_of(path, cx); },
                         Ok(false) => {}

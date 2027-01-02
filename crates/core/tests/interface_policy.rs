@@ -120,11 +120,20 @@ fn malformed_database_startup_keeps_a_visible_diagnostic() {
     let path = dir.path().join("not-sqlite");
     std::fs::write(&path, b"damaged database").unwrap();
     let (store, prefs, error) = WorkspaceStore::open_with_preferences(&path);
+    let store = store.expect("quarantined corrupt db should reopen");
+    assert_eq!(prefs, Preferences::default());
+    assert!(error.is_none());
+    let saved = store.recovered_from().expect("quarantined corrupt db");
+    assert_eq!(std::fs::read(saved).unwrap(), b"damaged database");
+    let bad_dir = dir.path().join("as-dir");
+    std::fs::create_dir(&bad_dir).unwrap();
+    let (store, prefs, error) = WorkspaceStore::open_with_preferences(&bad_dir);
     assert!(store.is_none());
     assert_eq!(prefs, Preferences::default());
     assert!(error.is_some());
     let (store, _, error) = WorkspaceStore::open_with_preferences(dir.path().join("good.sqlite3"));
     assert!(store.is_some());
+    assert!(store.unwrap().recovered_from().is_none());
     assert!(error.is_none());
 }
 

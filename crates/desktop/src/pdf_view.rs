@@ -15,6 +15,9 @@ pub(crate) struct PdfView {
 }
 
 fn fitted(frame: Bounds<Pixels>, zoom: f32, pan: Point<f32>, aspect: f32) -> Bounds<Pixels> {
+    if !aspect.is_finite() || aspect <= 0. {
+        return Bounds::default();
+    }
     let available = frame.size.map(|p| p * zoom);
     let w = available.width.min(available.height * aspect);
     let h = w / aspect;

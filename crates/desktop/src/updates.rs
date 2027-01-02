@@ -88,7 +88,9 @@ pub(crate) struct Updates {
     /// Result line for a check asked for by hand.
     pub(crate) note: Option<String>,
     /// Looking in Downloads for the file the browser is fetching.
-    watching: bool,
+    watch_generation: u64,
+    /// Identifies the active download/install task so stale completions cannot overwrite rollback.
+    download_generation: u64,
     /// Files in Downloads refused as they are now: not compared again.
     refused: Arc<Mutex<std::collections::HashSet<update::FileStamp>>>,
 }
@@ -317,13 +319,15 @@ impl Explorer {
         self.updates.dialog_focus = None;
         self.updates.phase = Phase::Idle;
         self.status = "Скачайте Papka.exe в браузере — Папка заметит его в «Загрузках» и предложит установить".into();
-        if std::mem::replace(&mut self.updates.watching, true) { cx.notify(); return; }
+        self.updates.watch_generation = self.updates.watch_generation.wrapping_add(1);
+        let watch_gen = self.updates.watch_generation;
         cx.spawn(async move |this, cx| {
             let started = std::time::Instant::now();
             while started.elapsed() < WATCH {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
                 let Ok(refused_files) = this.update(cx, |this, _| {
-                    (this.updates.channel == channel).then(|| this.updates.refused.clone())
+                    (this.updates.watch_generation == watch_gen && this.updates.channel == channel)
+                        .then(|| this.updates.refused.clone())
                 }) else { break; };
                 if refused_files.is_none() { break; }
                 let found = cx.background_spawn(async move {
@@ -339,7 +343,7 @@ impl Explorer {
                     found.offer
                 }).await;
                 let stop = this.update(cx, |this, cx| {
-                    if this.updates.channel != channel { return true; }
+                    if this.updates.watch_generation != watch_gen || this.updates.channel != channel { return true; }
                     let found = match found {
                         None => return false,
                         Some(Err(error)) => {
@@ -360,7 +364,6 @@ impl Explorer {
                 }).unwrap_or(true);
                 if stop { break; }
             }
-            let _ = this.update(cx, |this, _| this.updates.watching = false);
         }).detach();
         cx.notify();
     }
@@ -390,6 +393,8 @@ impl Explorer {
             cx.notify();
             return;
         }
+        self.updates.download_generation = self.updates.download_generation.wrapping_add(1);
+        let download_gen = self.updates.download_generation;
         self.updates.phase = Phase::Downloading { update: found.clone(), done: 0, total: None };
         let progress = Arc::new(Mutex::new((0u64, None::<u64>)));
         let shown = progress.clone();
@@ -406,6 +411,7 @@ impl Explorer {
             cx.background_executor().timer(Duration::from_millis(200)).await;
             let (done, total) = shown.lock().map_or((0, None), |progress| *progress);
             let running = this.update(cx, |this, cx| {
+                if this.updates.download_generation != download_gen { return false; }
                 if let Phase::Downloading { done: shown_done, total: shown_total, .. } = &mut this.updates.phase {
                     *shown_done = done;
                     *shown_total = total;
@@ -418,6 +424,10 @@ impl Explorer {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
+                if this.updates.download_generation != download_gen
+                    || !matches!(this.updates.phase, Phase::Downloading { .. }) {
+                    return;
+                }
                 this.updates.phase = match result {
                     Ok(()) => {
                         this.status = format!("Версия {} установлена и запустится при следующем старте", found.version);
@@ -465,8 +475,14 @@ impl Explorer {
 
     pub(crate) fn rollback_update(&mut self, cx: &mut Context<Self>) {
         if filemanager_core::path_utils::TEST_PROFILE { return; }
+        if matches!(self.updates.phase, Phase::Downloading { .. } | Phase::Checking) {
+            self.updates.note = Some("Дождитесь завершения текущей проверки или загрузки обновления".into());
+            cx.notify();
+            return;
+        }
         match current_exe().and_then(|exe| update::rollback(&exe)) {
             Ok(()) => {
+                self.updates.download_generation = self.updates.download_generation.wrapping_add(1);
                 self.updates.phase = Phase::RolledBack;
                 self.updates.dialog = true;
                 self.updates.dialog_focus = None;
@@ -515,15 +531,22 @@ impl Explorer {
             .into_any_element())
     }
 
-    pub(crate) fn update_dialog(&self, state: &UpdateDialogState, popup: crate::popup_motion::Phase, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn update_dialog(&self, state: &UpdateDialogState, popup: crate::popup_motion::Phase, window: &gpui::Window, cx: &mut Context<Self>) -> AnyElement {
         use crate::view::{text_button, ButtonKind};
+        let (card_width, card_height) = crate::ui_tokens::dialog_geometry(
+            window.viewport_size().width / px(1.),
+            window.viewport_size().height / px(1.),
+            460.,
+            520.,
+        );
         let button = |id: &'static str, label: &'static str, action: UpdateAction| {
             let primary = action.is_primary();
             text_button(id, label, if primary { ButtonKind::Primary } else { ButtonKind::Ghost })
                 .when(state.focus == Some(action), |button| button.border_2().border_color(focus_ring(primary)))
         };
         let close = |this: &mut Explorer, cx: &mut Context<Explorer>| { this.close_update_dialog(cx); };
-        let mut card = div().id("update-card").w(px(460.)).max_w_full().p_4().flex().flex_col().gap_3().rounded(px(crate::ui_tokens::OVERLAY_RADIUS))
+        let mut card = div().id("update-card").w(px(card_width)).max_h(px(card_height)).min_h_0().overflow_y_scroll()
+            .p_4().flex().flex_col().gap_3().rounded(px(crate::ui_tokens::OVERLAY_RADIUS))
             .bg(rgb(RAISED)).border_1().border_color(rgb(BORDER_STRONG)).shadow(crate::theme::overlay_shadow(true))
             .text_size(px(crate::ui_tokens::BODY_TEXT)).text_color(rgb(TEXT))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
@@ -535,7 +558,7 @@ impl Explorer {
             for note in found.notes.iter().take(40) { list = list.child(format!("•  {note}")); }
             list
         };
-        let footer = || div().pt_2p5().border_t_1().border_color(rgb(BORDER)).flex().gap_2().justify_end();
+        let footer = || div().pt_2p5().border_t_1().border_color(rgb(BORDER)).flex().flex_wrap().gap_2().justify_end();
         let current = format!("Сейчас установлена {VERSION}");
         match &state.phase {
             Phase::Available(found) => {
@@ -602,7 +625,8 @@ impl Explorer {
             }
             Phase::Idle | Phase::Checking => return div().into_any_element(),
         }
-        let backdrop = crate::popup_motion::backdrop("update-backdrop").flex().items_start().justify_center().pt(px(80.))
+        let backdrop = crate::popup_motion::backdrop("update-backdrop").flex().items_center().justify_center()
+            .p(px(crate::ui_tokens::POPUP_MARGIN))
             .bg(crate::theme::modal_backdrop())
             .opacity(popup.alpha)
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {

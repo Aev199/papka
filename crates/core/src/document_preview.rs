@@ -39,12 +39,14 @@ struct Session {
 impl Drop for Session {
     fn drop(&mut self) {
         unsafe {
+            if !self.hwnd.0.is_null() {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            }
             let _ = self.handler.Unload();
             if let Some(site) = &self.site {
                 let _ = site.SetSite(None);
             }
             if !self.hwnd.0.is_null() {
-                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.hwnd);
             }
         }

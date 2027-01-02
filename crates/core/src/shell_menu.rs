@@ -80,6 +80,20 @@ impl Drop for Pidls {
 /// The context menu object of `paths` (all in one folder). The item lists
 /// are returned with it and must outlive its use.
 fn menu_of(owner: HWND, paths: &[PathBuf]) -> io::Result<(IContextMenu, Pidls)> {
+    let Some(first) = paths.first() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Список выбранных элементов пуст"));
+    };
+    let parent = first.parent();
+    if paths.iter().skip(1).any(|path| match (parent, path.parent()) {
+        (Some(a), Some(b)) => !crate::path_utils::same_path(a, b),
+        (None, None) => false,
+        _ => true,
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Все выбранные элементы должны находиться в одной папке",
+        ));
+    }
     let error = |e: windows::core::Error| io::Error::other(e.message());
     let mut absolute = Pidls(Vec::new());
     for path in paths {
@@ -552,11 +566,23 @@ fn run(owner: HWND, menu: IContextMenu, extended: bool, directory: Option<&std::
     let error = |e: windows::core::Error| io::Error::other(e.message());
     let directory = directory.map(crate::path_utils::normalize_extended_path);
 
-    let popup = unsafe { CreatePopupMenu() }.map_err(error)?;
+    struct MenuGuard(HMENU);
+    impl Drop for MenuGuard {
+        fn drop(&mut self) { unsafe { let _ = DestroyMenu(self.0); } }
+    }
+    struct WindowGuard(HWND);
+    impl Drop for WindowGuard {
+        fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.0); } }
+    }
+    struct ActiveGuard;
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) { ACTIVE.with(|active| *active.borrow_mut() = None); }
+    }
+
+    let popup = MenuGuard(unsafe { CreatePopupMenu() }.map_err(error)?);
     let flags = CMF_NORMAL | CMF_EXPLORE | if extended { CMF_EXTENDEDVERBS } else { 0 };
-    let filled = unsafe { menu.QueryContextMenu(popup, 0, FIRST_COMMAND, LAST_COMMAND, flags) };
+    let filled = unsafe { menu.QueryContextMenu(popup.0, 0, FIRST_COMMAND, LAST_COMMAND, flags) };
     if filled.is_err() {
-        unsafe { let _ = DestroyMenu(popup); }
         return Err(io::Error::other(windows::core::Error::from_hresult(filled).message()));
     }
 
@@ -566,16 +592,17 @@ fn run(owner: HWND, menu: IContextMenu, extended: bool, directory: Option<&std::
     let class = w!("PapkaShellMenu");
     let window_class = WNDCLASSW { lpfnWndProc: Some(helper_proc), hInstance: instance.into(), lpszClassName: class, ..Default::default() };
     unsafe { RegisterClassW(&window_class) };
-    let helper = unsafe {
+    let helper = WindowGuard(unsafe {
         CreateWindowExW(WINDOW_EX_STYLE(0), class, w!(""), WS_POPUP, 0, 0, 0, 0, Some(owner), None, Some(instance.into()), None)
-    }.map_err(error)?;
+    }.map_err(error)?);
 
     let mut point = POINT::default();
     unsafe { GetCursorPos(&mut point) }.map_err(error)?;
     ACTIVE.with(|active| *active.borrow_mut() = Some(menu.clone()));
+    let _active = ActiveGuard;
     let chosen = unsafe {
-        let _ = SetForegroundWindow(helper);
-        TrackPopupMenuEx(popup, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, point.x, point.y, helper, None).0 as u32
+        let _ = SetForegroundWindow(helper.0);
+        TrackPopupMenuEx(popup.0, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, point.x, point.y, helper.0, None).0 as u32
     };
     let result = if chosen >= FIRST_COMMAND {
         let offset = (chosen - FIRST_COMMAND) as usize;
@@ -589,12 +616,10 @@ fn run(owner: HWND, menu: IContextMenu, extended: bool, directory: Option<&std::
     } else {
         Ok(false)
     };
-    ACTIVE.with(|active| *active.borrow_mut() = None);
-    unsafe {
-        let _ = DestroyMenu(popup);
-        let _ = DestroyWindow(helper);
-        let _ = SetForegroundWindow(owner);
-    }
+    drop(_active);
+    drop(popup);
+    drop(helper);
+    unsafe { let _ = SetForegroundWindow(owner); }
     result
 }
 

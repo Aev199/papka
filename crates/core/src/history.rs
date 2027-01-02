@@ -234,7 +234,7 @@ impl Journal {
         }
         let recording = crate::guard::lock(&self.recording);
         if !*recording || pending.is_empty() || stop.load(Ordering::Acquire) { return Ok(0); }
-        let tx = connection.transaction().map_err(sqlite_error)?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(sqlite_error)?;
         let mut count = 0;
         let mut committed = Vec::new();
         for (path,metadata,previous,(sequence,last),gate) in pending {

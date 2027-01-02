@@ -243,9 +243,10 @@ fn publish_poll(shared: &State, worker: &State, root: &PathBuf) -> bool {
 
 fn run(state: Arc<State>) {
     let (sender, receiver) = mpsc::sync_channel(MAX_BATCH);
-    let callback_state = state.clone();
-    let mut watcher =
-        match notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+    let make_watcher = || {
+        let sender = sender.clone();
+        let callback_state = state.clone();
+        notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             if matches!(&event, Ok(event) if matches!(event.kind, EventKind::Access(_))) {
                 return;
             }
@@ -254,13 +255,15 @@ fn run(state: Arc<State>) {
             if sender.try_send(event).is_err() {
                 callback_state.overflow.store(true, Ordering::Release);
             }
-        }) {
-            Ok(watcher) => watcher,
-            Err(error) => {
-                report_error(&state, format!("Filesystem watcher unavailable: {error}"));
-                return;
-            }
-        };
+        })
+    };
+    let mut watcher = match make_watcher() {
+        Ok(watcher) => watcher,
+        Err(error) => {
+            report_error(&state, format!("Filesystem watcher unavailable: {error}"));
+            return;
+        }
+    };
     let mut watched = HashSet::new();
     // Network folders: read periodically, never subscribed to (see
     // `path_utils::is_network_path`).
@@ -274,21 +277,48 @@ fn run(state: Arc<State>) {
         let desired = crate::guard::lock(&state.configuration).clone();
         if desired.generation != config.generation {
             let roots: HashSet<_> = desired.directories.iter().cloned().collect();
+            let mut recreate = false;
             for old in watched.difference(&roots) {
                 if let Err(error) = watcher.unwatch(old) {
+                    let missing = matches!(
+                        &error.kind,
+                        notify::ErrorKind::WatchNotFound
+                            | notify::ErrorKind::PathNotFound
+                    ) || matches!(
+                        &error.kind,
+                        notify::ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::NotFound
+                    );
+                    if missing {
+                        continue;
+                    }
                     report_error(
                         &state,
                         format!(
-                            "Cannot stop watching {}; auto-refresh stopped: {error}",
+                            "Cannot stop watching {}; recreating watcher: {error}",
                             old.display()
                         ),
                     );
-                    // Dropping the backend is the only reliable way to bound
-                    // subscriptions when an OS unwatch request fails.
-                    return;
+                    recreate = true;
+                    break;
                 }
             }
-            watched.retain(|path| roots.contains(path));
+            if recreate {
+                match make_watcher() {
+                    Ok(fresh) => {
+                        watcher = fresh;
+                        watched.clear();
+                    }
+                    Err(error) => {
+                        report_error(
+                            &state,
+                            format!("Filesystem watcher unavailable after error: {error}"),
+                        );
+                        return;
+                    }
+                }
+            } else {
+                watched.retain(|path| roots.contains(path));
+            }
             shares.clear();
             crate::guard::lock(&state.unwatched).retain(|path| roots.contains(path));
             {
@@ -863,5 +893,23 @@ mod tests {
         let change = until(&watch, |change| change.paths.contains(&path));
         assert!(change.history_revision > 0);
         assert_eq!(journal.events(&path, 8).unwrap()[0].kind, "modified");
+    }
+
+    #[test]
+    fn deleted_folder_does_not_stop_watching_other_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let doomed = temp.path().join("doomed");
+        let alive = temp.path().join("alive");
+        fs::create_dir(&doomed).unwrap();
+        fs::create_dir(&alive).unwrap();
+        let watch = DirectoryWatch::start(vec![doomed.clone()], None).unwrap();
+        until(&watch, |change| change.ready.contains(&doomed));
+        fs::remove_dir_all(&doomed).unwrap();
+        watch.configure(vec![alive.clone()], None);
+        until(&watch, |change| change.ready.contains(&alive));
+        let marker = alive.join("still-watching.txt");
+        fs::write(&marker, b"ok").unwrap();
+        let change = until(&watch, |change| change.paths.contains(&marker));
+        assert!(change.paths.contains(&marker));
     }
 }

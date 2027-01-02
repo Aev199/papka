@@ -49,16 +49,20 @@ impl OutputDev for Collector {
     ) -> Result<(), OutputError> {
         let [l, b, r, t] = self.crop.unwrap_or([m.llx, m.lly, m.urx, m.ury]);
         let (l, b, r, t) = (l.max(m.llx), b.max(m.lly), r.min(m.urx), t.min(m.ury));
-        if r <= l || t <= b {
+        if !l.is_finite() || !b.is_finite() || !r.is_finite() || !t.is_finite() || r <= l || t <= b {
             return Err(io::Error::other("Invalid page bounds").into());
         }
         self.crop = Some([l, b, r, t]);
         let ratio = ((r - l) / (t - b)) as f32;
-        self.page.aspect = if self.rotation % 180 == 0 {
+        let aspect = if self.rotation % 180 == 0 {
             ratio
         } else {
             1. / ratio
         };
+        if !aspect.is_finite() || aspect <= 0. {
+            return Err(io::Error::other("Invalid page aspect").into());
+        }
+        self.page.aspect = aspect;
         Ok(())
     }
     fn begin_word(&mut self) -> Result<(), OutputError> {

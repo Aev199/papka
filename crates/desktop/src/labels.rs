@@ -56,6 +56,10 @@ impl LabelState {
         Self::from_store(store)
     }
 
+    pub(crate) fn recovered_from(&self) -> Option<&Path> {
+        self.store.as_deref().and_then(Labels::recovered_from)
+    }
+
     pub(crate) fn from_store(store: Option<Arc<Labels>>) -> LabelState {
         let map = store.as_ref().and_then(|store| store.all().ok()).unwrap_or_default();
         LabelState { store, map, ..LabelState::default() }

@@ -106,11 +106,14 @@ fn seconds(time: Option<SystemTime>) -> u64 {
     time.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
 }
 
+const MAX_DEPTH: usize = 128;
+const MAX_ROWS: usize = 100_000;
+
 /// Every difference between `left` and `right`, sorted by path. Stops early
 /// with an error when `cancel` is set or any subtree cannot be read.
 pub fn compare(left: &Path, right: &Path, cancel: &AtomicBool) -> io::Result<Vec<Row>> {
     let mut rows = Vec::new();
-    walk(left, right, Path::new(""), cancel, &mut rows, &mut None)?;
+    walk(left, right, Path::new(""), 0, cancel, &mut rows, &mut None)?;
     check_cancel(cancel)?;
     Ok(rows)
 }
@@ -126,7 +129,7 @@ pub struct ContentStats {
 pub fn compare_content(left: &Path, right: &Path, cancel: &AtomicBool) -> io::Result<(Vec<Row>, ContentStats)> {
     let mut rows = Vec::new();
     let mut stats = ContentStats::default();
-    walk(left, right, Path::new(""), cancel, &mut rows, &mut Some(&mut stats))?;
+    walk(left, right, Path::new(""), 0, cancel, &mut rows, &mut Some(&mut stats))?;
     check_cancel(cancel)?;
     Ok((rows, stats))
 }
@@ -182,8 +185,11 @@ fn same_bytes(left: &Path, right: &Path, l: &Entry, r: &Entry, cancel: &AtomicBo
     Ok(equal)
 }
 
-fn walk(left: &Path, right: &Path, relative: &Path, cancel: &AtomicBool, rows: &mut Vec<Row>,
+fn walk(left: &Path, right: &Path, relative: &Path, depth: usize, cancel: &AtomicBool, rows: &mut Vec<Row>,
         content: &mut Option<&mut ContentStats>) -> io::Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(io::Error::other("Сравнение остановлено: слишком глубокая вложенность папок"));
+    }
     let a = read(left,cancel).map_err(|error| at(left, error))?;
     let b = read(right,cancel).map_err(|error| at(right, error))?;
     check_cancel(cancel)?;
@@ -191,13 +197,16 @@ fn walk(left: &Path, right: &Path, relative: &Path, cancel: &AtomicBool, rows: &
     keys.sort(); keys.dedup();
     for key in keys {
         check_cancel(cancel)?;
+        if rows.len() >= MAX_ROWS {
+            return Err(io::Error::other("Сравнение остановлено: слишком много различий (> 100 000)"));
+        }
         let name = &a.get(key).or_else(|| b.get(key)).unwrap().name;
         let path = relative.join(&name);
         let side = |e: &Entry| Side { size: e.size, modified: e.modified, identity: e.identity };
         match (a.get(key), b.get(key)) {
             (Some(l), None) => rows.push(Row { relative: path, is_dir: l.is_dir, left: Some(side(l)), right: None, difference: Difference::OnlyLeft, note: None }),
             (None, Some(r)) => rows.push(Row { relative: path, is_dir: r.is_dir, left: None, right: Some(side(r)), difference: Difference::OnlyRight, note: None }),
-            (Some(l), Some(r)) if l.is_dir && r.is_dir => walk(&left.join(&l.name), &right.join(&r.name), &path, cancel, rows, content)?,
+            (Some(l), Some(r)) if l.is_dir && r.is_dir => walk(&left.join(&l.name), &right.join(&r.name), &path, depth + 1, cancel, rows, content)?,
             (Some(l), Some(r)) if l.is_dir != r.is_dir => {
                 // A file against a folder: shown, never copied over each other.
                 rows.push(Row { relative: path, is_dir: l.is_dir, left: Some(side(l)), right: Some(side(r)), difference: Difference::TypeDiffers, note: None });

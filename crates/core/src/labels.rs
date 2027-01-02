@@ -48,21 +48,32 @@ pub fn key(path: &Path) -> String {
     if cfg!(windows) { text.to_lowercase() } else { text }
 }
 
-pub struct Labels { database: PathBuf }
+pub struct Labels {
+    database: PathBuf,
+    recovered_from: Option<PathBuf>,
+}
 
 impl Labels {
     pub fn open(database: impl AsRef<Path>) -> io::Result<Labels> {
         let database = database.as_ref().to_path_buf();
         if let Some(parent) = database.parent() { fs::create_dir_all(parent)?; }
-        let labels = Labels { database };
-        let conn = labels.connect()?;
-        crate::sqlite_util::enable_wal(&conn).map_err(io::Error::other)?;
-        conn.execute_batch("
-            CREATE TABLE IF NOT EXISTS labels (
-                key TEXT PRIMARY KEY, path TEXT NOT NULL, label INTEGER NOT NULL
-            );
-        ").map_err(io::Error::other)?;
-        Ok(labels)
+        let (_, recovered_from) = crate::sqlite_util::open_with_notice(&database, || {
+            let conn = Connection::open(&database)?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            crate::sqlite_util::set_synchronous(&conn, false)?;
+            crate::sqlite_util::enable_wal(&conn)?;
+            conn.execute_batch("
+                CREATE TABLE IF NOT EXISTS labels (
+                    key TEXT PRIMARY KEY, path TEXT NOT NULL, label INTEGER NOT NULL
+                );
+            ")?;
+            Ok(())
+        })?;
+        Ok(Labels { database, recovered_from })
+    }
+
+    pub fn recovered_from(&self) -> Option<&Path> {
+        self.recovered_from.as_deref()
     }
 
     pub fn default_path() -> PathBuf {
@@ -93,7 +104,7 @@ impl Labels {
     /// Sets or (None) removes the label of each path.
     pub fn set(&self, paths: &[PathBuf], label: Option<Label>) -> io::Result<()> {
         let mut connection = self.connect()?;
-        let tx = connection.transaction().map_err(io::Error::other)?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(io::Error::other)?;
         for path in paths {
             match label {
                 Some(label) => tx.execute(
@@ -111,10 +122,15 @@ impl Labels {
         let (old, new) = (key(from), key(to));
         if old == new && from.to_string_lossy() == to.to_string_lossy() { return Ok(()); }
         let mut connection = self.connect()?;
-        let tx = connection.transaction().map_err(io::Error::other)?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(io::Error::other)?;
         let rows: Vec<(String, i64)> = {
-            let mut statement = tx.prepare("SELECT key, label FROM labels").map_err(io::Error::other)?;
-            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(io::Error::other)?;
+            let mut statement = tx.prepare(
+                "SELECT key, label FROM labels WHERE key = ?1 OR (key >= ?2 AND key < ?3) OR (key >= ?4 AND key < ?5)"
+            ).map_err(io::Error::other)?;
+            let rows = statement.query_map(
+                params![&old, format!("{old}\\"), format!("{old}]"), format!("{old}/"), format!("{old}0")],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).map_err(io::Error::other)?;
             rows.collect::<Result<_, _>>().map_err(io::Error::other)?
         };
         let to_text = crate::path_utils::normalize_extended_path(to).to_string_lossy().into_owned();

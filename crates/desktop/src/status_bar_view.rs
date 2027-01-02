@@ -2,6 +2,7 @@
 
 use filemanager_core::format::{format_size, items_label};
 use gpui::{Context, MouseButton, MouseDownEvent, div, prelude::*, px, svg};
+use gpui_component::Sizable;
 use gpui_component::input::Input;
 use gpui_component::tooltip::Tooltip;
 
@@ -102,17 +103,21 @@ impl Explorer {
                     }))))
             .when(filter_shown, |this| this.child(crate::disclosure_motion::fade_in(
                 "quick-filter-fade".into(),
+                self.filter_open_serial,
                 chrome_control("filter-field").key_context("QuickFilter").flex_none().w(px(layout.input))
                     .tooltip({ let search = self.search_mode; move |window, cx| Tooltip::new(if search {
                         "Поиск в этой папке и во всех вложенных: Enter — найти, ↑ ↓ — выбор, Esc — закрыть."
                     } else {
                         "↑ ↓ — перейти к файлам, Enter — открыть, Shift+Enter — искать во вложенных папках, Esc — закрыть фильтр."
                     }).build(window, cx) })
-                    .child(Input::new(&self.search_input).h(px(24.)).text_size(px(ui::SECONDARY_TEXT))
-                        // Preserve the clear action and neighbouring controls.
-                        // At 84px two icons scroll even a three-letter query.
-                        .when(layout.input >= 100., |input| input.prefix(small_icon("fm/search.svg", TEXT_DIM)))
-                        .cleanable(true))
+                    .child(gpui::Styled::h(
+                        Input::new(&self.search_input).xsmall().text_size(px(ui::SECONDARY_TEXT))
+                            // Preserve the clear action and neighbouring controls.
+                            // At 84px two icons scroll even a three-letter query.
+                            .when(layout.input >= 100., |input| input.prefix(small_icon("fm/search.svg", TEXT_DIM)))
+                            .cleanable(true),
+                        px(ui::STATUS_BUTTON_SIZE),
+                    ))
                     .into_any_element(),
             )))
             // «Тип»: only drawings, PDF, … in this pane, in one click.

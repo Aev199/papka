@@ -450,7 +450,7 @@ impl Explorer {
                 .child(div().flex_1().min_w_0().truncate().child(label));
             if kind == CascadeKind::Labels {
                 if let Some(label) = Label::ALL.get(index) {
-                    item = item.child(div().size(px(12.)).rounded_full().bg(rgb(crate::labels::color(*label))));
+                    item = item.child(div().size(px(12.)).rounded_full().bg(gpui::rgb(crate::labels::color(*label))));
                 }
             }
             let branch = if let CascadeKind::Shell(top) = kind {
@@ -514,6 +514,15 @@ impl Explorer {
     }
 
 
+    fn menu_width(target: &MenuTarget) -> f32 {
+        match target {
+            MenuTarget::TabList(_) => 440.,
+            MenuTarget::Tab(_, _) => 354.,
+            MenuTarget::WorkspaceLayout => 340.,
+            _ => 324.,
+        }
+    }
+
     fn context_menu_list(&self, menu: &ContextMenu, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         // Never taller than the window: a long menu scrolls instead of
         // running past the bottom edge.
@@ -521,7 +530,7 @@ impl Explorer {
         let max_width = (window.viewport_size().width - px(ui::POPUP_MARGIN*2.)).max(px(0.));
         let serial = menu.serial;
         menu.keyboard.begin_render();
-        let mut list = div().id(("context-menu", menu.serial as usize)).occlude().w(px(324.).min(max_width)).max_h(max_height)
+        let mut list = div().id(("context-menu", menu.serial as usize)).occlude().w(px(Self::menu_width(&menu.target)).min(max_width)).max_h(max_height)
             .overflow_y_scroll().track_scroll(&menu.keyboard.scroll).p_1().flex().flex_col()
             .rounded(px(ui::OVERLAY_RADIUS)).border_1().border_color(rgb(BORDER_STRONG))
             .on_scroll_wheel(cx.listener(move |this,_,_,cx| {
@@ -914,9 +923,12 @@ impl Explorer {
                             this.stage_paths(&stage_target, cx);
                         })))
                     .when(accepts(&explorer_label), |l| l.child(Self::menu_item("m-explorer", "fm/command.svg", explorer_label.clone(), "Shift+ПКМ", false, true)
-                        .menu_action(menu, "m-explorer", true, None, cx, move |this, _, window, cx| {
-                            let paths = if explorer_target.len() > 0 { explorer_target.clone() } else { Vec::new() };
-                            this.explorer_menu(paths, true, window, cx);
+                        .menu_action(menu, "m-explorer", true, None, cx, {
+                            let clicked = path.clone();
+                            move |this, _, window, cx| {
+                                let paths = crate::shell_actions::menu_paths(&clicked, &explorer_target);
+                                this.explorer_menu(paths, true, window, cx);
+                            }
                         })));
                 list = sep(list)
                     .when(accepts(&recycle_label), |l| l.child(Self::menu_item("m-recycle", "fm/trash.svg", recycle_label.clone(), "Del", true, true)
@@ -1140,7 +1152,7 @@ impl Explorer {
 
     pub(crate) fn context_menu_view(&self, menu: &ContextMenu, phase:crate::popup_motion::Phase, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let list = self.context_menu_list(menu, window, cx);
-        let width = px(324.).min((window.viewport_size().width - px(ui::POPUP_MARGIN*2.)).max(px(0.)));
+        let width = px(Self::menu_width(&menu.target)).min((window.viewport_size().width - px(ui::POPUP_MARGIN*2.)).max(px(0.)));
         let animated=self.window_material.menu_surface(list, width).shadow(overlay_shadow(false))
             .opacity(phase.alpha).mt(px(-6.*(1.-phase.alpha)))
             .when(phase.closing,|list|list.child(crate::popup_motion::shield()));

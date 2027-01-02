@@ -137,11 +137,27 @@ pub(crate) fn copy_folder(source: &Path, destination: &Path, control: &CopyContr
     }
     let before = enumerate(source, control)?;
 
+    struct StagingDir(Option<tempfile::TempDir>);
+    impl StagingDir {
+        fn path(&self) -> &Path { self.0.as_ref().unwrap().path() }
+        fn disarm(&mut self) {
+            if let Some(dir) = self.0.take() { let _ = dir.keep(); }
+        }
+    }
+    impl Drop for StagingDir {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.take() {
+                let path = dir.keep();
+                let _ = crate::path_utils::remove_permanently(&path);
+            }
+        }
+    }
+
     // The temporary folder is a sibling on the destination volume.
-    let staging = Builder::new()
+    let mut staging = StagingDir(Some(Builder::new()
         .prefix(".filemanager-stage-")
         .suffix(".fm-partial")
-        .tempdir_in(parent)?;
+        .tempdir_in(parent)?));
     for item in &before {
         control.check()?;
         if item.relative.as_os_str().is_empty() { continue; }
@@ -169,7 +185,7 @@ pub(crate) fn copy_folder(source: &Path, destination: &Path, control: &CopyContr
     let undo_snapshot = crate::undo_snapshot::Snapshot::capture(staging.path())?;
     control.check()?;
     safe_rename(staging.path(), destination)?;
-    // The old path no longer exists; drop(tempdir) cannot remove the published tree.
+    staging.disarm();
     // If anything else changed, the old snapshot keeps refusing Undo.
     Ok(undo_snapshot.republished(destination).unwrap_or(undo_snapshot))
 }
